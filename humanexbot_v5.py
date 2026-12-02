@@ -91,10 +91,12 @@ from app_runtime import (
     app_data_path,
     browser_installation_status,
     configure_browser_environment,
+    orbita_browser_path,
+    orbita_installation_status,
     resource_path,
 )
 from dependency_manager import BrowserComponentsPanel, SystemRequirementsPanel
-from platform_behavior import get_device_profile
+from platform_behavior import get_device_profile, platform_for_user_agent
 
 
 class _BrowserSetupWorker(QObject):
@@ -668,7 +670,16 @@ class FingerprintManager:
         Args:
             proxy_location: Optional dict with 'country' and 'timezone' from proxy geolocation
         """
-        self.user_agent = random.choice(USER_AGENTS.get(self.platform, USER_AGENTS['windows']))
+        # Single source of truth for the UA: the device profile's own
+        # genuine pool (see platform_behavior.DeviceProfile.pick_user_agent).
+        # The old USER_AGENTS random pick is dead — create_context never
+        # used fingerprint['user_agent'] — so the rotation now lives in
+        # the profile and the fingerprint agrees with it.
+        try:
+            _profile = get_device_profile(self.platform)
+            self.user_agent, _nav_platform = _profile.pick_user_agent()
+        except ValueError:
+            self.user_agent = USER_AGENTS['desktop_windows'][0]
         
         if self.platform == 'android':
             self.viewport = {
@@ -3504,21 +3515,13 @@ class AdDetectionManager:
 def _platform_from_user_agent(user_agent: str) -> Optional[Tuple[str, str]]:
     """Return (navigator.platform, navigator.userAgentData.platform) for a UA.
 
-    Derived FROM the UA string actually used — never from the profile key:
+    Single source of truth lives in platform_behavior.platform_for_user_agent
+    (derived FROM the UA string actually used — never from the profile key:
     a Windows UA on an android profile used to report 'Linux armv8l'
     under a Windows UA, exactly the whoer.net 'Win10.0 / Linux Why?'
-    mismatch. Returns None when the UA carries no recognisable OS token.
+    mismatch). Returns None when the UA carries no recognisable OS token.
     """
-    ua = user_agent or ''
-    if 'Windows NT' in ua:
-        return 'Win32', 'Windows'
-    if 'Macintosh' in ua:
-        return 'MacIntel', 'macOS'
-    if 'Android' in ua:
-        return 'Linux armv8l', 'Android'
-    if 'Linux' in ua:
-        return 'Linux x86_64', 'Linux'
-    return None
+    return platform_for_user_agent(user_agent)
 
 
 def _chrome_major_from_user_agent(user_agent: str) -> Optional[int]:
@@ -3595,6 +3598,42 @@ class BrowserManager:
         self.active_contexts = []  # Track all active persistent contexts for cleanup
         self.imported_useragents = []  # Store imported useragents
         self.imported_cookies = []  # Store imported cookies
+        # Cache of detected Chrome major per executable path, so the
+        # --version probe for a custom browser (e.g. Orbita 157) runs
+        # once per distinct executable, not once per profile.
+        self._exe_major_cache: Dict[str, Optional[int]] = {}
+
+    def _detect_chrome_major(self, exe_path: Path) -> Optional[int]:
+        """Best-effort Chrome major of a Chromium-based executable.
+
+        Runs `<exe> --version` (short timeout) and takes the first
+        integer: 'Chromium 158.0.0.0' -> 158, Orbita '157.1.0-3' -> 157.
+        Cached per path; None when the probe fails (caller proceeds
+        unfiltered). Never raises. Synchronous — call via
+        asyncio.to_thread so the worker loop is not blocked.
+        """
+        key = str(exe_path)
+        if key in self._exe_major_cache:
+            return self._exe_major_cache[key]
+        major: Optional[int] = None
+        try:
+            import re as _re
+            import subprocess as _subprocess
+            result = _subprocess.run(
+                [str(exe_path), '--version'],
+                capture_output=True,
+                text=True,
+                timeout=5,
+                creationflags=getattr(_subprocess, 'CREATE_NO_WINDOW', 0),
+            )
+            output = (result.stdout or '') + ' ' + (result.stderr or '')
+            match = _re.search(r'(\d+)', output)
+            if result.returncode == 0 and match:
+                major = int(match.group(1))
+        except Exception:
+            major = None
+        self._exe_major_cache[key] = major
+        return major
     
     async def initialize(self):
         """Initialize Playwright only (no browser launch with persistent contexts)."""
@@ -3624,6 +3663,32 @@ class BrowserManager:
             self.log_manager.log(f'Playwright initialization error: {error_msg}', 'ERROR')
             return False
     
+    async def _inject_cookies(self, context, cookies):
+        """Inject cookies into a browser context.
+
+        Tries the whole batch first (fast path). If Playwright rejects
+        the batch (e.g. one expired or malformed cookie), retries
+        cookie-by-cookie so one bad cookie cannot drop the rest.
+        Returns (injected_count, failed_count). Adding a cookie that is
+        already present overwrites it, so a partial batch followed by
+        the per-cookie retry cannot double-count.
+        """
+        try:
+            await context.add_cookies(cookies)
+            return len(cookies), 0
+        except Exception:
+            pass
+        injected = 0
+        failed = 0
+        for cookie in cookies:
+            try:
+                await context.add_cookies([cookie])
+                injected += 1
+            except Exception:
+                failed += 1
+        return injected, failed
+
+
     async def create_context(
         self,
         platform: str = 'windows',
@@ -3631,8 +3696,7 @@ class BrowserManager:
         proxy_override: Optional[Dict] = None,
         engine: str = 'Chromium',
         window_bounds: Optional[Dict[str, int]] = None,
-        device_mode: Optional[str] = None,
-        orientation: str = 'portrait',
+        custom_executable: Optional[str] = None,
     ) -> Optional[BrowserContext]:
         """Create a new browser persistent context with unique profile.
         
@@ -3643,8 +3707,23 @@ class BrowserManager:
         This ensures browser location matches proxy location (USA proxy → USA fingerprint).
 
         Args:
-            engine: One of 'Chromium' or 'Firefox'.  Controls which
-                    Playwright browser engine is used for this context.
+            engine: One of 'Chromium', 'Firefox' or 'Orbita'. Controls
+                    which browser is launched: 'Chromium' = the
+                    Playwright-managed build, 'Firefox' = Firefox,
+                    'Orbita' = the bot's OWN Orbita copy (downloaded by
+                    the Downloads section into the bot's own folder; if
+                    it has not been downloaded yet the profile is
+                    aborted, never silently replaced by Chromium).
+            platform: Device profile key ('desktop' / 'android' /
+                    'tablet'). The per-profile pick from the caller —
+                    NOT overridden by any single config value — so the
+                    launched browser is the device the user selected.
+            custom_executable: Optional path to a Chromium-based browser
+                    executable (advanced setting). When set and non-empty,
+                    that executable is launched instead of whatever the
+                    engine selection says — it wins over the selection.
+                    Empty means the engine selection decides. Ignored
+                    for Firefox.
         """
         # M5: specific Playwright exceptions for the cleanup close below.
         from playwright.async_api import Error as PlaywrightError, TimeoutError as PlaywrightTimeoutError
@@ -3698,14 +3777,78 @@ class BrowserManager:
                         return None
             
             # Generate fingerprint AFTER getting proxy location
-            # Pass proxy_location so fingerprint matches proxy country
-            profile = get_device_profile(device_mode or platform)
+            # Pass proxy_location so fingerprint matches proxy country.
+            # The profile comes from the per-profile `platform` pick —
+            # there is NO single device_mode override any more: the old
+            # config device_mode always won over the per-profile pick,
+            # so "Desktop selected, Mobile Chrome opens" was the result.
+            profile = get_device_profile(platform)
             platform = profile.key
-            if profile.key == 'desktop':
-                orientation = 'landscape'
+
+            # Normalise engine name for logging and selection.
+            # engine_lower drives all conditional logic; engine_display is used for logs.
+            engine_lower = (engine or 'Chromium').strip().lower()
+            _engine_display_map = {'firefox': 'Firefox'}
+            engine_display = _engine_display_map.get(engine_lower, 'Chromium')
+
+            # Resolve the browser executable BEFORE picking the UA, so the
+            # picked UA can match the launched binary's version. Priority:
+            #   1. manual custom path (advanced setting) — the user wins;
+            #   2. the engine the user selected: 'orbita' uses the bot's
+            #      OWN Orbita copy (downloaded by the Downloads section
+            #      into the bot's own folder) — and ONLY then;
+            #   3. Playwright-managed Chromium (default, 'chromium').
+            # A set-but-missing custom path aborts the profile loudly —
+            # silently falling back would launch a different browser than
+            # the user asked for. The same rule applies to a selected
+            # Orbita that has not been downloaded yet: the profile is
+            # aborted with a clear message telling the user to download
+            # Orbita from the Downloads section — Chromium is NEVER
+            # silently launched when Orbita was chosen. The custom path
+            # and Orbita are Chromium-based, so both are ignored for the
+            # Firefox engine.
+            playwright_browser = self.playwright.firefox if engine_lower == 'firefox' else self.playwright.chromium
+            executable_path: Optional[Path] = None
+            if engine_lower != 'firefox':
+                if custom_executable:
+                    executable_path = Path(custom_executable)
+                    if not executable_path.exists():
+                        self.log_manager.log(f'✗ Custom browser executable not found: {executable_path} — clear the setting or fix the path; profile aborted', 'ERROR')
+                        return None
+                    self.log_manager.log(f'✓ Browser: custom executable — {executable_path}')
+                elif engine_lower == 'orbita':
+                    orbita_path = orbita_browser_path()
+                    if orbita_path.is_file():
+                        executable_path = orbita_path
+                        self.log_manager.log(f'✓ Browser: Orbita (bot download) — {executable_path}')
+                    else:
+                        self.log_manager.log('✗ Orbita selected but not downloaded — open the Downloads section and download Orbita, then press Start again. Chromium was NOT launched instead; profile aborted', 'ERROR')
+                        return None
+            if executable_path is None:
+                if custom_executable and engine_lower == 'firefox':
+                    self.log_manager.log('⚠ Custom browser executable is Chromium-based and is ignored for the Firefox engine; using the managed Firefox', 'WARNING')
+                executable_path = Path(playwright_browser.executable_path)
+                if not executable_path.exists():
+                    raise RuntimeError(
+                        f'Managed {engine_display} executable not found: {executable_path} — '
+                        'download it from the Downloads section.'
+                    )
+            launched_major = await asyncio.to_thread(self._detect_chrome_major, executable_path)
+            if launched_major is not None:
+                self.log_manager.log(f'✓ Browser executable reports major version {launched_major}')
+
             self.fingerprint_manager.platform = platform
             fingerprint = self.fingerprint_manager.generate_fingerprint(proxy_location)
             
+            # Pick this instance's UA from the profile's genuine pool —
+            # one random real UA per browser, matching the launched
+            # binary's version (chrome_major) and the engine (Firefox
+            # never gets a Chrome UA). This pick is also the reference
+            # for the imported-UA checks below.
+            profile_user_agent, _profile_platform = profile.pick_user_agent(
+                engine_lower, chrome_major=launched_major
+            )
+
             # Use imported useragent if available, otherwise use generated one
             # M1: validate imported user-agents (strip, non-empty); drop
             # invalid entries with a log line instead of using them blindly.
@@ -3723,13 +3866,13 @@ class BrowserManager:
             # on an android profile (or a stale Chrome 157 UA on a
             # Chromium 158 launch) shows up on whoer.net as a UA/OS or
             # UA/browser mismatch — drop it with a warning instead of
-            # using it blindly. The profile UA is the reference: it is
-            # maintained to match the launched browser version.
+            # using it blindly. The picked profile UA is the reference:
+            # it is maintained to match the launched browser version.
             expected_platform, _expected_ua_data = (
-                _platform_from_user_agent(profile.user_agent)
+                _platform_from_user_agent(profile_user_agent)
                 or ('Win32', 'Windows')
             )
-            expected_chrome_major = _chrome_major_from_user_agent(profile.user_agent)
+            expected_chrome_major = _chrome_major_from_user_agent(profile_user_agent)
             consistent_imported_useragents = []
             dropped_platform = 0
             dropped_version = 0
@@ -3765,13 +3908,13 @@ class BrowserManager:
                 user_agent = random.choice(consistent_imported_useragents)
                 self.log_manager.log(f'✓ Using imported user agent')
             else:
-                # The profile UA matches the launched browser (desktop
-                # Chrome 158 / Android Chrome 158 Mobile). The random
-                # USER_AGENTS list contains stale versions (Chrome
-                # 100/110) and a random 'android' pick on a desktop run
-                # — both show up on whoer.net as a UA/browser/OS
-                # mismatch.
-                user_agent = profile.user_agent
+                # The picked profile UA matches the launched browser
+                # (desktop Chrome 156-158 / Android Chrome 156-158
+                # Mobile / Firefox 142-144). The old random USER_AGENTS
+                # list contained stale versions (Chrome 100/110) and a
+                # random 'android' pick on a desktop run — both show up
+                # on whoer.net as a UA/browser/OS mismatch.
+                user_agent = profile_user_agent
             
             # Create temporary profile directory that will be cleaned up automatically
             # Use tempfile.mkdtemp to create a unique temporary directory
@@ -3781,11 +3924,6 @@ class BrowserManager:
             temp_dir = tempfile.mkdtemp(prefix="profile_", dir=profile_root)
             user_data_dir = Path(temp_dir)
             
-            # Normalise engine name for logging and selection.
-            # engine_lower drives all conditional logic; engine_display is used for logs.
-            engine_lower = (engine or 'Chromium').strip().lower()
-            _engine_display_map = {'firefox': 'Firefox'}
-            engine_display = _engine_display_map.get(engine_lower, 'Chromium')
             self.log_manager.log(f'━━━ Creating Browser Persistent Context ━━━')
             self.log_manager.log(f'Platform: {platform}')
             self.log_manager.log(f'Engine: {engine_display}')
@@ -3824,7 +3962,7 @@ class BrowserManager:
             viewport = (
                 {'width': viewport_width, 'height': viewport_height}
                 if viewport_width and viewport_height
-                else profile.context_options(orientation)['viewport']
+                else profile.context_options()['viewport']
             )
 
             # Build engine-specific context options. Playwright-managed Chromium
@@ -3835,13 +3973,17 @@ class BrowserManager:
                     'viewport': viewport,
                     'locale': fingerprint['locale'],
                     'headless': False,
+                    # The device selection must drive Firefox too: a
+                    # mobile profile gets touch + mobile viewport flags,
+                    # not a desktop context under a mobile UA.
+                    'is_mobile': profile.is_mobile,
+                    'has_touch': profile.has_touch,
+                    'device_scale_factor': profile.device_scale_factor,
                 }
                 if fingerprint.get('timezone'):
                     context_options['timezone_id'] = fingerprint['timezone']
                 # else: omit timezone_id — Playwright uses the system
                 # timezone (no proxy, or proxy geo unknown).
-                if profile.key == 'desktop':
-                    context_options['viewport'] = viewport
                 if proxy_config:
                     context_options['proxy'] = proxy_config
                     # Firefox equivalent of the Chromium WebRTC flag:
@@ -3849,9 +3991,10 @@ class BrowserManager:
                     context_options['firefox_user_prefs'] = {
                         'media.peerconnection.ice.proxy_only': True,
                     }
-                playwright_browser = self.playwright.firefox
             else:
-                # Chromium (default) – use the Playwright-managed executable.
+                # Chromium (default) – use the resolved executable (custom
+                # path, auto-detected Orbita, or the Playwright-managed
+                # build — see the resolution above).
                 # C1: no security-disabling flags. '--disable-web-security'
                 # and '--disable-features=IsolateOrigins,site-per-process'
                 # are removed outright. '--no-sandbox' is only added on
@@ -3903,20 +4046,14 @@ class BrowserManager:
                     # bot configured no proxy at all.
                     chromium_args.append('--no-proxy-server')
                     self.log_manager.log('No proxy configured, using direct connection')
-                playwright_browser = self.playwright.chromium
             
-            # Pin the launch to the Playwright-managed executable (the
-            # same Chromium the Downloads section installs and verifies).
-            # There is no fallback to the system Chrome: if the managed
-            # build is missing, this profile aborts (raised here so the
-            # H3 cleanup below removes the temp profile dir) and the
-            # Downloads section / start prompt offers the download.
-            executable_path = Path(playwright_browser.executable_path)
-            if not executable_path.exists():
-                raise RuntimeError(
-                    f'Managed {engine_display} executable not found: {executable_path} — '
-                    'download it from the Downloads section.'
-                )
+            # Pin the launch to the resolved executable (custom path, or
+            # auto-detected Orbita, or the Playwright-managed build — see
+            # the resolution above). There is no fallback to the system
+            # Chrome: if the resolved build is missing, this profile
+            # aborts (raised here so the H3 cleanup below removes the
+            # temp profile dir) and the Downloads section / start prompt
+            # offers the download.
             context_options['executable_path'] = str(executable_path)
             self.log_manager.log(f'Launching {engine_display} from: {executable_path}')
 
@@ -3931,8 +4068,9 @@ class BrowserManager:
                 self.active_contexts.append(context)
                 context._humanex_engine = engine_lower
                 # Log the launched browser's real version so the user can
-                # verify from the log that Playwright Chromium (not
-                # system Chrome) actually launched, and which version.
+                # verify from the log which browser actually launched
+                # (custom executable / auto-detected Orbita / Playwright
+                # Chromium) and which version — e.g. Orbita 157.
                 # context.browser is the Browser object for this
                 # persistent context; .version is the launched binary's
                 # own version (e.g. 158.0.0.0). This runs on EVERY launch
@@ -4027,10 +4165,12 @@ class BrowserManager:
             context._proxy_location = proxy_location
             context._proxy_config = proxy_config  # Store for proxy-retry tracking
             
-            # Inject imported cookies if available
-            # M1: validate cookies first (name/value + domain or url
-            # required) — one malformed cookie must not fail the whole
-            # injection; drop invalid entries with a log line.
+            # Inject imported cookies if available.
+            # The shared list (AppGUI.imported_cookies, updated in place
+            # on import/clear/cache-load) is what the worker passed to
+            # this manager at Start — so an import applies to EVERY
+            # browser created after it, in all modes. One malformed or
+            # rejected cookie must not fail the whole injection.
             if self.imported_cookies:
                 valid_cookies = []
                 dropped_cookies = 0
@@ -4050,11 +4190,20 @@ class BrowserManager:
                         'WARNING',
                     )
                 if valid_cookies:
-                    try:
-                        await context.add_cookies(valid_cookies)
-                        self.log_manager.log(f'✓ Injected {len(valid_cookies)} imported cookies')
-                    except Exception as cookie_error:
-                        self.log_manager.log(f'⚠ Failed to inject cookies: {cookie_error}', 'WARNING')
+                    injected, failed = await self._inject_cookies(context, valid_cookies)
+                    domains = _cookie_domains(valid_cookies)
+                    domain_text = ', '.join(domains[:8])
+                    if len(domains) > 8:
+                        domain_text += f', +{len(domains) - 8} more'
+                    self.log_manager.log(
+                        f'✓ Injected {injected}/{len(valid_cookies)} imported cookies '
+                        f'into {engine} browser ({profile.key}) — {len(domains)} domain(s): {domain_text}'
+                    )
+                    if failed:
+                        self.log_manager.log(
+                            f'⚠ {failed} imported cookie(s) were rejected by the browser',
+                            'WARNING',
+                        )
                 else:
                     self.log_manager.log('⚠ No valid imported cookies to inject', 'WARNING')
             
@@ -6248,9 +6397,10 @@ class AutomationWorker(QObject):
         platform='windows',
         proxy_override=None,
         num_concurrent: Optional[int] = None,
+        engine: str = 'Chromium',
     ):
         """Execute HIGH CPC/CPM Mode with 4 High CPC tabs and 1 Target Domain tab.
-        
+
         Args:
             profile_num: Profile number for logging
             high_cpc_url: High CPC website URL
@@ -6259,6 +6409,7 @@ class AutomationWorker(QObject):
             consent_manager: ConsentManager instance for cookie handling
             platform: Platform to use (windows/android)
             proxy_override: Optional proxy config dict to use directly (skips queue consumption)
+            engine: Selected browser engine ('Chromium', 'Firefox' or 'Orbita')
         """
         try:
             # H7/M6: specific Playwright exceptions for the per-tab gotos
@@ -6280,9 +6431,9 @@ class AutomationWorker(QObject):
             context = await self.browser_manager.create_context(
                 platform,
                 proxy_override=proxy_override,
+                engine=engine,
                 window_bounds=window_bounds,
-                device_mode=self.config.get('device_mode', platform),
-                orientation=self.config.get('device_orientation', 'portrait'),
+                custom_executable=self.config.get('custom_browser_executable'),
             )
             if not context:
                 self.emit_log(f'[Browser {profile_num}] Failed to create browser context', 'ERROR')
@@ -7211,15 +7362,21 @@ class AutomationWorker(QObject):
         # M5: specific Playwright exceptions for the page-close below.
         from playwright.async_api import Error as PlaywrightError, TimeoutError as PlaywrightTimeoutError
         try:
+            # Rotate through selected engines; default to Chromium when
+            # none selected. Computed up front so the High CPC branch
+            # below uses the same rotated engine as normal mode.
+            engines = selected_browser_engines or ['Chromium']
+            engine = engines[profile_num % len(engines)]
             # Check if HIGH CPC/CPM Mode is enabled
             if high_cpc_enabled and high_cpc_url and high_cpc_target:
                 # Execute HIGH CPC/CPM Mode instead of normal mode
                 platform = random.choice(platforms)
                 return await self.execute_high_cpc_mode(
-                    profile_num, high_cpc_url, high_cpc_target, 
+                    profile_num, high_cpc_url, high_cpc_target,
                     high_cpc_stay_time, consent_manager, platform,
                     proxy_override=proxy_override,
                     num_concurrent=num_concurrent,
+                    engine=engine,
                 )
             
             # Normal mode execution (existing code)
@@ -7235,9 +7392,6 @@ class AutomationWorker(QObject):
                 self.emit_log(f'━━━ Profile {profile_num} | Platform: {platform} | Time: {time_to_spend}s ({time_to_spend//60} min, fixed) ━━━')
             
             # Create new context for this profile (session isolation)
-            # Rotate through selected engines; default to Chromium when none selected.
-            engines = selected_browser_engines or ['Chromium']
-            engine = engines[profile_num % len(engines)]
             worker_count = num_concurrent if num_concurrent is not None else self._get_concurrent_worker_count()
             window_bounds = self._get_grid_window_bounds(profile_num, worker_count)
             # Stop gate: re-check the running flag immediately before
@@ -7253,8 +7407,7 @@ class AutomationWorker(QObject):
                 proxy_override=proxy_override,
                 engine=engine,
                 window_bounds=window_bounds,
-                device_mode=self.config.get('device_mode', platform),
-                orientation=self.config.get('device_orientation', 'portrait'),
+                custom_executable=self.config.get('custom_browser_executable'),
             )
             if not context:
                 self.emit_log(f'Failed to create browser context for profile {profile_num}', 'ERROR')
@@ -7395,11 +7548,13 @@ class AutomationWorker(QObject):
             if not self.running:
                 self.emit_log(f'[Browser {browser_num}] Stop requested — not launching a browser', 'INFO')
                 return False
+            # Rotate through selected engines, like single-profile mode.
+            _engines = self.config.get('selected_browser_engines') or ['Chromium']
             context = await self.browser_manager.create_context(
                 platform,
+                engine=_engines[browser_num % len(_engines)],
                 window_bounds=window_bounds,
-                device_mode=self.config.get('device_mode', platform),
-                orientation=self.config.get('device_orientation', 'portrait'),
+                custom_executable=self.config.get('custom_browser_executable'),
             )
             if not context:
                 self.emit_log(f'Failed to create browser context for browser {browser_num}', 'ERROR')
@@ -7530,7 +7685,7 @@ class AutomationWorker(QObject):
 
         Args:
             browser_index:  1-based browser number used for logging and URL cycling.
-            browser_engine: Pre-assigned engine ('Chromium' or 'Firefox').
+            browser_engine: Pre-assigned engine ('Chromium', 'Firefox' or 'Orbita').
             shared_state:   Dict containing shared runtime objects/counters:
                 - 'proxy_manager'    : ProxyManager instance
                 - 'consent_manager'  : ConsentManager instance (or None)
@@ -7932,13 +8087,15 @@ class AutomationWorker(QObject):
                         
                         # Create browser context (retry_proxy passed so queue is NOT re-consumed on retry)
                         window_bounds = self._get_grid_window_bounds(concurrent_num, num_concurrent)
+                        # Rotate through selected engines, like single-profile mode.
+                        _engines = self.config.get('selected_browser_engines') or ['Chromium']
                         context = await self.browser_manager.create_context(
                             platform=platform,
                             use_proxy=proxy_manager.proxy_enabled,
                             proxy_override=retry_proxy,
+                            engine=_engines[concurrent_num % len(_engines)],
                             window_bounds=window_bounds,
-                            device_mode=self.config.get('device_mode', platform),
-                            orientation=self.config.get('device_orientation', 'portrait'),
+                            custom_executable=self.config.get('custom_browser_executable'),
                         )
                         
                         if not context:
@@ -8779,14 +8936,25 @@ def normalize_playwright_cookies(raw_cookies: Any) -> tuple[List[Dict[str, Any]]
 
         if 'expires' in cookie:
             expires_value = cookie.get('expires')
+            expires_parsed = None
             if isinstance(expires_value, (int, float)):
-                normalized_cookie['expires'] = float(expires_value)
+                expires_parsed = float(expires_value)
             else:
                 try:
-                    normalized_cookie['expires'] = float(str(expires_value))
+                    expires_parsed = float(str(expires_value))
                 except (TypeError, ValueError):
-                    pass
-
+                    expires_parsed = None
+            if expires_parsed is not None and math.isfinite(expires_parsed):
+                if expires_parsed > 0 and expires_parsed <= time.time():
+                    # Expired cookie: the browser would drop it (or
+                    # Playwright would reject the whole batch) — skip it
+                    # here with a count instead of losing every cookie.
+                    skipped += 1
+                    continue
+                if expires_parsed > 0:
+                    normalized_cookie['expires'] = expires_parsed
+                # expires <= 0 means "session cookie" in most exporters —
+                # keep the cookie without an expiry.
         for bool_key in ('httpOnly', 'secure'):
             bool_value = cookie.get(bool_key)
             if bool_value is None:
@@ -8817,6 +8985,98 @@ def normalize_playwright_cookies(raw_cookies: Any) -> tuple[List[Dict[str, Any]]
 
 
 # ============================================================================
+def parse_netscape_cookies(text: str) -> tuple[List[Dict[str, Any]], int]:
+    """Parse a Netscape cookies.txt file into raw cookie dicts.
+
+    Netscape format (one cookie per line, tab-separated, 7 fields):
+    domain, flag, path, secure, expires, name, value. A leading
+    '#HttpOnly_' on the domain marks the cookie httpOnly. Comment
+    lines (starting with '#', except '#HttpOnly_') are skipped.
+    Returns (raw_cookies, skipped_count); the dicts are fed through
+    normalize_playwright_cookies(), so expiry/sameSite rules apply
+    there too.
+    """
+    raw_cookies: List[Dict[str, Any]] = []
+    skipped = 0
+    for line in text.splitlines():
+        stripped = line.strip()
+        if not stripped:
+            continue
+        http_only = False
+        if stripped.startswith('#HttpOnly_'):
+            http_only = True
+            stripped = stripped[len('#HttpOnly_'):]
+        elif stripped.startswith('#'):
+            continue
+        parts = stripped.split('\t')
+        if len(parts) < 7:
+            # Some exporters separate fields with spaces instead of tabs.
+            parts = stripped.split()
+        if len(parts) < 7:
+            skipped += 1
+            continue
+        domain, _flag, path, secure, expires_raw, name = parts[:6]
+        value = parts[6]
+        if len(parts) > 7:
+            value = '\t'.join(parts[6:]) if '\t' in line else ' '.join(parts[6:])
+        try:
+            expires = float(expires_raw)
+        except (TypeError, ValueError):
+            expires = 0
+        cookie: Dict[str, Any] = {
+            'domain': domain,
+            'path': path or '/',
+            'secure': secure.strip().upper() == 'TRUE',
+            'expires': expires,
+            'name': name,
+            'value': value,
+        }
+        if http_only:
+            cookie['httpOnly'] = True
+        raw_cookies.append(cookie)
+    return raw_cookies, skipped
+
+
+def _looks_like_netscape_cookies(text: str) -> bool:
+    """True when the text looks like a Netscape cookies.txt file."""
+    for line in text.splitlines():
+        stripped = line.strip()
+        if not stripped:
+            continue
+        if stripped.startswith('# Netscape') or stripped.startswith('#HttpOnly_'):
+            return True
+        parts = stripped.split('\t')
+        if len(parts) >= 7:
+            try:
+                float(parts[4])
+                return True
+            except (TypeError, ValueError):
+                pass
+    return False
+
+
+def _cookie_domains(cookies: List[Dict[str, Any]]) -> List[str]:
+    """Sorted unique domains of a cookie list (for logging only).
+
+    Never includes cookie names or values — domains only.
+    """
+    from urllib.parse import urlparse
+    domains = set()
+    for cookie in cookies:
+        if not isinstance(cookie, dict):
+            continue
+        domain = (cookie.get('domain') or '').strip().lstrip('.')
+        if not domain and cookie.get('url'):
+            try:
+                domain = urlparse(cookie['url']).netloc or ''
+            except Exception:
+                domain = ''
+        if domain:
+            domains.add(domain)
+    return sorted(domains)
+
+
+
 # MAIN GUI APPLICATION
 # ============================================================================
 
@@ -9263,8 +9523,16 @@ class AppGUI(QMainWindow):
         self.stacked_widget.addWidget(self.create_logs_tab())
         self.stacked_widget.addWidget(self.create_downloads_tab())
         
-        layout.addWidget(self.stacked_widget)
-        
+        # Cap the content width (~1200px, centred) so maximizing the
+        # window does not stretch and reflow every form: the controls
+        # stay put instead of shifting when the window is resized.
+        content_row = QHBoxLayout()
+        content_row.addStretch()
+        self.stacked_widget.setMaximumWidth(1200)
+        content_row.addWidget(self.stacked_widget)
+        content_row.addStretch()
+        layout.addLayout(content_row)
+
         return panel
     
     def create_website_tab(self) -> QWidget:
@@ -9355,25 +9623,30 @@ class AppGUI(QMainWindow):
         utm_params_group = QGroupBox('📊 UTM Parameters')
         utm_params_layout = QFormLayout()
         utm_params_layout.setSpacing(10)
-        
+        utm_params_layout.setFieldGrowthPolicy(QFormLayout.FieldsStayAtSizeHint)
+
         # Campaign Name
         self.utm_campaign_input = QLineEdit()
         self.utm_campaign_input.setPlaceholderText('summer_sale_2024')
+        self.utm_campaign_input.setMinimumWidth(240)
         utm_params_layout.addRow('Campaign Name:', self.utm_campaign_input)
-        
+
         # UTM Medium
         self.utm_medium_combo = QComboBox()
         self.utm_medium_combo.addItems(['social', 'paid_social', 'influencer', 'referral', 'cpc', 'display'])
+        self.utm_medium_combo.setMinimumWidth(240)
         utm_params_layout.addRow('UTM Medium:', self.utm_medium_combo)
-        
+
         # UTM Term (optional)
         self.utm_term_input = QLineEdit()
         self.utm_term_input.setPlaceholderText('targeting_keywords (optional)')
+        self.utm_term_input.setMinimumWidth(240)
         utm_params_layout.addRow('UTM Term (Optional):', self.utm_term_input)
-        
+
         # UTM Content (optional)
         self.utm_content_input = QLineEdit()
         self.utm_content_input.setPlaceholderText('banner_ad_1 (optional)')
+        self.utm_content_input.setMinimumWidth(240)
         utm_params_layout.addRow('UTM Content (Optional):', self.utm_content_input)
         
         utm_params_group.setLayout(utm_params_layout)
@@ -9383,6 +9656,13 @@ class AppGUI(QMainWindow):
         platform_selector_group = QGroupBox('🌐 Select Social Media Platforms')
         platform_grid = QGridLayout()
         platform_grid.setSpacing(10)
+        # Pin the three checkbox columns and let a trailing stretch
+        # column absorb the extra width, so maximizing the window does
+        # not spread the checkboxes apart.
+        platform_grid.setColumnStretch(0, 0)
+        platform_grid.setColumnStretch(1, 0)
+        platform_grid.setColumnStretch(2, 0)
+        platform_grid.setColumnStretch(3, 1)
         
         platform_label = QLabel('Select platforms for referral traffic (multi-select):')
         platform_grid.addWidget(platform_label, 0, 0, 1, 3)
@@ -9708,21 +9988,32 @@ class AppGUI(QMainWindow):
 
         platform_group = QGroupBox('Traffic Behaviour Platform')
         platform_layout = QFormLayout()
-        self.device_mode_combo = QComboBox()
-        self.device_mode_combo.addItem('Desktop Behaviour', 'desktop')
-        self.device_mode_combo.addItem('Android Behaviour', 'android')
-        self.device_mode_combo.addItem('Tablet Behaviour', 'tablet')
-        self.device_orientation_combo = QComboBox()
-        self.device_orientation_combo.addItem('Portrait', 'portrait')
-        self.device_orientation_combo.addItem('Landscape', 'landscape')
-        self.device_mode_combo.currentIndexChanged.connect(
-            lambda: self.device_orientation_combo.setEnabled(
-                self.device_mode_combo.currentData() != 'desktop'
-            )
-        )
-        self.device_orientation_combo.setEnabled(False)
-        platform_layout.addRow('Device mode:', self.device_mode_combo)
-        platform_layout.addRow('Orientation:', self.device_orientation_combo)
+        platform_layout.setFieldGrowthPolicy(QFormLayout.FieldsStayAtSizeHint)
+        # One checkbox per device: the user can run ONE device on its own
+        # or mix several — the selection drives the launched browser (UA +
+        # platform + viewport + touch) and is never overridden by a single
+        # device_mode. This replaces the old single "Device mode" combo
+        # (the Desktop-selected-but-Mobile-Chrome-opens bug) and the
+        # Orientation combo, which the user asked to remove.
+        device_checks_widget = QWidget()
+        device_checks_layout = QVBoxLayout(device_checks_widget)
+        device_checks_layout.setContentsMargins(0, 0, 0, 0)
+        device_checks_layout.setSpacing(6)
+        self.device_desktop_check = QCheckBox('Desktop')
+        self.device_desktop_check.setToolTip('Desktop Chrome (desktop UA, viewport, no touch)')
+        self.device_android_check = QCheckBox('Android')
+        self.device_android_check.setToolTip('Android Chrome (mobile UA, viewport, touch)')
+        self.device_tablet_check = QCheckBox('Tablet')
+        self.device_tablet_check.setToolTip('Tablet Chrome (tablet UA, viewport, touch)')
+        for _check in (self.device_desktop_check, self.device_android_check, self.device_tablet_check):
+            device_checks_layout.addWidget(_check)
+        _saved_devices = self._load_device_selection()
+        self.device_desktop_check.setChecked('desktop' in _saved_devices)
+        self.device_android_check.setChecked('android' in _saved_devices)
+        self.device_tablet_check.setChecked('tablet' in _saved_devices)
+        for _check in (self.device_desktop_check, self.device_android_check, self.device_tablet_check):
+            _check.toggled.connect(self._on_device_check_toggled)
+        platform_layout.addRow('Devices:', device_checks_widget)
         platform_group.setLayout(platform_layout)
         layout.addWidget(platform_group)
         
@@ -9730,12 +10021,43 @@ class AppGUI(QMainWindow):
         browser_group = QGroupBox('🌐 Browser Settings')
         browser_layout = QVBoxLayout()
         browser_layout.setSpacing(10)
-        
+
         # Note: Browser always runs in visible mode (headless=False)
         info_label = QLabel('ℹ️ Browser always runs in visible mode for monitoring')
         info_label.setStyleSheet('color: #666; font-style: italic;')
         browser_layout.addWidget(info_label)
-        
+
+        # Custom browser executable (advanced): when set, the bot launches
+        # THAT Chromium-based executable instead of the selected engine.
+        # Empty = the engine selection decides (Playwright Chromium by
+        # default; Orbita when the Orbita engine is selected and
+        # downloaded in the Downloads section). No path is ever hardcoded.
+        custom_exe_label = QLabel('Custom browser executable (advanced):')
+        custom_exe_label.setStyleSheet('color: #666; font-size: 11px;')
+        browser_layout.addWidget(custom_exe_label)
+        custom_exe_row = QHBoxLayout()
+        self.custom_browser_executable_input = QLineEdit()
+        self.custom_browser_executable_input.setPlaceholderText(
+            'e.g. C:\\path\\to\\chrome.exe — empty = use the selected engine'
+        )
+        self.custom_browser_executable_input.setText(self._load_custom_browser_executable())
+        self.custom_browser_executable_input.editingFinished.connect(
+            self._save_custom_browser_executable
+        )
+        custom_exe_row.addWidget(self.custom_browser_executable_input)
+        custom_exe_browse_btn = QPushButton('Browse…')
+        custom_exe_browse_btn.clicked.connect(self._browse_custom_browser_executable)
+        custom_exe_row.addWidget(custom_exe_browse_btn)
+        browser_layout.addLayout(custom_exe_row)
+        custom_exe_hint = QLabel(
+            'Leave empty to use the selected engine. A path set here wins '
+            'over the engine selection. Orbita needs no path: tick Orbita '
+            'under Browser Engines and download it in the Downloads section.'
+        )
+        custom_exe_hint.setWordWrap(True)
+        custom_exe_hint.setStyleSheet('color: #666; font-style: italic; font-size: 11px;')
+        browser_layout.addWidget(custom_exe_hint)
+
         browser_group.setLayout(browser_layout)
         layout.addWidget(browser_group)
         
@@ -9939,13 +10261,29 @@ class AppGUI(QMainWindow):
         browser_engine_layout.addWidget(engine_info)
 
 
+        # The engine selection is persisted in bot_settings.json (key
+        # 'selected_browser_engines') so a chosen Orbita stays chosen
+        # after a restart. Nothing selected falls back to Chromium.
+        _saved_engines = self._load_engine_selection()
         self.engine_chromium_check = QCheckBox('Chrome / Chromium')
-        self.engine_chromium_check.setChecked(True)
+        self.engine_chromium_check.setChecked('Chromium' in _saved_engines)
+        self.engine_chromium_check.toggled.connect(self._save_engine_selection)
         browser_engine_layout.addWidget(self.engine_chromium_check)
 
         self.engine_firefox_check = QCheckBox('Firefox')
-        self.engine_firefox_check.setChecked(False)
+        self.engine_firefox_check.setChecked('Firefox' in _saved_engines)
+        self.engine_firefox_check.toggled.connect(self._save_engine_selection)
         browser_engine_layout.addWidget(self.engine_firefox_check)
+
+        self.engine_orbita_check = QCheckBox('Orbita')
+        self.engine_orbita_check.setChecked('Orbita' in _saved_engines)
+        self.engine_orbita_check.toggled.connect(self._save_engine_selection)
+        self.engine_orbita_check.setToolTip(
+            "GoLogin's Chromium-based browser, downloaded by this bot into "
+            "its own folder (Downloads section) — no GoLogin app needed. "
+            "Sessions rotate between the selected engines."
+        )
+        browser_engine_layout.addWidget(self.engine_orbita_check)
 
         browser_engine_group.setLayout(browser_engine_layout)
         layout.addWidget(browser_engine_group)
@@ -9991,11 +10329,10 @@ class AppGUI(QMainWindow):
         self.zoom_out_enabled.setEnabled(True)  # Always enabled
         self.content_ratio_input.setEnabled(not disable_features)
         
-        # The platform profile remains available in RPA mode.
-        self.device_mode_combo.setEnabled(True)
-        self.device_orientation_combo.setEnabled(
-            self.device_mode_combo.currentData() != 'desktop'
-        )
+        # The device checkboxes stay available in RPA mode.
+        self.device_desktop_check.setEnabled(True)
+        self.device_android_check.setEnabled(True)
+        self.device_tablet_check.setEnabled(True)
         
         # Disable/enable visit type settings
         self.visit_direct_radio.setEnabled(not disable_features)
@@ -10491,6 +10828,7 @@ class AppGUI(QMainWindow):
         
         self.step_config_widget = QWidget()
         self.step_config_layout = QFormLayout(self.step_config_widget)
+        self.step_config_layout.setFieldGrowthPolicy(QFormLayout.FieldsStayAtSizeHint)
         
         # Apply styling to step config widget to fix dropdown visibility
         self.step_config_widget.setStyleSheet("""
@@ -10901,7 +11239,7 @@ class AppGUI(QMainWindow):
         info.setWordWrap(True)
         layout.addWidget(info)
 
-        layout.addWidget(BrowserComponentsPanel(dialog))
+        layout.addWidget(BrowserComponentsPanel(dialog, include_orbita='orbita' in missing))
 
         close_btn = QPushButton('Close')
         close_btn.clicked.connect(dialog.accept)
@@ -10941,6 +11279,15 @@ class AppGUI(QMainWindow):
             missing_browsers = [
                 name for name, ok in browser_installation_status().items() if not ok
             ]
+            # Orbita is required only when the user selected it as an
+            # engine. A selected-but-not-downloaded Orbita blocks Start
+            # the same way — and is NEVER silently replaced by Chromium.
+            if (
+                getattr(self, 'engine_orbita_check', None) is not None
+                and self.engine_orbita_check.isChecked()
+                and orbita_installation_status() != 'installed'
+            ):
+                missing_browsers.append('orbita')
             if missing_browsers:
                 self.log_manager.log(
                     'Cannot start: missing browser components: '
@@ -11010,9 +11357,8 @@ class AppGUI(QMainWindow):
                 'proxy_type': self.proxy_type_combo.currentText(),
                 'proxy_list': self.proxy_list_input.toPlainText(),
                 'headless': False,  # Always visible
-                'device_mode': self.device_mode_combo.currentData(),
-                'device_orientation': self.device_orientation_combo.currentData(),
-                'platforms': [self.device_mode_combo.currentData()],
+                'platforms': self._selected_devices(),
+                'custom_browser_executable': self.custom_browser_executable_input.text().strip(),
                 'imported_useragents': self.imported_useragents,
                 'imported_cookies': self.imported_cookies,
                 'content_ratio': self.content_ratio_input.value(),
@@ -11029,6 +11375,7 @@ class AppGUI(QMainWindow):
                     e for e, chk in [
                         ('Chromium', self.engine_chromium_check),
                         ('Firefox', self.engine_firefox_check),
+                        ('Orbita', self.engine_orbita_check),
                     ] if chk.isChecked()
                 ] or ['Chromium'],  # Fall back to Chromium when nothing selected
                 'referral_sources': [],
@@ -12045,27 +12392,61 @@ class AppGUI(QMainWindow):
             QMessageBox.information(self, 'Info', 'No user agents to clear.')
     
     def import_cookies(self):
-        """Import cookies from a JSON file."""
+        """Import cookies from a JSON file or a Netscape cookies.txt file.
+
+        The imported cookies are stored in the SHARED list (updated in
+        place, never rebound) — the automation worker and every browser
+        context read that same list object, so an import applies to
+        every browser started after the import, in all modes. Invalid
+        or expired entries are skipped with a count, never a crash.
+        """
         try:
             file_path, _ = QFileDialog.getOpenFileName(
                 self,
                 'Import Cookies',
                 '',
-                'JSON Files (*.json);;All Files (*)'
+                'JSON Files (*.json);;Netscape Cookies (*.txt);;All Files (*)'
             )
-            
+
             if file_path:
                 with open(file_path, 'r', encoding='utf-8') as f:
-                    raw_cookies = json.load(f)
+                    raw_text = f.read()
 
-                cookies, skipped = normalize_playwright_cookies(raw_cookies)
+                skipped = 0
+                if _looks_like_netscape_cookies(raw_text):
+                    raw_cookies, netscape_skipped = parse_netscape_cookies(raw_text)
+                    cookies, skipped = normalize_playwright_cookies(raw_cookies)
+                    skipped += netscape_skipped
+                else:
+                    raw_cookies = json.loads(raw_text)
+                    cookies, skipped = normalize_playwright_cookies(raw_cookies)
+
                 if cookies:
-                    self.imported_cookies = cookies
-                    self._set_cookies_file_label(f'{len(cookies)} cookies loaded', loaded=True)
+                    # Update IN PLACE: the worker/browser manager hold a
+                    # reference to this same list object, so the new
+                    # cookies are visible to every browser started after
+                    # this import. Rebinding (self.imported_cookies = ...)
+                    # would leave the manager pointing at the old list.
+                    self.imported_cookies[:] = cookies
+                    domains = _cookie_domains(cookies)
+                    self._set_cookies_file_label(
+                        f'{len(cookies)} cookies loaded ({len(domains)} domain(s))',
+                        loaded=True,
+                    )
                     self._cache_imported_cookies()
-                    skipped_msg = f' ({skipped} invalid skipped)' if skipped else ''
-                    self.log_manager.log(f'✓ Imported {len(cookies)} cookies from {file_path}{skipped_msg}')
-                    QMessageBox.information(self, 'Success', f'Successfully imported {len(cookies)} cookies{skipped_msg}!')
+                    skipped_msg = f' ({skipped} invalid/expired skipped)' if skipped else ''
+                    self.log_manager.log(
+                        f'✓ Imported {len(cookies)} cookies from {file_path} '
+                        f'for {len(domains)} domain(s){skipped_msg} — they '
+                        'will be applied to every browser started from now on'
+                    )
+                    QMessageBox.information(
+                        self, 'Success',
+                        f'Successfully imported {len(cookies)} cookies '
+                        f'for {len(domains)} domain(s){skipped_msg}!\n\n'
+                        'They will be applied to every browser the bot '
+                        'starts from now on.'
+                    )
                 else:
                     QMessageBox.warning(self, 'Invalid Format', 'No valid cookies found in selected file.')
         except json.JSONDecodeError as e:
@@ -12074,7 +12455,6 @@ class AppGUI(QMainWindow):
         except Exception as e:
             QMessageBox.critical(self, 'Error', f'Failed to import cookies: {str(e)}')
             self.log_manager.log(f'Failed to import cookies: {str(e)}', 'ERROR')
-    
     def clear_cookies(self):
         """Clear imported cookies."""
         if self.imported_cookies:
@@ -12086,10 +12466,10 @@ class AppGUI(QMainWindow):
             )
             
             if reply == QMessageBox.Yes:
-                self.imported_cookies = []
+                del self.imported_cookies[:]
                 self._set_cookies_file_label('No file selected', loaded=False)
                 self._cache_imported_cookies()
-                self.log_manager.log('✓ Cleared imported cookies')
+                self.log_manager.log('✓ Cleared imported cookies — browsers started from now on will run without them')
                 QMessageBox.information(self, 'Success', 'Cookies cleared successfully!')
         else:
             QMessageBox.information(self, 'Info', 'No cookies to clear.')
@@ -12126,8 +12506,16 @@ class AppGUI(QMainWindow):
             with open(file_path, 'w', encoding='utf-8') as f:
                 json.dump(self.imported_cookies, f, indent=2, ensure_ascii=False)
 
-            self.log_manager.log(f'✓ Downloaded {len(self.imported_cookies)} cookies to {file_path}')
-            QMessageBox.information(self, 'Success', f'Cookies downloaded successfully to:\n{file_path}')
+            domains = _cookie_domains(self.imported_cookies)
+            self.log_manager.log(
+                f'✓ Downloaded {len(self.imported_cookies)} cookies '
+                f'for {len(domains)} domain(s) to {file_path}'
+            )
+            QMessageBox.information(
+                self, 'Success',
+                f'Cookies downloaded successfully to:\n{file_path}\n\n'
+                f'{len(self.imported_cookies)} cookies for {len(domains)} domain(s).'
+            )
         except Exception as e:
             QMessageBox.critical(self, 'Error', f'Failed to download cookies: {str(e)}')
             self.log_manager.log(f'Failed to download cookies: {str(e)}', 'ERROR')
@@ -12206,13 +12594,13 @@ class AppGUI(QMainWindow):
             with _COOKIES_CACHE_FILE.open('rb') as f:
                 raw = f.read()
         except Exception as e:
-            self.imported_cookies = []
+            self.imported_cookies[:] = []
             self._set_cookies_file_label('No file selected', loaded=False)
             self.log_manager.log(f'Cached cookies load warning: {str(e)}', 'WARNING')
             return
 
         if not raw:
-            self.imported_cookies = []
+            self.imported_cookies[:] = []
             self._set_cookies_file_label('No file selected', loaded=False)
             self.log_manager.log(
                 'Cached cookies load warning: cache file is empty; ignoring',
@@ -12229,7 +12617,7 @@ class AppGUI(QMainWindow):
                     # Truncated, corrupted, or encrypted on another
                     # install (key is HWID + per-install salt):
                     # unrecoverable, so drop it.
-                    self.imported_cookies = []
+                    self.imported_cookies[:] = []
                     self._set_cookies_file_label('No file selected', loaded=False)
                     self.log_manager.log(
                         'Cached cookies load warning: encrypted cache could '
@@ -12243,7 +12631,7 @@ class AppGUI(QMainWindow):
                 # Cannot decrypt right now; leave the file in place so
                 # a later run with the security manager / cryptography
                 # available can still read it.
-                self.imported_cookies = []
+                self.imported_cookies[:] = []
                 self._set_cookies_file_label('No file selected', loaded=False)
                 self.log_manager.log(
                     'Cached cookies load warning: encrypted cache cannot be '
@@ -12262,14 +12650,14 @@ class AppGUI(QMainWindow):
             raw_cookies = json.loads(plaintext)
             cookies, skipped = normalize_playwright_cookies(raw_cookies)
         except Exception as e:
-            self.imported_cookies = []
+            self.imported_cookies[:] = []
             self._set_cookies_file_label('No file selected', loaded=False)
             self.log_manager.log(f'Cached cookies load warning: {str(e)}', 'WARNING')
             _COOKIES_CACHE_FILE.unlink(missing_ok=True)
             return
 
         if cookies:
-            self.imported_cookies = cookies
+            self.imported_cookies[:] = cookies
             self._set_cookies_file_label(f'{len(cookies)} cookies loaded (cache)', loaded=True)
             skipped_msg = f' ({skipped} invalid skipped)' if skipped else ''
             self.log_manager.log(f'✓ Loaded {len(cookies)} cached cookies{skipped_msg}')
@@ -12283,7 +12671,7 @@ class AppGUI(QMainWindow):
                         'Migrated legacy plaintext cookie cache to encrypted format'
                     )
         else:
-            self.imported_cookies = []
+            self.imported_cookies[:] = []
             self._set_cookies_file_label('No file selected', loaded=False)
             _COOKIES_CACHE_FILE.unlink(missing_ok=True)
     
@@ -12361,6 +12749,122 @@ class AppGUI(QMainWindow):
                 json.dump(existing, fh, indent=2)
         except Exception as e:
             self.log_manager.log(f'Could not save Grid View setting: {e}', 'WARNING')
+
+    # ========================================================================
+    # DEVICE / ENGINE / CUSTOM-EXECUTABLE SETTINGS HELPERS
+    # ========================================================================
+
+    def _save_bot_setting(self, key: str, value: Any) -> None:
+        """Write one key into bot_settings.json, keeping the other keys."""
+        try:
+            existing: Dict[str, Any] = {}
+            if _BOT_SETTINGS_FILE.exists():
+                try:
+                    with open(_BOT_SETTINGS_FILE, 'r', encoding='utf-8') as fh:
+                        existing = json.load(fh)
+                except Exception:
+                    pass
+            existing[key] = value
+            with open(_BOT_SETTINGS_FILE, 'w', encoding='utf-8') as fh:
+                json.dump(existing, fh, indent=2)
+        except Exception as e:
+            log_manager = getattr(self, 'log_manager', None)
+            if log_manager is not None:
+                log_manager.log(f'Could not save {key} setting: {e}', 'WARNING')
+
+    def _load_bot_setting(self, key: str, default: Any) -> Any:
+        """Read one key from bot_settings.json, or the default."""
+        try:
+            if _BOT_SETTINGS_FILE.exists():
+                with open(_BOT_SETTINGS_FILE, 'r', encoding='utf-8') as fh:
+                    data = json.load(fh)
+                if key in data:
+                    return data[key]
+        except Exception:
+            pass
+        return default
+
+    def _load_device_selection(self) -> List[str]:
+        """Saved device selection, defaulting to Desktop only.
+
+        Validated against the three known devices; an empty or invalid
+        stored value falls back to ['desktop'] so at least one device
+        is always selected.
+        """
+        stored = self._load_bot_setting('devices', ['desktop'])
+        if isinstance(stored, list):
+            selected = [str(item) for item in stored
+                        if str(item) in ('desktop', 'android', 'tablet')]
+            if selected:
+                return selected
+        return ['desktop']
+
+    def _save_device_selection(self) -> None:
+        self._save_bot_setting('devices', self._selected_devices())
+
+    def _on_device_check_toggled(self, _checked: bool = False) -> None:
+        """Keep at least one device selected, then persist the choice."""
+        checks = (self.device_desktop_check, self.device_android_check,
+                  self.device_tablet_check)
+        if not any(check.isChecked() for check in checks):
+            # The user just unchecked the last one — put it back.
+            sender = self.sender()
+            if sender is not None and hasattr(sender, 'setChecked'):
+                sender.setChecked(True)
+                return
+        self._save_device_selection()
+
+    def _selected_devices(self) -> List[str]:
+        """Currently checked devices, in Desktop/Android/Tablet order."""
+        selected = [
+            key for key, check in [
+                ('desktop', self.device_desktop_check),
+                ('android', self.device_android_check),
+                ('tablet', self.device_tablet_check),
+            ] if check.isChecked()
+        ]
+        return selected or ['desktop']
+
+    def _load_engine_selection(self) -> List[str]:
+        """Saved engine selection, defaulting to Chromium only."""
+        stored = self._load_bot_setting('selected_browser_engines', ['Chromium'])
+        if isinstance(stored, list):
+            selected = [str(item) for item in stored
+                        if str(item) in ('Chromium', 'Firefox', 'Orbita')]
+            if selected:
+                return selected
+        return ['Chromium']
+
+    def _save_engine_selection(self, _checked: bool = False) -> None:
+        selected = [
+            name for name, check in [
+                ('Chromium', self.engine_chromium_check),
+                ('Firefox', self.engine_firefox_check),
+                ('Orbita', self.engine_orbita_check),
+            ] if check.isChecked()
+        ]
+        self._save_bot_setting('selected_browser_engines', selected or ['Chromium'])
+
+    def _load_custom_browser_executable(self) -> str:
+        """Saved custom browser executable path ('' = use the engine)."""
+        stored = self._load_bot_setting('custom_browser_executable', '')
+        return str(stored) if isinstance(stored, str) else ''
+
+    def _save_custom_browser_executable(self) -> None:
+        self._save_bot_setting(
+            'custom_browser_executable',
+            self.custom_browser_executable_input.text().strip(),
+        )
+
+    def _browse_custom_browser_executable(self) -> None:
+        """Let the user pick a browser executable file for the custom path."""
+        file_path, _ = QFileDialog.getOpenFileName(
+            self, 'Select browser executable', '',
+            'Executables (*.exe);;All files (*)',
+        )
+        if file_path:
+            self.custom_browser_executable_input.setText(file_path)
+            self._save_custom_browser_executable()
 
     def _get_ad_selector_data_from_widget(self) -> List[Dict[str, Any]]:
         """Read current selector list + checked state from the QListWidget."""

@@ -7,9 +7,12 @@ import importlib.metadata
 import os
 import platform
 import re
+import shutil
 import subprocess
 import sys
+import urllib.error
 import urllib.request
+import zipfile
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable, Dict, Iterable, Optional
@@ -18,10 +21,16 @@ from PySide6.QtCore import QObject, QThread, Signal, Slot
 from PySide6.QtWidgets import QGroupBox, QHBoxLayout, QLabel, QPushButton, QProgressBar, QVBoxLayout, QWidget
 
 from app_runtime import (
+    ORBITA_MAJOR_CANDIDATES,
+    ORBITA_WINDOWS_DOWNLOAD_URL,
     SUPPORTED_BROWSERS,
     app_data_path,
+    browser_health,
     browser_installation_status,
     install_missing_browsers_streaming,
+    orbita_browser_path,
+    orbita_browser_root,
+    orbita_installation_status,
     run_command_streaming,
 )
 
@@ -61,14 +70,28 @@ class RequirementStatus:
 
 def package_status() -> list[RequirementStatus]:
     result = []
+    pinned = _pinned_requirements()
     for requirement in REQUIRED_PACKAGES:
         module_name = {"python-dateutil": "dateutil"}.get(requirement, requirement)
         try:
             version = importlib.metadata.version(requirement)
             importlib.import_module(module_name)
-            result.append(RequirementStatus(requirement, "Installed", version))
         except (ImportError, importlib.metadata.PackageNotFoundError):
             result.append(RequirementStatus(requirement, "Missing"))
+            continue
+        # A present-but-wrong version is Broken, not Installed: the app
+        # was built against the pinned version in requirements.txt, and
+        # a drifted version can break it silently. Repair re-installs
+        # the pinned spec.
+        pinned_spec = pinned.get(requirement.lower(), "")
+        pinned_version = pinned_spec.split("==", 1)[1] if "==" in pinned_spec else ""
+        if pinned_version and version != pinned_version:
+            result.append(RequirementStatus(
+                requirement, "Broken",
+                f"installed {version}, pinned {pinned_version}",
+            ))
+        else:
+            result.append(RequirementStatus(requirement, "Installed", version))
     return result
 
 
@@ -82,8 +105,120 @@ def vcredist_status() -> RequirementStatus:
     if platform.system() != "Windows":
         return RequirementStatus("Microsoft Visual C++ Runtime", "Not applicable")
     system_root = Path(os.environ.get("SystemRoot", r"C:\Windows"))
-    installed = any((system_root / "System32" / name).exists() for name in ("vcruntime140.dll", "msvcp140.dll"))
-    return RequirementStatus("Microsoft Visual C++ Runtime", "Installed" if installed else "Missing")
+    dlls = ("vcruntime140.dll", "msvcp140.dll")
+    present = [name for name in dlls if (system_root / "System32" / name).exists()]
+    if len(present) == len(dlls):
+        return RequirementStatus("Microsoft Visual C++ Runtime", "Installed")
+    if present:
+        # One DLL present, the other missing: a partial install, not a
+        # healthy one. The old any() check called this Installed.
+        return RequirementStatus(
+            "Microsoft Visual C++ Runtime", "Partial",
+            f"only {', '.join(present)} found",
+        )
+    return RequirementStatus("Microsoft Visual C++ Runtime", "Missing")
+
+
+def orbita_status() -> RequirementStatus:
+    """Status of the bot's own Orbita copy (Downloads section item).
+
+    Installed = chrome.exe exists in the bot's Orbita folder AND reports
+    its version; Broken = the file exists but cannot run; Missing = not
+    downloaded yet. Never looks in any GoLogin folder.
+    """
+    state = orbita_installation_status()
+    if state == "installed":
+        return RequirementStatus("Orbita Browser", "Installed", str(orbita_browser_path()))
+    if state == "broken":
+        return RequirementStatus(
+            "Orbita Browser", "Broken",
+            "chrome.exe present but does not run — Repair re-downloads it",
+        )
+    return RequirementStatus("Orbita Browser", "Missing")
+
+
+def download_orbita_browser(progress_cb: Callable[[int, str], None]) -> tuple[bool, str]:
+    """Download Orbita into the bot's own folder and extract it.
+
+    Runs on a worker thread (called from the Downloads row action).
+    Tries each major in ORBITA_MAJOR_CANDIDATES in order against
+    GoLogin's public Orbita download (URL verified from GoLogin's own
+    public Python SDK); the first major that answers HTTP 200 wins.
+    The ZIP is extracted the same way the SDK does it — first
+    subfolder's contents move into orbita-browser-{major}/, so
+    chrome.exe lands at the top. Progress is real (bytes downloaded
+    of the server-reported total). A failed download leaves no
+    half-extracted folder behind. No GoLogin app or folder is involved.
+    """
+    if platform.system() != "Windows":
+        return False, "Orbita download is only available on Windows."
+    root = orbita_browser_root()
+    root.mkdir(parents=True, exist_ok=True)
+
+    def _report(block_num: int, block_size: int, total_size: int) -> None:
+        if total_size > 0:
+            downloaded = block_num * block_size
+            percent = min(100, int(downloaded * 100 / total_size))
+            progress_cb(
+                percent,
+                f"Downloading\u2026 {downloaded / 1_000_000:.1f} MB of "
+                f"{total_size / 1_000_000:.1f} MB",
+            )
+        else:
+            progress_cb(-1, "Downloading\u2026")
+
+    last_error = ""
+    for major in ORBITA_MAJOR_CANDIDATES:
+        url = ORBITA_WINDOWS_DOWNLOAD_URL.format(major=major)
+        target = root / f"orbita-browser-temp-{major}.zip"
+        extracted_dir = root / f"orbita-browser-{major}"
+        temp_extract_dir = root / f"temp-extract-{major}"
+        try:
+            urllib.request.urlretrieve(url, target, reporthook=_report)
+        except urllib.error.HTTPError as exc:
+            # 404 = this major is not published yet — try the next one.
+            # Any other HTTP error is a real failure, not a missing major.
+            last_error = f"Orbita {major}: HTTP {exc.code}"
+            target.unlink(missing_ok=True)
+            if exc.code == 404:
+                continue
+            return False, last_error
+        except (OSError, urllib.error.URLError) as exc:
+            target.unlink(missing_ok=True)
+            return False, f"Orbita download failed: {exc}"
+        try:
+            if target.stat().st_size < 1_000_000 or target.read_bytes()[:4] != b"PK\x03\x04":
+                return False, "Downloaded Orbita archive failed verification."
+            progress_cb(-1, "Extracting\u2026")
+            shutil.rmtree(extracted_dir, ignore_errors=True)
+            shutil.rmtree(temp_extract_dir, ignore_errors=True)
+            temp_extract_dir.mkdir(parents=True, exist_ok=True)
+            with zipfile.ZipFile(target, "r") as zip_ref:
+                zip_ref.extractall(temp_extract_dir)
+            extracted_dir.mkdir(parents=True, exist_ok=True)
+            subfolders = [
+                entry for entry in temp_extract_dir.iterdir() if entry.is_dir()
+            ]
+            if subfolders:
+                for item in subfolders[0].iterdir():
+                    shutil.move(str(item), str(extracted_dir / item.name))
+            else:
+                # No wrapper folder — the files are already at the top.
+                for item in temp_extract_dir.iterdir():
+                    shutil.move(str(item), str(extracted_dir / item.name))
+            shutil.rmtree(temp_extract_dir, ignore_errors=True)
+            target.unlink(missing_ok=True)
+        except (OSError, zipfile.BadZipFile) as exc:
+            shutil.rmtree(extracted_dir, ignore_errors=True)
+            shutil.rmtree(temp_extract_dir, ignore_errors=True)
+            target.unlink(missing_ok=True)
+            return False, f"Orbita extraction failed: {exc}"
+        exe = extracted_dir / "chrome.exe"
+        if exe.is_file() and orbita_installation_status() == "installed":
+            return True, f"Orbita {major} is ready."
+        shutil.rmtree(extracted_dir, ignore_errors=True)
+        return False, f"Orbita {major} downloaded but chrome.exe did not verify."
+    return False, last_error or "No Orbita version could be downloaded."
 
 
 def _parse_download_progress(text: str) -> Optional[tuple[int, str]]:
@@ -163,24 +298,39 @@ class _DownloadRow(QWidget):
         elif status.status == "Missing" or status.status.endswith(" Missing"):
             self._state.setText(status.status)
             self._state.setStyleSheet("color: #b91c1c; font-weight: bold;")
+        elif status.status in ("Broken", "Partial"):
+            self._state.setText(f"{status.status}{detail}")
+            self._state.setStyleSheet("color: #b45309; font-weight: bold;")
         elif status.status == "Not applicable":
             self._state.setText("Not applicable")
             self._state.setStyleSheet("color: #6b7280;")
         else:
             self._state.setText(f"{status.status}{detail}")
             self._state.setStyleSheet("")
+        # Repair exists ONLY for a genuinely broken/partial item. A
+        # healthy item shows the green tick and no action at all — the
+        # old code offered Repair on every healthy row, which is why
+        # users asked "repair q ha?". A missing item offers Download.
         if self._action is None:
             self._button.setText("View Details")
             self._button.setEnabled(False)
+            self._button.setVisible(True)
         elif status.status in _INSTALLED_LIKE:
-            self._button.setText("Repair")
-            self._button.setEnabled(True)
+            self._button.setVisible(False)
         elif status.status == "Not applicable":
             self._button.setText("Download")
             self._button.setEnabled(False)
+            self._button.setVisible(True)
+        elif status.status in ("Broken", "Partial"):
+            self._button.setText("Repair")
+            self._button.setEnabled(True)
+            self._button.setVisible(True)
+            self._button.setToolTip("Reinstalls this component")
         else:
             self._button.setText("Download")
             self._button.setEnabled(True)
+            self._button.setVisible(True)
+            self._button.setToolTip("")
 
     def set_progress(self, percent: int, text: str) -> None:
         self._bar.setVisible(True)
@@ -248,8 +398,10 @@ class SystemRequirementsPanel(QGroupBox):
     progress (percent / MB downloaded of total) parsed from the
     installer's own output. A finished download auto-installs (the
     install is part of the same action — no second click) and the row
-    then shows a green tick + "Installed". Installed items keep the
-    tick and offer Repair. Progress is never faked: if the installer
+    then shows a green tick + "Installed". Healthy items show the
+    green tick only, with NO action button — Repair is offered only
+    when a row is genuinely Broken or Partial (tooltip: "Reinstalls
+    this component"). Progress is never faked: if the installer
     reports no measurable total, the bar is indeterminate with honest
     "working" text instead of an invented percentage.
     """
@@ -266,10 +418,11 @@ class SystemRequirementsPanel(QGroupBox):
         layout.setSpacing(10)
         self._add_row(layout, "Chromium Browser",
                       lambda cb, b="chromium": self._install_browser(b, cb),
-                      lambda: RequirementStatus("Chromium Browser", "Installed" if browser_installation_status().get("chromium", False) else "Missing"))
+                      lambda: self._browser_status("Chromium Browser", "chromium"))
         self._add_row(layout, "Firefox Browser",
                       lambda cb, b="firefox": self._install_browser(b, cb),
-                      lambda: RequirementStatus("Firefox Browser", "Installed" if browser_installation_status().get("firefox", False) else "Missing"))
+                      lambda: self._browser_status("Firefox Browser", "firefox"))
+        self._add_row(layout, "Orbita Browser", download_orbita_browser, orbita_status)
         self._add_row(layout, "Python Runtime", None, runtime_status)
         self._add_row(layout, "Required Libraries", self._install_libraries,
                       self._library_summary)
@@ -296,6 +449,23 @@ class SystemRequirementsPanel(QGroupBox):
         layout.addWidget(row)
         self._rows[name] = row
         self._refreshers[name] = refresher
+
+    def _browser_status(self, name: str, browser: str) -> RequirementStatus:
+        """Real health for a Playwright browser row.
+
+        'installed' only when the executable exists AND reports its
+        version; 'broken' when it exists but cannot run (Repair
+        re-installs it); 'missing' when there is no executable.
+        """
+        state = browser_health().get(browser, "missing")
+        if state == "installed":
+            return RequirementStatus(name, "Installed")
+        if state == "broken":
+            return RequirementStatus(
+                name, "Broken",
+                "executable present but does not run — Repair re-installs it",
+            )
+        return RequirementStatus(name, "Missing")
 
     def _library_summary(self) -> RequirementStatus:
         missing = [item.name for item in package_status() if item.status == "Missing"]
@@ -420,8 +590,10 @@ class SystemRequirementsPanel(QGroupBox):
     def refresh(self) -> None:
         for name, row in self._rows.items():
             row.set_status(self._refreshers[name]())
-        browsers = browser_installation_status()
-        self.all_installed_changed.emit(all(browsers.values()))
+        health = browser_health()
+        self.all_installed_changed.emit(
+            all(state == "installed" for state in health.values())
+        )
 
 
 class BrowserComponentsPanel(QGroupBox):
@@ -437,8 +609,9 @@ class BrowserComponentsPanel(QGroupBox):
 
     all_installed_changed = Signal(bool)
 
-    def __init__(self, parent=None) -> None:
+    def __init__(self, parent=None, include_orbita: bool = False) -> None:
         super().__init__("Required Components", parent)
+        self._include_orbita = include_orbita
         self._threads: list[QThread] = []
         self._workers: list[_InstallWorker] = []
         self._rows: dict[str, _DownloadRow] = {}
@@ -457,25 +630,46 @@ class BrowserComponentsPanel(QGroupBox):
             row.button.clicked.connect(lambda _checked=False, r=row: self._start_download(r))
             layout.addWidget(row)
             self._rows[browser] = row
+        if include_orbita:
+            # Orbita is only listed when the user actually selected it
+            # as an engine: it is an optional browser, not a requirement
+            # for every run. Its download goes to the bot's own folder
+            # (no GoLogin app needed).
+            row = _DownloadRow("Orbita Browser", download_orbita_browser, self)
+            row.button.clicked.connect(lambda _checked=False, r=row: self._start_download(r))
+            layout.addWidget(row)
+            self._rows["orbita"] = row
         self.refresh()
 
     def missing_browsers(self) -> list[str]:
-        return [name for name, installed in browser_installation_status().items() if not installed]
+        health = browser_health()
+        missing = [name for name, state in health.items() if state != "installed"]
+        if self._include_orbita and orbita_installation_status() != "installed":
+            missing.append("orbita")
+        return missing
 
     def all_installed(self) -> bool:
         return not self.missing_browsers()
 
     def refresh(self) -> None:
-        browsers = browser_installation_status()
+        health = browser_health()
         busy = any(thread.isRunning() for thread in self._threads)
         for browser in SUPPORTED_BROWSERS:
-            installed = browsers.get(browser, False)
+            state = health.get(browser, "missing")
             self._rows[browser].set_status(
-                RequirementStatus(browser, "Installed" if installed else "Missing")
+                RequirementStatus(
+                    browser,
+                    "Installed" if state == "installed"
+                    else "Broken" if state == "broken" else "Missing",
+                )
             )
             if busy:
                 self._rows[browser].button.setEnabled(False)
-        self.all_installed_changed.emit(all(browsers.values()))
+        if "orbita" in self._rows:
+            self._rows["orbita"].set_status(orbita_status())
+            if busy:
+                self._rows["orbita"].button.setEnabled(False)
+        self.all_installed_changed.emit(not self.missing_browsers())
 
     def _start_download(self, row: _DownloadRow) -> None:
         if any(thread.isRunning() for thread in self._threads):
