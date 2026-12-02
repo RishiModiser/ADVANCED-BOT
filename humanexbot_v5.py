@@ -479,7 +479,7 @@ class DragDropTextEdit(QTextEdit):
                             )
                             continue
                         chunks = []
-                        with open(file_path, 'r', encoding='utf-8') as f:
+                        with open(file_path, 'r', encoding='utf-8-sig') as f:
                             while True:
                                 chunk = f.read(self._DROP_READ_CHUNK_SIZE)
                                 if not chunk:
@@ -4882,6 +4882,52 @@ class BrowserManager:
         except (OSError, subprocess.SubprocessError):
             return 0
 
+    @staticmethod
+    async def wait_for_orphans_gone(timeout: float = 3.0) -> int:
+        """Wait until browsers killed by close_orphaned_browsers() have actually exited.
+
+        Stop-Process is fire-and-forget: the kill is issued and the
+        call returns while the window is still dying (~0.5–2 s).
+        Launching the pool immediately shows TWO windows (dying
+        orphan + new one) until the orphan finishes dying. Poll for
+        matching processes (same profiles-root command-line match
+        as the killer) until none remain or the timeout elapses,
+        then return how many are still present (0 = all gone).
+        Never raises.
+        """
+        profiles_root = str(app_data_path("profiles"))
+        deadline = time.monotonic() + max(0.0, timeout)
+        while True:
+            remaining = 0
+            try:
+                if sys.platform.startswith("win"):
+                    script = (
+                        "$root = '" + profiles_root.replace("'", "''") + "'; "
+                        "$procs = Get-CimInstance Win32_Process -Filter "
+                        "\"Name='chrome.exe' OR Name='firefox.exe'\" | "
+                        "Where-Object { $_.CommandLine -and $_.CommandLine.IndexOf($root, [System.StringComparison]::OrdinalIgnoreCase) -ge 0 }; "
+                        "$procs.Count"
+                    )
+                    result = subprocess.run(
+                        ["powershell", "-NoProfile", "-NonInteractive", "-Command", script],
+                        capture_output=True, text=True, timeout=10,
+                        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+                    )
+                    remaining = int((result.stdout or "0").strip().split()[-1])
+                else:
+                    result = subprocess.run(
+                        ["pgrep", "-f", profiles_root],
+                        capture_output=True, text=True, timeout=10,
+                    )
+                    remaining = len([line for line in (result.stdout or "").splitlines() if line.strip()])
+            except (OSError, ValueError, subprocess.SubprocessError):
+                return 0
+            if remaining <= 0:
+                return 0
+            if time.monotonic() >= deadline:
+                return remaining
+            await asyncio.sleep(0.25)
+
 
 # ============================================================================
 # AUTOMATION WORKER (Background Thread)
@@ -5106,7 +5152,12 @@ class AutomationWorker(QObject):
             self.emit_log(f'⚠ Starting with {len(working)} working prox(y/ies); {len(dead) + len(detected_dead)} dead prox(y/ies) removed from the queue.', 'WARNING')
         return True
 
-    MAX_SLOT_REPLACEMENTS = 3
+    # R18: raised from 3 — a slot that dies on repeated failures is
+    # respawned so the thread count stays at N while recovery is
+    # possible. 100 is effectively unbounded for real runs (each
+    # respawn cycle costs the slot's own backoff); proxy exhaustion
+    # still stops the run by design.
+    MAX_SLOT_REPLACEMENTS = 100
 
     async def _run_slot_pool(self, make_slot, num_concurrent: int) -> None:
         """Run exactly N browser slots, respawning failed ones (bounded).
@@ -5180,6 +5231,7 @@ class AutomationWorker(QObject):
                         f'(replacement {replacements[slot_num]}/{self.MAX_SLOT_REPLACEMENTS})…'
                     )
                     _spawn(slot_num)
+                    self.emit_log(f'Threads: {len(tasks)}/{requested} maintained')
                 elif reason == 'failures':
                     self.emit_log(
                         f'[Browser {slot_num}] ⛔ Slot stopped permanently after repeated failures — '
@@ -5619,9 +5671,12 @@ class AutomationWorker(QObject):
         zoom_percent = max(1, int(zoom_factor * 100))
         zoom_label = context_name.replace('Browser ', 'THREAD ') if context_name else 'THREAD'
         engine = getattr(context, '_humanex_engine', 'chromium')
-        if engine != 'chromium':
+        # R18: Orbita is Chromium-based and supports CDP
+        # setPageScaleFactor — the strict 'chromium' check skipped
+        # zoom on every Orbita context. Firefox stays skipped (no CDP).
+        if engine not in ('chromium', 'orbita'):
             self.emit_log(
-                f'[{zoom_label}] Browser zoom requires Chromium; '
+                f'[{zoom_label}] Browser zoom requires Chromium or Orbita; '
                 f'{engine.title()} context left unchanged.',
                 'WARNING',
             )
@@ -5730,9 +5785,9 @@ class AutomationWorker(QObject):
             context.on('page', _on_new_page)
 
         if context_name:
-            self.emit_log(f'[{zoom_label}] Automatic Chrome zoom enabled ({zoom_percent}%).')
+            self.emit_log(f'[{zoom_label}] Zoom out enabled ({zoom_percent}%).')
         else:
-            self.emit_log(f'Automatic Chrome zoom enabled ({zoom_percent}%).')
+            self.emit_log(f'Zoom out enabled ({zoom_percent}%).')
     
     async def _stop_all(self):
         """Cancel every pending task on the worker loop, then close all
@@ -8076,7 +8131,8 @@ class AutomationWorker(QObject):
                                      random_click_ratio=0.5,
                                      custom_random_targets=None,
                                      selected_browser_engines=None,
-                                     num_concurrent: Optional[int] = None):
+                                     num_concurrent: Optional[int] = None,
+                                     slot_platform: Optional[str] = None):
         """Execute a single browser profile with one page."""
         # M5: specific Playwright exceptions for the page-close below.
         from playwright.async_api import Error as PlaywrightError, TimeoutError as PlaywrightTimeoutError
@@ -8085,11 +8141,13 @@ class AutomationWorker(QObject):
             # none selected. Computed up front so the High CPC branch
             # below uses the same rotated engine as normal mode.
             engines = selected_browser_engines or ['Chromium']
-            engine = engines[profile_num % len(engines)]
+            engine = engines[(profile_num - 1) % len(engines)]
             # Check if HIGH CPC/CPM Mode is enabled
             if high_cpc_enabled and high_cpc_url and high_cpc_target:
                 # Execute HIGH CPC/CPM Mode instead of normal mode
-                platform = random.choice(platforms)
+                # R18: device is assigned per slot (round-robin) by
+                # the caller — a slot keeps its device across profiles.
+                platform = slot_platform if slot_platform is not None else 'desktop'
                 return await self.execute_high_cpc_mode(
                     profile_num, high_cpc_url, high_cpc_target,
                     high_cpc_stay_time, consent_manager, platform,
@@ -8099,8 +8157,9 @@ class AutomationWorker(QObject):
                 )
             
             # Normal mode execution (existing code)
-            # Select random platform for this profile
-            platform = random.choice(platforms)
+            # R18: device is assigned per slot (round-robin) by the
+            # caller — a slot keeps its device across profiles.
+            platform = slot_platform if slot_platform is not None else 'desktop'
             
             # Determine time to spend based on random_time_enabled
             if random_time_enabled:
@@ -8254,8 +8313,9 @@ class AutomationWorker(QObject):
         # M5: specific Playwright exceptions for the page-close below.
         from playwright.async_api import Error as PlaywrightError, TimeoutError as PlaywrightTimeoutError
         try:
-            # Select random platform for this browser
-            platform = random.choice(platforms)
+            # R18: device is assigned per browser (round-robin) —
+            # slot N gets platforms[(N - 1) % len(platforms)].
+            platform = platforms[(browser_num - 1) % len(platforms)] if platforms else 'desktop'
             
             self.emit_log(f'━━━ Browser {browser_num} | Platform: {platform} | Opening {num_tabs} tabs ━━━')
             
@@ -8271,7 +8331,7 @@ class AutomationWorker(QObject):
             _engines = self.config.get('selected_browser_engines') or ['Chromium']
             context = await self.browser_manager.create_context(
                 platform,
-                engine=_engines[browser_num % len(_engines)],
+                engine=_engines[(browser_num - 1) % len(_engines)],
                 window_bounds=window_bounds,
             )
             if not context:
@@ -8480,6 +8540,10 @@ class AutomationWorker(QObject):
         # capped at 30s); the slot stops after MAX_CONSECUTIVE_FAILURES.
         consecutive_failures = 0
         MAX_CONSECUTIVE_FAILURES = 5
+        # R18: one device per slot, round-robin — random.choice gave
+        # 1-1-1 only ~22% of the time with 3 platforms + 3 threads.
+        # Computed once so the slot keeps its device across profiles.
+        slot_platform = platforms[(browser_index - 1) % len(platforms)] if platforms else 'desktop'
 
         while self.running:
             if consecutive_failures >= MAX_CONSECUTIVE_FAILURES:
@@ -8555,6 +8619,7 @@ class AutomationWorker(QObject):
                     custom_random_targets=custom_random_targets,
                     selected_browser_engines=[browser_engine],
                     num_concurrent=num_concurrent,
+                    slot_platform=slot_platform,
                 )
 
                 if result:
@@ -8585,6 +8650,9 @@ class AutomationWorker(QObject):
                         )
                         retry_proxy   = None
                         proxy_retries = 0
+                        # R18: a proxy rotation is not a consecutive
+                        # failure — the proxy was at fault, not the slot.
+                        consecutive_failures = 0
                     elif current_proxy and proxy_manager.proxy_enabled and proxy_retries < 3:
                         self.emit_log(
                             f'[Browser {browser_index}] ✗ Profile failed — retrying with same proxy',
@@ -8612,6 +8680,9 @@ class AutomationWorker(QObject):
                     )
                     retry_proxy   = None
                     proxy_retries = 0
+                    # R18: a proxy rotation is not a consecutive
+                    # failure — the proxy was at fault, not the slot.
+                    consecutive_failures = 0
                 elif current_proxy and proxy_manager.proxy_enabled and proxy_retries < 3:
                     self.emit_log(
                         f'[Browser {browser_index}] 🔄 Browser crashed — retrying with same proxy',
@@ -8676,6 +8747,17 @@ class AutomationWorker(QObject):
             orphaned = BrowserManager.close_orphaned_browsers()
             if orphaned:
                 self.emit_log(f'✓ Closed {orphaned} leftover browser process(es) from a previous run', 'WARNING')
+                # R18: Stop-Process is fire-and-forget — the killed
+                # window takes ~0.5–2 s to die, and launching the pool
+                # immediately shows 2 windows (dying orphan + new one)
+                # until it finishes dying. Wait for the orphans to be
+                # actually gone first (max 3 s), then proceed regardless.
+                still_there = await BrowserManager.wait_for_orphans_gone()
+                if still_there:
+                    self.emit_log(
+                        f'⚠ {still_there} leftover browser process(es) still exiting — continuing anyway',
+                        'WARNING',
+                    )
 
             # Check if RPA mode is enabled
             rpa_mode = self.config.get('rpa_mode', False)
@@ -8785,6 +8867,10 @@ class AutomationWorker(QObject):
                 # doubling, capped at 30s); the slot stops after 5.
                 consecutive_failures = 0
                 MAX_CONSECUTIVE_FAILURES = 5
+                # R18: one device per slot, round-robin — the slot
+                # keeps its device across restarts (was random.choice
+                # per loop iteration).
+                slot_platform = platforms[(concurrent_num - 1) % len(platforms)]
 
                 # Continuous loop - runs indefinitely until stopped or no more proxies
                 while self.running:
@@ -8803,8 +8889,8 @@ class AutomationWorker(QObject):
                         if not self.running:
                             break
                         
-                        # Select random platform for this concurrent browser
-                        platform = random.choice(platforms)
+                        # R18: slot device from the round-robin assignment above.
+                        platform = slot_platform
                         
                         # Check proxy availability and determine which proxy to use
                         if proxy_manager.proxy_enabled:
@@ -8829,7 +8915,7 @@ class AutomationWorker(QObject):
                             platform=platform,
                             use_proxy=proxy_manager.proxy_enabled,
                             proxy_override=retry_proxy,
-                            engine=_engines[concurrent_num % len(_engines)],
+                            engine=_engines[(concurrent_num - 1) % len(_engines)],
                             window_bounds=window_bounds,
                         )
                         
@@ -8909,6 +8995,9 @@ class AutomationWorker(QObject):
                             self.emit_log(f'[Browser {concurrent_num}] ⚠ Proxy failure — moving to next proxy', 'WARNING')
                             retry_proxy = None
                             proxy_retries = 0
+                            # R18: a proxy rotation is not a consecutive
+                            # failure — the proxy was at fault, not the slot.
+                            consecutive_failures = 0
                         elif used_proxy and proxy_manager.proxy_enabled and proxy_retries < 3:
                             self.emit_log(f'[Browser {concurrent_num}] 🔄 Browser crashed — retrying with same proxy', 'WARNING')
                             retry_proxy = used_proxy
@@ -9984,6 +10073,12 @@ class AppGUI(QMainWindow):
                 color: #1f2937;
                 font-size: 13px;
             }
+            QGroupBox#dangerSection {
+                border: 1px solid #dc2626;
+            }
+            QGroupBox#dangerSection::title {
+                color: #dc2626;
+            }
             QPushButton {
                 background-color: #eef0f2;
                 color: #1f2937;
@@ -10179,6 +10274,23 @@ class AppGUI(QMainWindow):
                 height: 16px;
                 margin: -5px 0;
                 border-radius: 8px;
+            }
+            QSlider[accentRed="true"]::groove:horizontal {
+                height: 8px;
+                background: #e5e7eb;
+                border-radius: 4px;
+            }
+            QSlider[accentRed="true"]::sub-page:horizontal {
+                background: #dc2626;
+                border-radius: 4px;
+            }
+            QSlider[accentRed="true"]::handle:horizontal {
+                background: white;
+                border: 2px solid #dc2626;
+                width: 18px;
+                height: 18px;
+                margin: -6px 0;
+                border-radius: 9px;
             }
             QProgressBar {
                 border: 1px solid #d1d5db;
@@ -10870,6 +10982,9 @@ class AppGUI(QMainWindow):
         self.number_of_browsers_slider = QSlider(Qt.Horizontal)
         self.number_of_browsers_slider.setRange(1, 240)
         self.number_of_browsers_slider.setValue(1)
+        # R18: shared red slider style with the Random Ad Click
+        # ratio slider (one accentRed QSS block).
+        self.number_of_browsers_slider.setProperty('accentRed', True)
         self.number_of_browsers_slider.setToolTip(
             'Number of browser windows to launch simultaneously. '
             'Example: 20 = instantly opens 20 browser windows at once'
@@ -10888,7 +11003,12 @@ class AppGUI(QMainWindow):
         self.zoom_level_combo = QComboBox()
         for zoom_level in ZOOM_LEVELS:
             self.zoom_level_combo.addItem(f'{zoom_level}%', zoom_level)
-        self.zoom_level_combo.setCurrentIndex(ZOOM_LEVELS.index(ZOOM_OUT_PERCENT_DEFAULT))
+        # R18: persist the picked level in bot_settings.json (it
+        # used to reset to 25% on every launch).
+        self.zoom_level_combo.setCurrentIndex(
+            ZOOM_LEVELS.index(self._load_zoom_level_setting())
+        )
+        self.zoom_level_combo.currentIndexChanged.connect(self._save_zoom_level_setting)
         self.zoom_level_combo.setEnabled(True)
         zoom_level_row.addWidget(self.zoom_level_combo)
         zoom_level_row.addStretch()
@@ -11115,12 +11235,16 @@ class AppGUI(QMainWindow):
         
         # ── Random Ad Click Settings ──────────────────────────────────────
         random_ad_group = QGroupBox('🎯 Random Ad Click Settings')
+        # R18: red section accent (border + title only — a full red
+        # background would read as an error state; danger red already
+        # means destructive elsewhere in this UI).
+        random_ad_group.setObjectName('dangerSection')
         random_ad_layout = QVBoxLayout()
         random_ad_layout.setSpacing(12)
 
-        # Section title label in red
+        # Section title label — red accent to match the dangerSection border
         random_ad_title = QLabel('Random Ad Click Settings')
-        random_ad_title.setStyleSheet('color: #1f2937; font-weight: bold; font-size: 13px;')
+        random_ad_title.setStyleSheet('color: #dc2626; font-weight: bold; font-size: 13px;')
         random_ad_layout.addWidget(random_ad_title)
 
         # Single main toggle
@@ -11137,6 +11261,9 @@ class AppGUI(QMainWindow):
         self.random_click_ratio_slider = QSlider(Qt.Horizontal)
         self.random_click_ratio_slider.setRange(1, 100)
         self.random_click_ratio_slider.setValue(50)
+        # R18: shared red slider style with the Number of Browsers
+        # slider (one accentRed QSS block).
+        self.random_click_ratio_slider.setProperty('accentRed', True)
         self.random_click_ratio_label = QLabel('50%')
         self.random_click_ratio_label.setStyleSheet('color: #1f2937; font-weight: bold; min-width: 40px;')
         self.random_click_ratio_slider.valueChanged.connect(
@@ -11211,7 +11338,10 @@ class AppGUI(QMainWindow):
         self.engine_chromium_check.toggled.connect(self._save_engine_selection)
         browser_engine_layout.addWidget(self.engine_chromium_check)
 
-        self.engine_firefox_check = QCheckBox('Firefox')
+        # R18: the bot's Firefox IS the Playwright build, which
+        # Windows brands as "Nightly" (mozilla-central build) —
+        # the label now says so; no launch change.
+        self.engine_firefox_check = QCheckBox('Firefox (Playwright build)')
         self.engine_firefox_check.setChecked('Firefox' in _saved_engines)
         self.engine_firefox_check.toggled.connect(self._save_engine_selection)
         browser_engine_layout.addWidget(self.engine_firefox_check)
@@ -11522,7 +11652,7 @@ class AppGUI(QMainWindow):
                 # file into the editor (P3-22).
                 if os.path.getsize(file_path) > 5 * 1024 * 1024:
                     raise ValueError('Proxy file is larger than 5 MB.')
-                with open(file_path, 'r', encoding='utf-8') as f:
+                with open(file_path, 'r', encoding='utf-8-sig') as f:
                     proxies = f.read()
                     current_text = self.proxy_list_input.toPlainText()
                     if current_text.strip():
@@ -11670,8 +11800,7 @@ class AppGUI(QMainWindow):
             item = QListWidgetItem(action)
             self.action_toolbox.addItem(item)
         
-        toolbox_layout.addWidget(self.action_toolbox)
-        toolbox_layout.addStretch()
+        toolbox_layout.addWidget(self.action_toolbox, 1)
         visual_layout.addWidget(toolbox_panel, 1)
         
         # Center: Workflow List
@@ -11697,7 +11826,7 @@ class AppGUI(QMainWindow):
         workflow_layout.addWidget(
             self._wrap_list_with_empty_state(
                 self.workflow_list, 'No steps yet — drag an action from the toolbox.'
-            )
+            ), 1
         )
         
         # Workflow buttons
@@ -11716,7 +11845,6 @@ class AppGUI(QMainWindow):
         workflow_btn_layout.addWidget(clear_workflow_btn)
         
         workflow_layout.addLayout(workflow_btn_layout)
-        workflow_layout.addStretch()
         visual_layout.addWidget(workflow_panel, 3)
         
         # Right: Step Configuration
@@ -11782,8 +11910,7 @@ class AppGUI(QMainWindow):
         config_scroll.setMinimumWidth(220)
         config_scroll.setMaximumWidth(340)
         
-        config_layout.addWidget(config_scroll)
-        config_layout.addStretch()
+        config_layout.addWidget(config_scroll, 1)
         visual_layout.addWidget(config_panel, 2)
         
         script_tabs.addTab(visual_widget, 'Visual Builder')
@@ -11827,11 +11954,11 @@ class AppGUI(QMainWindow):
             }
         """)
         self.script_editor.textChanged.connect(self._on_script_text_changed)
-        json_layout.addWidget(self.script_editor)
+        json_layout.addWidget(self.script_editor, 1)
         
         script_tabs.addTab(json_widget, 'JSON Editor')
         
-        main_layout.addWidget(script_tabs)
+        main_layout.addWidget(script_tabs, 1)
         
         # Script buttons
         btn_layout = QHBoxLayout()
@@ -11875,9 +12002,7 @@ class AppGUI(QMainWindow):
         # Initialize workflow data storage
         self.workflow_steps = []
         self.syncing = False  # Prevent recursive syncing
-        
-        main_layout.addStretch(1)
-        
+
         scroll_area.setWidget(widget)
         return scroll_area
     
@@ -12207,6 +12332,13 @@ class AppGUI(QMainWindow):
     def start_automation(self):
         """Start the automation process."""
         try:
+            # R18: block a fast double-click from the first statement.
+            # The P3-7 guard below only sees a worker AFTER it is created,
+            # so a second click landing in the config-build window used to
+            # spawn a second run (2 windows for N=1). The button stays
+            # disabled until automation_finished() (success path) or until
+            # an early return below re-enables it.
+            self.start_btn.setEnabled(False)
             # Browsers are required before any run: never start silently or
             # crash when one is missing — show the download panel instead.
             missing_browsers = [
@@ -12228,6 +12360,7 @@ class AppGUI(QMainWindow):
                     'WARNING',
                 )
                 self._show_missing_browsers_dialog(missing_browsers)
+                self.start_btn.setEnabled(True)
                 return
             # Never start a second run while one is active (P3-7): a second
             # invocation used to overwrite automation_thread/worker and
@@ -12249,6 +12382,7 @@ class AppGUI(QMainWindow):
                         f"Too many automation starts. Please wait {wait_time} seconds before trying again.\n\n"
                         "This limit helps protect against abuse and ensures system stability."
                     )
+                    self.start_btn.setEnabled(True)
                     return
             
             # Check if RPA mode is enabled
@@ -12340,6 +12474,7 @@ class AppGUI(QMainWindow):
                 rpa_script_text = self.script_editor.toPlainText().strip()
                 if not rpa_script_text:
                     QMessageBox.warning(self, 'Check input', 'RPA Mode is enabled but no RPA script is provided.\n\nPlease add actions to workflow steps in the RPA Script Creator tab or enter a script in the JSON Editor.')
+                    self.start_btn.setEnabled(True)
                     return
                 
                 # Validate and normalize RPA script JSON
@@ -12351,14 +12486,17 @@ class AppGUI(QMainWindow):
                     
                     if 'steps' not in rpa_script or not isinstance(rpa_script['steps'], list):
                         QMessageBox.warning(self, 'Check input', 'RPA script must contain a "steps" array.\n\nAdd a "steps" array to the script, then try again.')
+                        self.start_btn.setEnabled(True)
                         return
                     
                     if len(rpa_script['steps']) == 0:
                         QMessageBox.warning(self, 'Check input', 'RPA script has no steps to execute.\n\nAdd at least one step in the RPA Script Creator, then try again.')
+                        self.start_btn.setEnabled(True)
                         return
                         
                 except json.JSONDecodeError as e:
                     QMessageBox.warning(self, 'Check input', f'RPA script has invalid JSON syntax: {str(e)}\n\nFix the JSON syntax, then try again.')
+                    self.start_btn.setEnabled(True)
                     return
                 
                 # RPA mode inherits every shared key from base_config and
@@ -12395,9 +12533,11 @@ class AppGUI(QMainWindow):
                     search_engine = self.search_engine_combo.currentText()  # Get selected search engine
                     if not keyword:
                         QMessageBox.warning(self, 'Check input', 'Please enter a search keyword for Search Visit type')
+                        self.start_btn.setEnabled(True)
                         return
                     if not target_domain:
                         QMessageBox.warning(self, 'Check input', 'Please enter a target domain for Search Visit type')
+                        self.start_btn.setEnabled(True)
                         return
                     # For search visits, we don't need target URLs since we use keyword + target domain
                     url_list = [target_domain]  # Use target domain as the URL list
@@ -12407,9 +12547,11 @@ class AppGUI(QMainWindow):
                     high_cpc_target = self.high_cpc_target_input.text().strip()
                     if not high_cpc_url:
                         QMessageBox.warning(self, 'Check input', 'Please enter a High CPC Website URL for HIGH CPC/CPM Visit type')
+                        self.start_btn.setEnabled(True)
                         return
                     if not high_cpc_target:
                         QMessageBox.warning(self, 'Check input', 'Please enter a Target Domain URL for HIGH CPC/CPM Visit type')
+                        self.start_btn.setEnabled(True)
                         return
                     # For HIGH CPC/CPM Mode, we don't need target URLs since we use HIGH CPC settings
                     # The target domain is provided in HIGH CPC settings instead
@@ -12433,6 +12575,7 @@ class AppGUI(QMainWindow):
                     
                     if not url_list:
                         QMessageBox.warning(self, 'Check input', 'Please enter at least one target URL')
+                        self.start_btn.setEnabled(True)
                         return
                 
                 # Collect referral sources if referral type is selected
@@ -12485,6 +12628,7 @@ class AppGUI(QMainWindow):
                     
                     if not referral_sources:
                         QMessageBox.warning(self, 'Check input', 'Please select at least one referral source')
+                        self.start_btn.setEnabled(True)
                         return
                     
                     # Collect UTM parameters
@@ -13383,7 +13527,7 @@ class AppGUI(QMainWindow):
             )
             
             if file_path:
-                with open(file_path, 'r', encoding='utf-8') as f:
+                with open(file_path, 'r', encoding='utf-8-sig') as f:
                     useragents = [line.strip() for line in f if line.strip()]
                 
                 if useragents:
@@ -13435,7 +13579,7 @@ class AppGUI(QMainWindow):
             )
 
             if file_path:
-                with open(file_path, 'r', encoding='utf-8') as f:
+                with open(file_path, 'r', encoding='utf-8-sig') as f:
                     raw_text = f.read()
 
                 skipped = 0
@@ -13775,6 +13919,40 @@ class AppGUI(QMainWindow):
                 json.dump(existing, fh, indent=2)
         except Exception as e:
             self.log_manager.log(f'Could not save Grid View setting: {e}', 'WARNING')
+
+    def _load_zoom_level_setting(self) -> int:
+        """Load the saved Zoom out level, defaulting to 25%.
+
+        Same bot_settings.json pattern as the Grid View setting; a
+        missing, unreadable, or out-of-range value falls back to
+        ZOOM_OUT_PERCENT_DEFAULT so existing behaviour is unchanged.
+        """
+        try:
+            if _BOT_SETTINGS_FILE.exists():
+                with open(_BOT_SETTINGS_FILE, 'r', encoding='utf-8') as fh:
+                    data = json.load(fh)
+                stored = data.get('zoom_out_percent')
+                if isinstance(stored, int) and stored in ZOOM_LEVELS:
+                    return stored
+        except Exception:
+            pass
+        return ZOOM_OUT_PERCENT_DEFAULT
+
+    def _save_zoom_level_setting(self, _index: int = 0) -> None:
+        """Persist the Zoom out level combo selection to bot_settings.json."""
+        try:
+            existing: Dict[str, Any] = {}
+            if _BOT_SETTINGS_FILE.exists():
+                try:
+                    with open(_BOT_SETTINGS_FILE, 'r', encoding='utf-8') as fh:
+                        existing = json.load(fh)
+                except Exception:
+                    pass
+            existing['zoom_out_percent'] = int(self.zoom_level_combo.currentData())
+            with open(_BOT_SETTINGS_FILE, 'w', encoding='utf-8') as fh:
+                json.dump(existing, fh, indent=2)
+        except Exception as e:
+            self.log_manager.log(f'Could not save Zoom out level setting: {e}', 'WARNING')
 
     # ========================================================================
     # DEVICE / ENGINE / CUSTOM-EXECUTABLE SETTINGS HELPERS

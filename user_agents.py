@@ -1,7 +1,7 @@
 """Curated genuine user-agent pool for the Traffic Behaviour Platform.
 
 Every entry is a REAL device x REAL OS x REAL current browser version —
-desktop Chrome/Edge 156-158, Firefox 142-144, Android 13/14/15 phones and
+desktop Chrome/Edge 156-158, Firefox 157, Android 13/14/15/16 phones and
 tablets, iPadOS 17/18. The entries are built from the small tables below
 so the file stays maintainable; each generated string is a combination
 that actually ships (a real Pixel 9 on Android 15 running Chrome 158,
@@ -24,8 +24,10 @@ Keys (families):
 """
 
 _CHROME = ("156.0.0.0", "157.0.0.0", "158.0.0.0")
-_FIREFOX = ("142.0", "143.0", "144.0")
-_ANDROID_VERSIONS = ("13", "14", "15")
+# R18: single version — must match the bundled Firefox exactly
+# (Playwright 1.64 bundles Firefox 157.0).
+_FIREFOX = ("157.0",)
+_ANDROID_VERSIONS = ("13", "14", "15", "16")
 
 _DESKTOP_WINDOWS = (
     [
@@ -77,6 +79,30 @@ _ANDROID_PHONE_DEVICES = (
     "CPH2449", "CPH2573", "CPH2653",        # OnePlus 11 / 12 / 13
     # Xiaomi (model code in the UA)
     "2211133G", "23127PN0CG",                # Xiaomi 13 / 14
+    # Motorola (XT model code in the UA)
+    "XT2347-2", "XT2343-1",               # Moto G84 5G / Moto G54 5G
+    "XT2303-1", "XT2423-1", "XT2403-2",   # Moto Edge 40 / Edge 50 Fusion / Edge 50 Pro
+    # Nokia (TA model code in the UA)
+    "TA-1581", "TA-1486",                 # Nokia G42 5G / Nokia XR21
+    # Vivo (V model code in the UA)
+    "V2250", "V2318", "V2309",            # Vivo V29 5G / V30 / X100
+    # Oppo (CPH/PHY model code in the UA)
+    "CPH2607", "CPH2531", "PHY110",       # Oppo Reno11 5G / Reno10 5G / Find X7
+    # Realme (RMX model code in the UA)
+    "RMX3741", "RMX3840", "RMX3851",      # Realme 11 Pro+ / 12 Pro+ / GT 6
+    # Honor (model code in the UA)
+    "ALI-NX1", "REA-NX9", "RMO-NX3",      # Honor Magic6 Lite / Honor 90 / Magic5 Lite
+    # Sony (XQ model code in the UA)
+    "XQ-EC54", "XQ-ES72", "XQ-DE54",      # Xperia 1 VI / Xperia 10 VI / Xperia 5 V
+    # Asus (AI model code in the UA)
+    "AI2401", "AI2302",                   # ROG Phone 8 / Zenfone 10
+    # Nothing (A model code in the UA)
+    "A065", "A142",                       # Nothing Phone (2) / Phone (2a)
+    # Galaxy S22 / S21 (SM- model code in the UA)
+    "SM-S901B", "SM-S906B", "SM-S908B",   # Galaxy S22 / S22+ / S22 Ultra
+    "SM-G991B", "SM-G996B", "SM-G998B",   # Galaxy S21 / S21+ / S21 Ultra
+    # Pixel 6 family (marketing name in the UA)
+    "Pixel 6", "Pixel 6 Pro", "Pixel 6a",
 )
 
 _ANDROID_PHONE = [
@@ -96,6 +122,8 @@ _ANDROID_TABLET_DEVICES = (
     "SM-X520",               # Galaxy Tab S10 FE
     "SM-X110", "SM-X210",    # Galaxy Tab A9 / A9+
     "Pixel Tablet",
+    "SM-X700", "SM-X800", "SM-X900",  # Galaxy Tab S8 / S8+ / S8 Ultra
+    "TB370FU", "TB330FU",              # Lenovo Tab P12 / Tab M11
 )
 
 _ANDROID_TABLET = [
