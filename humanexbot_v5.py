@@ -91,10 +91,9 @@ from app_runtime import (
     app_data_path,
     browser_installation_status,
     configure_browser_environment,
-    install_missing_browsers,
     resource_path,
 )
-from dependency_manager import SystemRequirementsPanel
+from dependency_manager import BrowserComponentsPanel, SystemRequirementsPanel
 from platform_behavior import get_device_profile
 
 
@@ -106,26 +105,23 @@ class _BrowserSetupWorker(QObject):
 
     @Slot()
     def run(self) -> None:
+        # Check only — no silent auto-download. A missing browser is the
+        # user's choice to download: each one has its own Download button
+        # in the Downloads section (sidebar) and in the prompt shown when
+        # Start is pressed.
         try:
             self.status.emit("Checking browser components...")
             current = browser_installation_status()
             missing = [name for name, installed in current.items() if not installed]
             if missing:
-                self.status.emit(
-                    "Downloading required browser components: "
+                self.finished.emit(
+                    False,
+                    "Missing browser components: "
                     + ", ".join(name.title() for name in missing)
+                    + ". Download them from the 'Downloads' section.",
                 )
-                result = install_missing_browsers(missing)
-                if result.returncode != 0:
-                    detail = (result.stderr or result.stdout or "").strip().splitlines()
-                    message = detail[-1] if detail else "Browser download failed."
-                    self.finished.emit(False, message)
-                    return
-                current = browser_installation_status()
-            if all(current.values()):
-                self.finished.emit(True, "Browser components ready.")
-            else:
-                self.finished.emit(False, "Browser components could not be verified.")
+                return
+            self.finished.emit(True, "Browser components ready.")
         except Exception as exc:
             # Catch-all: any other error must still emit finished, otherwise
             # the GUI can wait forever for a worker that will never report.
@@ -353,12 +349,16 @@ SEARCH_ENGINES = {
     },
     'Bing': {
         'url': 'https://www.bing.com',
+        # Direct search-URL template (primary path, same as Google).
+        'search_url_template': 'https://www.bing.com/search?q={q}',
         'search_box_selectors': ['textarea[name="q"]', 'input[name="q"]', '#sb_form_q'],
         'results_selector': ['#b_results', '.b_algo'],
         'result_links_selector': '#b_results a[href], .b_algo a[href]'
     },
     'Yahoo': {
         'url': 'https://www.yahoo.com',
+        # Direct search-URL template (primary path, same as Google).
+        'search_url_template': 'https://search.yahoo.com/search?p={q}',
         'search_box_selectors': [
             'input[name="p"]',           # Desktop main search input
             '#yschsp',                    # Desktop search helper
@@ -383,18 +383,24 @@ SEARCH_ENGINES = {
     },
     'DuckDuckGo': {
         'url': 'https://duckduckgo.com',
+        # Direct search-URL template (primary path, same as Google).
+        'search_url_template': 'https://duckduckgo.com/?q={q}',
         'search_box_selectors': ['input[name="q"]', '#search_form_input'],
         'results_selector': ['#links', '.results'],
         'result_links_selector': '#links a[href], .results a[href]'
     },
     'Yandex': {
         'url': 'https://www.yandex.com',
+        # Direct search-URL template (primary path, same as Google).
+        'search_url_template': 'https://yandex.com/search/?text={q}',
         'search_box_selectors': ['input[name="text"]', '.input__control'],
         'results_selector': ['#search-result', '.serp-list'],
         'result_links_selector': '#search-result a[href], .serp-list a[href]'
     },
     'Baidu': {
         'url': 'https://www.baidu.com',
+        # Direct search-URL template (primary path, same as Google).
+        'search_url_template': 'https://www.baidu.com/s?wd={q}',
         'search_box_selectors': ['input[name="wd"]', '#kw'],
         'results_selector': ['#content_left', '.result'],
         'result_links_selector': '#content_left a[href], .result a[href]'
@@ -525,7 +531,7 @@ class LogManager:
             return
 
         formatter = logging.Formatter('%(asctime)s [%(levelname)s] %(message)s')
-        file_handler = logging.FileHandler(log_file)
+        file_handler = logging.FileHandler(log_file, encoding='utf-8')
         file_handler.setFormatter(formatter)
         stream_handler = logging.StreamHandler()
         stream_handler.setFormatter(formatter)
@@ -680,13 +686,12 @@ class FingerprintManager:
             country_code = proxy_location.get('countryCode', '')
             self.locale = self._get_locale_for_country(country_code)
         else:
-            # No proxy - use random timezone/locale
-            timezones = ['America/New_York', 'America/Los_Angeles', 'Europe/London', 
-                         'Europe/Paris', 'Asia/Tokyo', 'Australia/Sydney']
-            self.timezone = random.choice(timezones)
-            
-            locales = ['en-US', 'en-GB', 'de-DE', 'fr-FR', 'ja-JP', 'es-ES']
-            self.locale = random.choice(locales)
+            # No proxy: use the SYSTEM timezone (None = omit timezone_id
+            # so Playwright uses the machine's own zone) and the system
+            # locale. A random timezone/locale here is exactly the
+            # whoer.net mismatch (e.g. UTC or Tokyo on a US run).
+            self.timezone = None
+            self.locale = self._system_locale()
         
         self.hardware_concurrency = random.choice([4, 8, 12, 16])
         
@@ -698,8 +703,23 @@ class FingerprintManager:
             'hardware_concurrency': self.hardware_concurrency
         }
     
-    def _get_timezone_for_country(self, country_code: str) -> str:
+    @staticmethod
+    def _system_locale() -> str:
+        """Best-effort system locale as a BCP 47 tag ('en-US')."""
+        try:
+            import locale as _locale_module
+            lang, _encoding = _locale_module.getlocale()
+            if lang:
+                return lang.replace('_', '-')
+        except Exception:
+            pass
+        return 'en-US'
+
+    def _get_timezone_for_country(self, country_code: str) -> Optional[str]:
         """Map country code to common timezone."""
+        # No guess when the country is unknown: returning a wrong zone
+        # (the old US default) is exactly the whoer.net timezone
+        # mismatch. None means "use the system timezone".
         timezone_map = {
             'US': 'America/New_York',
             'CA': 'America/Toronto',
@@ -725,7 +745,7 @@ class FingerprintManager:
             'MX': 'America/Mexico_City',
             'AR': 'America/Argentina/Buenos_Aires',
         }
-        return timezone_map.get(country_code, 'America/New_York')  # Default to US EST
+        return timezone_map.get(country_code)
     
     def _get_locale_for_country(self, country_code: str) -> str:
         """Map country code to appropriate locale."""
@@ -764,6 +784,41 @@ class FingerprintManager:
 # HUMAN BEHAVIOR ENGINE
 # ============================================================================
 
+def _is_closed_target_error(error: Exception) -> bool:
+    """True when a Playwright error means the page/context/browser was
+    closed. Such errors are not real failures: the browsing loop should
+    exit quietly instead of logging them as errors on every iteration
+    (they spam the log after a Stop, when force_close_all() closes the
+    pages the scroll loop is still reading)."""
+    message = str(error).lower()
+    return (
+        'target page, context or browser has been closed' in message
+        or 'target closed' in message
+        or 'browser has been closed' in message
+        or 'context or browser has been closed' in message
+    )
+
+
+def _configure_utf8_output() -> None:
+    """Force UTF-8 on stdout/stderr.
+
+    Windows consoles and redirected streams default to cp1252, which
+    cannot encode the emoji/box-drawing characters used in log messages
+    (✅ ✓ 🔍 ℹ️ 🛑 🔴 ━) — every such log call then throws a
+    UnicodeEncodeError inside the logging framework. Reconfiguring the
+    streams to UTF-8 (errors='replace' as a safety net) fixes it without
+    stripping any characters from the messages.
+    """
+    for stream_name in ('stdout', 'stderr'):
+        stream = getattr(sys, stream_name, None)
+        if stream is None:
+            continue
+        try:
+            stream.reconfigure(encoding='utf-8', errors='replace')
+        except (AttributeError, ValueError, OSError):
+            pass
+
+
 class HumanBehavior:
     """Simulates human-like behavior patterns."""
     
@@ -786,6 +841,10 @@ class HumanBehavior:
             max_speed: Maximum speed (pause duration in ms) between scroll steps
         """
         try:
+            # A closed page has nothing left to scroll: exit quietly
+            # instead of logging a "Scroll error" on every iteration.
+            if page.is_closed():
+                return False
             # Validate/coerce all numeric inputs BEFORE use. These values can
             # come from RPA-script JSON, so a non-int / out-of-range value
             # must never reach the page as interpolated JS (C8) or break
@@ -903,9 +962,15 @@ class HumanBehavior:
             
             # Final idle pause
             await asyncio.sleep(random.uniform(0.8, 2.5))
-            
+            return True
+
         except Exception as e:
+            # A page closed mid-scroll (e.g. after Stop) is not an error:
+            # exit quietly so time_based_browsing can end the visit.
+            if _is_closed_target_error(e):
+                return False
             logging.error(f'Scroll error: {e}')
+            return False
     
     @staticmethod
     async def mouse_movement(page: Page, x: int, y: int):
@@ -941,37 +1006,120 @@ class HumanBehavior:
     
     @staticmethod
     async def natural_click(page: Page, selector: str):
-        """Perform a natural click with delays."""
+        """Perform a natural click with delays.
+
+        Returns True only when the click was actually dispatched. A
+        click that times out (element covered by another element),
+        hits a stale handle, or runs on a closed page returns False.
+        """
+        from playwright.async_api import TimeoutError as PlaywrightTimeoutError
         try:
+            if page.is_closed():
+                return False
             element = await page.query_selector(selector)
             if not element:
                 return False
-            
+
             # Get element position
             box = await element.bounding_box()
             if not box:
                 return False
-            
+
             # Move mouse to element
             x = box['x'] + box['width'] / 2
             y = box['y'] + box['height'] / 2
             await HumanBehavior.mouse_movement(page, int(x), int(y))
-            
+
             # Random pre-click delay
             await asyncio.sleep(random.uniform(0.1, 0.3))
-            
-            # Click
-            await element.click()
-            
+
+            # Click. Short timeout: the 30 s default hangs the visit
+            # when the element is covered by another element (the
+            # search-result click bug).
+            url_before = page.url
+            try:
+                pages_before = len(page.context.pages)
+            except Exception:
+                pages_before = -1
+            await element.click(timeout=10000)
+
             # Random post-click delay
             await asyncio.sleep(random.uniform(0.3, 0.8))
-            
+
+            # Effect check (logged, not a success condition): a click
+            # that navigates or opens a tab did something visible.
+            try:
+                navigated = page.url != url_before or (
+                    pages_before >= 0 and len(page.context.pages) > pages_before
+                )
+            except Exception:
+                navigated = False
+            if navigated:
+                logging.info(f'Natural click on "{selector}": dispatched, navigation observed')
+            else:
+                logging.info(f'Natural click on "{selector}": dispatched, no navigation observed')
             return True
-            
+
+        except PlaywrightTimeoutError as e:
+            logging.error(f'Natural click timed out on "{selector}" (element may be covered by another element): {e}')
+            return False
         except Exception as e:
+            if _is_closed_target_error(e):
+                return False
             logging.error(f'Natural click error: {e}')
             return False
     
+    @staticmethod
+    async def natural_click_element(page: Page, element):
+        """Click a specific element handle with human-like behaviour.
+
+        natural_click() re-queries by selector and clicks the FIRST
+        match — for a vetted element (e.g. the random ad click's chosen
+        high-confidence element) that can click a DIFFERENT element
+        than the one that was checked. This variant clicks the handle
+        that was actually vetted. Returns True only when the click was
+        dispatched.
+        """
+        from playwright.async_api import TimeoutError as PlaywrightTimeoutError
+        try:
+            if page.is_closed():
+                return False
+            if not await element.is_visible():
+                return False
+            box = await element.bounding_box()
+            if not box:
+                return False
+            x = box['x'] + box['width'] / 2
+            y = box['y'] + box['height'] / 2
+            await HumanBehavior.mouse_movement(page, int(x), int(y))
+            await asyncio.sleep(random.uniform(0.1, 0.3))
+            url_before = page.url
+            try:
+                pages_before = len(page.context.pages)
+            except Exception:
+                pages_before = -1
+            await element.click(timeout=10000)
+            await asyncio.sleep(random.uniform(0.3, 0.8))
+            try:
+                navigated = page.url != url_before or (
+                    pages_before >= 0 and len(page.context.pages) > pages_before
+                )
+            except Exception:
+                navigated = False
+            if navigated:
+                logging.info('Natural element click: dispatched, navigation observed')
+            else:
+                logging.info('Natural element click: dispatched, no navigation observed')
+            return True
+        except PlaywrightTimeoutError as e:
+            logging.error(f'Natural element click timed out (element may be covered by another element): {e}')
+            return False
+        except Exception as e:
+            if _is_closed_target_error(e):
+                return False
+            logging.error(f'Natural element click error: {e}')
+            return False
+
     @staticmethod
     async def idle_pause():
         """Random idle pause to simulate reading/thinking.
@@ -987,6 +1135,9 @@ class HumanBehavior:
         Enhanced AI-powered text highlighting to simulate human reading behavior.
         Selects random text elements and highlights them with realistic mouse drag simulation.
         """
+        # A closed page has nothing left to highlight.
+        if page.is_closed():
+            return
         try:
             # Find text elements (paragraphs, divs with text, articles)
             text_elements = await page.query_selector_all('p, div, span, article, section, h1, h2, h3, li')
@@ -1074,8 +1225,8 @@ class HumanBehavior:
             logging.error(f'Error in highlight_text: {e}')
     
     @staticmethod
-    async def time_based_browsing(page: Page, min_time: int, max_time: int, enable_highlight: bool = False, 
-                                  consent_manager=None, log_manager=None):
+    async def time_based_browsing(page: Page, min_time: int, max_time: int, enable_highlight: bool = False,
+                                  consent_manager=None, log_manager=None, should_stop=None):
         """
         Simulate advanced human browsing behavior for a specified time period.
         
@@ -1105,11 +1256,20 @@ class HumanBehavior:
             last_consent_check = start_time  # Track last consent check time
             
             while time.time() - start_time < time_to_spend:
+                # Stop promptly when the page is gone (closed by Stop) or
+                # the run was stopped: a closed page must not be scrolled
+                # for the remaining minutes of this visit.
+                if page.is_closed():
+                    break
+                if should_stop is not None and should_stop():
+                    break
                 # Random scroll depth
                 scroll_depth = random.randint(30, 100)
-                
-                # Scroll down with human-like behavior
-                await HumanBehavior.scroll_page(page, scroll_depth)
+
+                # Scroll down with human-like behavior. A False return
+                # means the page closed mid-scroll: end the visit.
+                if not await HumanBehavior.scroll_page(page, scroll_depth):
+                    break
                 
                 # Random reading pause
                 await asyncio.sleep(random.uniform(2.0, 5.0))
@@ -1141,8 +1301,12 @@ class HumanBehavior:
                 await asyncio.sleep(random.uniform(1.0, 4.0))
             
             logging.info(f'Completed time-based browsing ({time.time() - start_time:.1f} seconds)')
-            
+
         except Exception as e:
+            # A closed page (Stop / context closed) ends the visit
+            # quietly instead of logging an error.
+            if _is_closed_target_error(e):
+                return
             logging.error(f'Time-based browsing error: {e}')
 
 
@@ -1180,6 +1344,35 @@ class ConsentManager:
         """Clear handled-popup memory; call after a navigation (new page state)."""
         self.handled_popups.clear()
     
+    async def _click_consent(self, element, label: str) -> bool:
+        """Click a consent control and verify it actually went away.
+
+        Returns True only when the click was dispatched AND the control
+        is no longer visible afterwards. A click that times out (element
+        covered by another element), hits a stale handle, or leaves the
+        dialog on screen returns False so the caller tries the next
+        strategy instead of recording a fake success.
+        """
+        from playwright.async_api import Error as PlaywrightError, TimeoutError as PlaywrightTimeoutError
+        try:
+            await element.click(timeout=10000)
+        except (PlaywrightError, PlaywrightTimeoutError) as e:
+            self.log_manager.log(
+                f'Consent click failed ({label}): {e}', 'WARNING'
+            )
+            return False
+        await asyncio.sleep(0.3)
+        try:
+            if await element.is_visible():
+                self.log_manager.log(
+                    f'Consent clicked but dialog still visible ({label})', 'WARNING'
+                )
+                return False
+        except Exception:
+            pass  # Detached from the page = dismissed.
+        self.log_manager.log(f'✓ Clicked consent: "{label}"')
+        return True
+
     async def handle_consents(self, page: Page, max_retries: int = 3) -> bool:
         """Detect and handle consent dialogs with multiple strategies and retries.
         
@@ -1289,11 +1482,10 @@ class ConsentManager:
 
                                 # Human-like delay before clicking
                                 await HumanBehavior.random_delay(500, 1500)
-                                await element.click()
-                                self._remember_handled_popup(element_id)
-                                self.log_manager.log(f'✓ Clicked consent button: "{text}"')
-                                await asyncio.sleep(0.5)
-                                return True
+                                if await self._click_consent(element, text):
+                                    self._remember_handled_popup(element_id)
+                                    await asyncio.sleep(0.5)
+                                    return True
                     except Exception:
                         continue
             return False
@@ -1325,9 +1517,8 @@ class ConsentManager:
                                 # Reject/settings phrases must never count as success.
                                 if any(consent_text in text for consent_text in CONSENT_ACCEPT_BUTTON_TEXTS):
                                     await HumanBehavior.random_delay(500, 1500)
-                                    await button.click()
-                                    self.log_manager.log(f'✓ Clicked dialog consent button: "{text[:30]}"')
-                                    return True
+                                    if await self._click_consent(button, text[:30]):
+                                        return True
                             except Exception:
                                 continue
             return False
@@ -1363,9 +1554,8 @@ class ConsentManager:
                                 # Prioritize accept/allow buttons
                                 if any(word in text for word in ['accept', 'allow', 'agree', 'ok', 'okay', 'got it']):
                                     await HumanBehavior.random_delay(500, 1500)
-                                    await button.click()
-                                    self.log_manager.log(f'✓ Clicked CSS-detected consent: "{text[:30]}"')
-                                    return True
+                                    if await self._click_consent(button, text[:30]):
+                                        return True
                             except Exception:
                                 continue
             return False
@@ -1391,9 +1581,8 @@ class ConsentManager:
                                     is_visible = await element.is_visible()
                                     if is_visible:
                                         await HumanBehavior.random_delay(500, 1500)
-                                        await element.click()
-                                        self.log_manager.log(f'✓ Clicked iframe consent: "{text}"')
-                                        return True
+                                        if await self._click_consent(element, f'iframe: {text}'):
+                                            return True
                             except Exception:
                                 continue
                 except Exception:
@@ -1429,9 +1618,8 @@ class ConsentManager:
                             is_visible = await button.is_visible()
                             if is_visible:
                                 await HumanBehavior.random_delay(500, 1500)
-                                await button.click()
-                                self.log_manager.log(f'✓ Clicked modal consent: "{text}"')
-                                return True
+                                if await self._click_consent(button, text):
+                                    return True
                     except Exception:
                         continue
             return False
@@ -1525,6 +1713,10 @@ class RandomAdClickEngine:
                  custom_random_targets: Optional[List[str]] = None):
         self.log_manager = log_manager
         self.confidence_threshold = confidence_threshold
+        # Hrefs of ads clicked recently (cap 50, then cleared): without
+        # this the bot clicks the same ad on every repeat visit to a
+        # page.
+        self._recently_clicked_ads = set()
 
         # Build a single merged target list from built-in + custom selectors.
         # Duplicates are preserved only once; order: built-ins first, then custom.
@@ -1689,8 +1881,17 @@ class RandomAdClickEngine:
             self.log_manager.log(f'Find ad iframes error: {e}', 'ERROR')
             return []
 
+    async def _ad_href(self, item) -> str:
+        """Best-effort href of a found ad element ('' when it has none)."""
+        try:
+            href = await item['element'].get_attribute('href')
+            return (href or '').strip()
+        except Exception:
+            return ''
+
     async def click_inside_iframe(self, page: Page, iframe_element) -> bool:
         """Search inside an iframe for clickable targets and perform a human-like click."""
+        from playwright.async_api import TimeoutError as PlaywrightTimeoutError
         try:
             # Obtain the content frame of the iframe element
             frame = await iframe_element.content_frame()
@@ -1716,14 +1917,35 @@ class RandomAdClickEngine:
                             y = box['y'] + box['height'] / 2
                             await HumanBehavior.mouse_movement(page, round(x), round(y))
                             await asyncio.sleep(random.uniform(0.1, 0.3))
-                            await element.click()
+                            # Short timeout: a covered element can never
+                            # receive the click (the SERP-click bug) and
+                            # the 30 s default hangs the visit.
+                            try:
+                                frame_url_before = frame.url
+                                await element.click(timeout=10000)
+                            except PlaywrightTimeoutError as click_error:
+                                self.log_manager.log(
+                                    f'iFrame click timed out for "{target_selector}" '
+                                    '(element may be covered): '
+                                    f'{str(click_error)[:120]}', 'WARNING'
+                                )
+                                continue
                             await asyncio.sleep(random.uniform(0.3, 0.8))
 
+                            # Effect check (logged, not a success
+                            # condition): an ad click should normally
+                            # navigate the frame or open a tab.
+                            navigated = frame.url != frame_url_before
                             self.log_manager.log(
                                 f'✓ iFrame click success – target selector: "{target_selector}"'
+                                f' (frame navigated: {navigated})'
                             )
                             return True  # Return immediately on first successful click
-                        except Exception:
+                        except Exception as click_error:
+                            self.log_manager.log(
+                                f'iFrame click failed for "{target_selector}": '
+                                f'{str(click_error)[:120]}', 'WARNING'
+                            )
                             continue
                 except Exception as e:
                     self.log_manager.log(
@@ -1761,15 +1983,32 @@ class RandomAdClickEngine:
                 )
 
                 if elements:
-                    selected = random.choice(elements)
+                    # Prefer an ad not clicked recently: without this
+                    # the bot clicks the same ad on every repeat visit
+                    # to a page. Falls back to the full list when
+                    # everything was clicked recently.
+                    fresh = []
+                    for item in elements:
+                        if await self._ad_href(item) not in self._recently_clicked_ads:
+                            fresh.append(item)
+                    pool = fresh if fresh else elements
+                    selected = random.choice(pool)
                     sel_type = selected.get('selector_type', 'normal')
                     self.log_manager.log(
                         f'Clicking random-ad element (type: {sel_type}, '
                         f'confidence: {selected["confidence"]:.2f}, '
                         f'selector: "{selected["selector"]}")'
                     )
-                    success = await HumanBehavior.natural_click(page, selected['selector'])
+                    # Click the VETTED element handle, not the first
+                    # element matching the selector (natural_click()
+                    # re-queries and can click a different element).
+                    success = await HumanBehavior.natural_click_element(page, selected['element'])
                     if success:
+                        href = await self._ad_href(selected)
+                        if href:
+                            self._recently_clicked_ads.add(href)
+                            if len(self._recently_clicked_ads) > 50:
+                                self._recently_clicked_ads.clear()
                         self.log_manager.log('✓ Random ad click succeeded')
                         return True
                     self.log_manager.log('Random ad element click returned False – will retry', 'WARNING')
@@ -2176,7 +2415,7 @@ class ScriptExecutor:
                         # Inside forLoopElements: a click with no selector
                         # acts on the current matched element.
                         try:
-                            await self.loop_element.click()
+                            await self.loop_element.click(timeout=10000)
                             self.log_manager.log(f'✓ Step {idx + 1}: Clicked loop element #{self.loop_index + 1}')
                         except Exception as e:
                             self.log_manager.log(f'✗ Step {idx + 1}: Click failed on loop element #{self.loop_index + 1}: {e}', 'ERROR')
@@ -2189,9 +2428,15 @@ class ScriptExecutor:
                             is_visible = await self.current_page.is_visible(selector)
                             
                             if is_visible:
-                                # Natural click with human behavior
-                                await HumanBehavior.natural_click(self.current_page, selector)
-                                self.log_manager.log(f'✓ Step {idx + 1}: Clicked {selector} (confidence: {confidence})')
+                                # Natural click with human behavior. The
+                                # return value is the truth: only log a
+                                # success when the click was actually
+                                # dispatched.
+                                clicked = await HumanBehavior.natural_click(self.current_page, selector)
+                                if clicked:
+                                    self.log_manager.log(f'✓ Step {idx + 1}: Clicked {selector} (confidence: {confidence})')
+                                else:
+                                    self.log_manager.log(f'✗ Step {idx + 1}: Click failed on {selector} (timeout, covered or stale element)', 'ERROR')
                             else:
                                 self.log_manager.log(f'✗ Step {idx + 1}: Element not visible: {selector}', 'ERROR')
                         except Exception as e:
@@ -2834,7 +3079,7 @@ class ProxyGeolocation:
                     'ip': 'unknown',
                     'country': 'Unknown',
                     'city': 'Unknown',
-                    'timezone': 'UTC'
+                    'timezone': None
                 }
             
             # Resolve hostname to IP if needed
@@ -2864,9 +3109,9 @@ class ProxyGeolocation:
                                     location_info = {
                                         'ip': ip,
                                         'country': data.get('country', 'Unknown'),
-                                        'countryCode': data.get('countryCode', 'US'),  # 2-letter country code
+                                        'countryCode': data.get('countryCode', ''),  # 2-letter country code; '' = unknown, never guess
                                         'city': data.get('city', 'Unknown'),
-                                        'timezone': data.get('timezone', 'UTC')
+                                        'timezone': data.get('timezone')
                                     }
                                     # Cache the result
                                     self._cache_put(cache_key, location_info)
@@ -2883,7 +3128,7 @@ class ProxyGeolocation:
                 'country': 'Unknown',
                 'countryCode': '',
                 'city': 'Unknown',
-                'timezone': 'UTC'
+                'timezone': None
             }
 
             # Cache the result
@@ -2897,7 +3142,7 @@ class ProxyGeolocation:
                 'country': 'Unknown',
                 'countryCode': '',
                 'city': 'Unknown',
-                'timezone': 'UTC'
+                'timezone': None
             }
 
 
@@ -3054,6 +3299,16 @@ class BrowserManager:
             self.log_manager.log('Initializing Playwright...')
             self.playwright = await async_playwright().start()
             self.log_manager.log('✓ Playwright started successfully')
+            # Log the exact managed browser executables so there is no
+            # doubt which browser the bot launches: the Playwright
+            # bundled Chromium (the same one the Downloads section
+            # installs), never the system Chrome.
+            for _browser_name in SUPPORTED_BROWSERS:
+                _exe = Path(getattr(self.playwright, _browser_name).executable_path)
+                self.log_manager.log(
+                    f'✓ Managed {_browser_name.title()} executable: {_exe} '
+                    f'(exists: {_exe.exists()})'
+                )
             self.log_manager.log('━━━ Browser Initialization Complete ━━━')
             
             return True
@@ -3159,7 +3414,13 @@ class BrowserManager:
                 user_agent = random.choice(valid_imported_useragents)
                 self.log_manager.log(f'✓ Using imported user agent')
             else:
-                user_agent = profile.user_agent if profile.key != 'desktop' else fingerprint['user_agent']
+                # The profile UA matches the launched browser (desktop
+                # Chrome 158 / Android Chrome 158 Mobile). The random
+                # USER_AGENTS list contains stale versions (Chrome
+                # 100/110) and a random 'android' pick on a desktop run
+                # — both show up on whoer.net as a UA/browser/OS
+                # mismatch.
+                user_agent = profile.user_agent
             
             # Create temporary profile directory that will be cleaned up automatically
             # Use tempfile.mkdtemp to create a unique temporary directory
@@ -3179,7 +3440,15 @@ class BrowserManager:
             self.log_manager.log(f'Engine: {engine_display}')
             self.log_manager.log(f'Profile: {user_data_dir}')
             self.log_manager.log(f'User Agent: {user_agent[:60]}...')
-            self.log_manager.log(f'Timezone: {fingerprint["timezone"]}, Locale: {fingerprint["locale"]}')
+            self.log_manager.log(f'Timezone: {fingerprint["timezone"] or "system"}, Locale: {fingerprint["locale"]}')
+            # Log the anti-leak settings so the user can verify on
+            # whoer.net what was actually applied.
+            self.log_manager.log(
+                'WebRTC: ' + (
+                    'forced through proxy (disable_non_proxied_udp)'
+                    if proxy_config else 'default (no proxy in use)'
+                )
+            )
             if proxy_location:
                 self.log_manager.log(f'✓ Fingerprint MATCHED to proxy location: {proxy_location["country"]}')
             
@@ -3209,13 +3478,21 @@ class BrowserManager:
                     'user_agent': user_agent,
                     'viewport': viewport,
                     'locale': fingerprint['locale'],
-                    'timezone_id': fingerprint['timezone'],
                     'headless': False,
                 }
+                if fingerprint.get('timezone'):
+                    context_options['timezone_id'] = fingerprint['timezone']
+                # else: omit timezone_id — Playwright uses the system
+                # timezone (no proxy, or proxy geo unknown).
                 if profile.key == 'desktop':
                     context_options['viewport'] = viewport
                 if proxy_config:
                     context_options['proxy'] = proxy_config
+                    # Firefox equivalent of the Chromium WebRTC flag:
+                    # only use the proxy for WebRTC (ICE) traffic.
+                    context_options['firefox_user_prefs'] = {
+                        'media.peerconnection.ice.proxy_only': True,
+                    }
                 playwright_browser = self.playwright.firefox
             else:
                 # Chromium (default) – use the Playwright-managed executable.
@@ -3236,11 +3513,14 @@ class BrowserManager:
                     'user_agent': user_agent,
                     'viewport': viewport,
                     'locale': fingerprint['locale'],
-                    'timezone_id': fingerprint['timezone'],
                     'headless': False,  # ALWAYS VISIBLE - headless mode removed completely
                     'ignore_default_args': ['--enable-automation'],  # Remove automation flag
                     'args': chromium_args
                 }
+                if fingerprint.get('timezone'):
+                    context_options['timezone_id'] = fingerprint['timezone']
+                # else: omit timezone_id — Playwright uses the system
+                # timezone (no proxy, or proxy geo unknown).
                 context_options.update({
                     'is_mobile': profile.is_mobile,
                     'has_touch': profile.has_touch,
@@ -3255,10 +3535,35 @@ class BrowserManager:
                     ])
                 if proxy_config:
                     context_options['proxy'] = proxy_config
+                    # Force WebRTC (STUN) through the proxy so the real
+                    # IP is never exposed by WebRTC while the proxy IP
+                    # is used for the connection (whoer.net leak).
+                    chromium_args.append('--force-webrtc-ip-handling-policy=disable_non_proxied_udp')
                 else:
+                    # Force a direct connection: without this, Chromium
+                    # inherits the OS system proxy (e.g. a stale
+                    # 127.0.0.1:8080 left by another tool), which fails
+                    # with ERR_PROXY_CONNECTION_FAILED even though the
+                    # bot configured no proxy at all.
+                    chromium_args.append('--no-proxy-server')
                     self.log_manager.log('No proxy configured, using direct connection')
                 playwright_browser = self.playwright.chromium
             
+            # Pin the launch to the Playwright-managed executable (the
+            # same Chromium the Downloads section installs and verifies).
+            # There is no fallback to the system Chrome: if the managed
+            # build is missing, this profile aborts (raised here so the
+            # H3 cleanup below removes the temp profile dir) and the
+            # Downloads section / start prompt offers the download.
+            executable_path = Path(playwright_browser.executable_path)
+            if not executable_path.exists():
+                raise RuntimeError(
+                    f'Managed {engine_display} executable not found: {executable_path} — '
+                    'download it from the Downloads section.'
+                )
+            context_options['executable_path'] = str(executable_path)
+            self.log_manager.log(f'Launching {engine_display} from: {executable_path}')
+
             # Try to create persistent context with proxy
             try:
                 context = await playwright_browser.launch_persistent_context(
@@ -3292,12 +3597,20 @@ class BrowserManager:
                 raise
             
             # Inject navigator properties via init script
+            # navigator.platform must agree with the fingerprint: the
+            # OS derives it from the real machine (Win32), so an Android
+            # profile would otherwise report a desktop platform under a
+            # mobile UA (whoer.net OS mismatch).
+            _platform_js = 'Win32' if profile.key == 'desktop' else 'Linux armv8l'
             await context.add_init_script(f"""
                 Object.defineProperty(navigator, 'hardwareConcurrency', {{
                     get: () => {fingerprint['hardware_concurrency']}
                 }});
                 Object.defineProperty(navigator, 'webdriver', {{
                     get: () => undefined
+                }});
+                Object.defineProperty(navigator, 'platform', {{
+                    get: () => '{_platform_js}'
                 }});
             """)
             
@@ -3477,6 +3790,48 @@ class BrowserManager:
             self.log_manager.log(f'Force close error: {e}', 'ERROR')
 
 
+    @staticmethod
+    def close_orphaned_browsers() -> int:
+        """Close Chromium/Firefox processes left behind by a previous run.
+
+        Only targets browser processes whose command line references the
+        app's own temp-profile directory (profiles/profile_*), so the
+        user's own Chrome/Firefox is never touched. Best effort — never
+        raises; returns how many processes were stopped (0 when the
+        count is unknown, e.g. on POSIX where pkill reports none).
+        Called at run start (leftovers from a crash or a terminated
+        thread) and after a forced thread terminate.
+        """
+        profiles_root = str(app_data_path("profiles"))
+        if sys.platform.startswith("win"):
+            script = (
+                "$root = '" + profiles_root.replace("'", "''") + "'; "
+                "$procs = Get-CimInstance Win32_Process -Filter "
+                "\"Name='chrome.exe' OR Name='firefox.exe'\" | "
+                "Where-Object { $_.CommandLine -and $_.CommandLine.Contains($root) }; "
+                "$procs | ForEach-Object { Stop-Process -Id $_.ProcessId -Force "
+                "-ErrorAction SilentlyContinue }; "
+                "$procs.Count"
+            )
+            try:
+                result = subprocess.run(
+                    ["powershell", "-NoProfile", "-NonInteractive", "-Command", script],
+                    capture_output=True, text=True, timeout=20,
+                    creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+                )
+                return int((result.stdout or "0").strip().split()[-1])
+            except (OSError, ValueError, subprocess.SubprocessError):
+                return 0
+        try:
+            subprocess.run(
+                ["pkill", "-f", profiles_root],
+                capture_output=True, text=True, timeout=20,
+            )
+            return 0
+        except (OSError, subprocess.SubprocessError):
+            return 0
+
+
 # ============================================================================
 # AUTOMATION WORKER (Background Thread)
 # ============================================================================
@@ -3516,11 +3871,195 @@ class AutomationWorker(QObject):
         self._zoom_page_context_ids = {}
         self._event_loop = None  # H9: worker event loop, set in run()
         self._captcha_unsolved = False  # H6: set when a CAPTCHA is detected but not solved
+        self._visit_proxy_failed = False  # B1: set when a visit dies on a proxy error
+        self._slot_exit_reason: Dict[int, str] = {}  # B2: slot_num -> 'failures' | 'proxies' | 'stopped'
     
     def emit_log(self, message: str, level: str = 'INFO'):
         """Emit log to GUI."""
         log_entry = self.log_manager.log(message, level)
         self.log_signal.emit(log_entry)
+
+    @staticmethod
+    def _is_proxy_error(error: Exception) -> bool:
+        """True when an exception is a proxy/connection failure."""
+        text = str(error).lower()
+        return 'proxy' in text or 'net::err' in text
+
+    @staticmethod
+    def _proxy_failure_reason(detail: str) -> str:
+        """Human-readable reason for a failed proxy check."""
+        text = (detail or '').lower()
+        if 'econnrefused' in text or 'connection refused' in text:
+            return 'connection refused — no server listening at that address'
+        if 'etimedout' in text or 'timeout' in text or 'timed out' in text:
+            return 'connection timed out — the proxy did not answer'
+        if 'enotfound' in text or 'getaddrinfo' in text or 'name resolution' in text:
+            return 'proxy host could not be resolved'
+        if '407' in text or 'unauthorized' in text:
+            return 'proxy authentication failed — check username/password'
+        if 'proxy' in text or 'err_proxy' in text:
+            return 'proxy connection failed'
+        return (detail[:100] if detail else 'unknown error')
+
+    def _mark_visit_proxy_failed(self, context) -> None:
+        """Record that the current visit died on a proxy error.
+
+        Marks the proxy failed in the manager and flags the visit, so
+        the visit layer raises a proxy error instead of returning False
+        (which would make the slot retry the SAME dead proxy).
+        """
+        proxy_config = getattr(context, '_proxy_config', None)
+        if proxy_config:
+            self.browser_manager.proxy_manager.mark_proxy_failed(proxy_config)
+        self._visit_proxy_failed = True
+
+    async def _validate_proxies(self) -> bool:
+        """Pre-flight check: test every loaded proxy THROUGH Playwright before any visit.
+
+        A dead proxy must never reach the visit loop: it would only show
+        the browser's ERR_PROXY_CONNECTION_FAILED page. Each proxy is
+        tested concurrently with a short timeout via a lightweight
+        Playwright API request (no browser window), using the exact
+        proxy config the browsers will use (server + auth, all types).
+        Dead proxies are dropped from the queue with a clear log naming
+        the proxy; if none survive, the run is aborted (False) and no
+        browser is opened.
+        """
+        proxy_manager = self.browser_manager.proxy_manager
+        if not proxy_manager.proxy_enabled:
+            return True
+        proxies = list(proxy_manager.proxy_list)
+        if not proxies:
+            self.emit_log('✗ Cannot start: proxy enabled but no proxies loaded — add proxies to the Proxy List or disable Proxy.', 'ERROR')
+            return False
+        if not self.browser_manager.playwright:
+            self.emit_log('✗ Cannot validate proxies: Playwright is not initialised.', 'ERROR')
+            return False
+
+        async def _check(proxy_config):
+            request_context = None
+            try:
+                request_context = await self.browser_manager.playwright.request.new_context(proxy=proxy_config)
+                response = await request_context.get('https://example.com', timeout=8000)
+                return proxy_config, response.status < 400, '' if response.status < 400 else f'HTTP {response.status}'
+            except Exception as exc:
+                return proxy_config, False, str(exc)
+            finally:
+                if request_context is not None:
+                    try:
+                        await request_context.dispose()
+                    except Exception:
+                        pass
+
+        results = await asyncio.gather(*[_check(item) for item in proxies])
+        working = []
+        dead = []
+        for proxy_config, ok, detail in results:
+            masked = proxy_manager.mask_proxy_for_logging(proxy_config)
+            if ok:
+                working.append(proxy_config)
+                self.emit_log(f'✓ Proxy OK: {masked}')
+            else:
+                dead.append(proxy_config)
+                self.emit_log(
+                    f'✗ Proxy FAILED: {masked} — {self._proxy_failure_reason(detail)}. '
+                    'Check the proxy (is anything listening on it?).',
+                    'ERROR',
+                )
+                proxy_manager.mark_proxy_failed(proxy_config)
+        if dead:
+            proxy_manager.proxy_list = working
+            proxy_manager.initialize_queue()
+        if not working:
+            self.emit_log('✗ Cannot start: every configured proxy failed the pre-flight check. No visits started — fix the proxies or disable Proxy.', 'ERROR')
+            return False
+        if dead:
+            self.emit_log(f'⚠ Starting with {len(working)} working prox(y/ies); {len(dead)} dead prox(y/ies) removed from the queue.', 'WARNING')
+        return True
+
+    MAX_SLOT_REPLACEMENTS = 3
+
+    async def _run_slot_pool(self, make_slot, num_concurrent: int) -> None:
+        """Run exactly N browser slots, respawning failed ones (bounded).
+
+        ``make_slot(slot_num)`` returns the coroutine for one slot
+        (slot numbers are 1-based and stable across respawns). A slot
+        that dies on repeated failures is respawned (up to
+        MAX_SLOT_REPLACEMENTS per slot) so the open count stays at N
+        when recovery is possible; a slot that stops because proxies
+        ran out is NOT respawned (there is nothing to run with), and a
+        slot that stops because the user pressed Stop is not respawned
+        either. After the first wave opens, the REAL open-window count
+        is logged against the requested number — never silently
+        under or over.
+        """
+        try:
+            requested = max(1, int(num_concurrent))
+        except (TypeError, ValueError):
+            requested = 1
+        tasks: dict = {}
+        replacements: dict = {}
+
+        def _spawn(slot_num: int) -> None:
+            task = asyncio.create_task(make_slot(slot_num))
+            tasks[task] = slot_num
+            self.active_tasks.append(task)
+
+        for slot_num in range(1, requested + 1):
+            _spawn(slot_num)
+        self.emit_log(f'✓ Created {len(tasks)} browser slots (requested {requested})')
+
+        # Let the first wave open (interruptible so an instant Stop is
+        # not delayed), then report the REAL open-window count.
+        for _ in range(10):
+            if not self.running:
+                break
+            await asyncio.sleep(0.5)
+        opened = len(self.browser_manager.active_contexts)
+        if opened == requested:
+            self.emit_log(f'📊 Browsers open: {opened}/{requested} (requested {requested})')
+        else:
+            self.emit_log(
+                f'⚠ Browsers open: {opened}/{requested} requested — some slots are still '
+                'starting or failed to open; see the slot logs above.',
+                'WARNING',
+            )
+
+        while tasks and self.running:
+            done, _pending = await asyncio.wait(
+                set(tasks), return_when=asyncio.FIRST_COMPLETED
+            )
+            for task in done:
+                slot_num = tasks.pop(task)
+                try:
+                    self.active_tasks.remove(task)
+                except ValueError:
+                    pass
+                try:
+                    task_exc = task.exception()
+                except asyncio.CancelledError:
+                    task_exc = None
+                if task_exc is not None:
+                    self.emit_log(f'[Browser {slot_num}] Slot task ended with error: {task_exc}', 'ERROR')
+                if not self.running:
+                    continue
+                reason = self._slot_exit_reason.pop(slot_num, 'failures')
+                if reason == 'failures' and replacements.get(slot_num, 0) < self.MAX_SLOT_REPLACEMENTS:
+                    replacements[slot_num] = replacements.get(slot_num, 0) + 1
+                    self.emit_log(
+                        f'[Browser {slot_num}] ⟳ Respawning slot after repeated failures '
+                        f'(replacement {replacements[slot_num]}/{self.MAX_SLOT_REPLACEMENTS})…'
+                    )
+                    _spawn(slot_num)
+                elif reason == 'failures':
+                    self.emit_log(
+                        f'[Browser {slot_num}] ⛔ Slot stopped permanently after repeated failures — '
+                        f'running with fewer than {requested} browsers.',
+                        'ERROR',
+                    )
+                # 'proxies' / 'stopped': no respawn.
+        if tasks:
+            await asyncio.gather(*tasks, return_exceptions=True)
 
     def _get_concurrent_worker_count(self) -> int:
         """Resolve configured concurrent worker count safely."""
@@ -3543,6 +4082,17 @@ class AutomationWorker(QObject):
                 self.config.get('auto_grid_layout', ENABLE_SMART_TILING_DEFAULT),
             )
         )
+
+    def _get_grid_window_bounds(self, worker_index: int, worker_count: int) -> Optional[Dict[str, int]]:
+        """Window bounds for a worker slot, or None when Grid View is off.
+
+        None means "launch at the default size and position": the launch
+        args skip --window-size/--window-position and the grid-layout step
+        is a no-op, so Grid View off is exactly the old behaviour.
+        """
+        if not self._is_smart_tiling_enabled():
+            return None
+        return self._get_window_bounds_for_worker(worker_index, worker_count)
 
     def _get_compact_window_dimensions(self) -> Tuple[int, int]:
         """Resolve compact browser window dimensions with safe minimums."""
@@ -3885,6 +4435,27 @@ class AutomationWorker(QObject):
         else:
             self.emit_log(f'Automatic Chrome zoom enabled ({zoom_percent}%).')
     
+    async def _stop_all(self):
+        """Cancel every pending task on the worker loop, then close all
+        browsers. Runs on the worker loop (scheduled by stop())."""
+        try:
+            pending = [
+                task for task in asyncio.all_tasks()
+                if task is not asyncio.current_task() and not task.done()
+            ]
+            for task in pending:
+                task.cancel()
+            if pending:
+                await asyncio.wait_for(
+                    asyncio.gather(*pending, return_exceptions=True), timeout=10
+                )
+        except Exception:
+            pass
+        try:
+            await self.browser_manager.force_close_all()
+        except Exception:
+            pass
+
     def stop(self):
         """Stop the automation immediately and forcefully."""
         self.running = False
@@ -3907,9 +4478,11 @@ class AutomationWorker(QObject):
         # on the GUI thread, so it cannot await it directly).
         loop = getattr(self, '_event_loop', None)
         if loop is not None and loop.is_running():
-            asyncio.run_coroutine_threadsafe(
-                self.browser_manager.force_close_all(), loop
-            )
+            # Schedule the full stop (cancel every pending task, then
+            # force-close all browsers) on the worker loop. Nothing
+            # relaunches after this: every launch site re-checks the
+            # running flag before opening a browser.
+            asyncio.run_coroutine_threadsafe(self._stop_all(), loop)
             self.emit_log('✓ Force-close requested for all browsers')
         else:
             self.emit_log('⚠ No running worker event loop — browsers may stay open', 'WARNING')
@@ -4201,6 +4774,33 @@ class AutomationWorker(QObject):
             self.emit_log(f'Error in CAPTCHA detection: {e}', 'ERROR')
             return False
     
+    async def _open_url_in_new_tab(self, context, url: str):
+        """Open a URL directly in a new tab of the given (proxied) context.
+
+        Returns the new Page, or None when the tab or the navigation
+        fails. This is the primary way a search-result link is opened:
+        a physical click on a SERP element is unreliable (another
+        element can intercept pointer events and the click times out
+        after 30 s), while direct navigation never depends on the
+        element being clickable.
+        """
+        from playwright.async_api import Error as PlaywrightError, TimeoutError as PlaywrightTimeoutError
+        try:
+            new_page = await context.new_page()
+        except (PlaywrightError, PlaywrightTimeoutError) as tab_error:
+            self.emit_log(f'Could not open a new tab for {url[:80]}: {tab_error}', 'WARNING')
+            return None
+        try:
+            await new_page.goto(url, wait_until='domcontentloaded', timeout=30000)
+        except (PlaywrightError, PlaywrightTimeoutError) as nav_error:
+            self.emit_log(f'Direct navigation failed for {url[:80]}: {nav_error}', 'WARNING')
+            try:
+                await new_page.close()
+            except Exception:
+                pass
+            return None
+        return new_page
+
     async def handle_search_visit(self, context: BrowserContext, target_domain: str, keyword: str, search_engine: str = 'Google'):
         """Handle search visit - search on selected engine, find target domain, and click it.
         
@@ -4342,19 +4942,28 @@ class AutomationWorker(QObject):
 
         self.emit_log(f'[INFO] Search visit using {search_engine}')
         self.emit_log(f'[INFO] Keyword: "{keyword}" | Target: "{target_domain_clean}"')
+        # Log which proxy (if any) this search visit uses, so a search
+        # that fails on a proxy can be traced to it (B1 fix).
+        _search_proxy = getattr(context, '_proxy_config', None)
+        if _search_proxy:
+            self.emit_log(f'[INFO] Search visit via proxy: {self.browser_manager.proxy_manager.mask_proxy_for_logging(_search_proxy)}')
+        else:
+            self.emit_log('[INFO] Search visit with a direct connection (no proxy)')
         
         # Create a NEW page/tab for search engine
         self.emit_log(f'Creating new tab for {search_engine}...')
         page = await context.new_page()
         
         try:
-            # (a) Google primary path: navigate straight to the search-URL
-            # (results page), not the homepage. The homepage is only a
-            # fallback — google.com often redirects to consent.google.com
-            # or serves no search box to automated browsers, which used
-            # to stall the visit in the search-box wait below.
+            # (a) Direct search-URL primary path: navigate straight to
+            # the search-URL (results page), not the homepage. The
+            # homepage is only a fallback — google.com often redirects
+            # to consent.google.com or serves no search box to automated
+            # browsers, which used to stall the visit in the search-box
+            # wait below. Every engine with a search_url_template takes
+            # this path (Google, Bing, Yahoo, DuckDuckGo, Yandex, Baidu).
             direct_search_url = None
-            if search_engine == 'Google' and keyword and keyword.strip():
+            if engine_config.get('search_url_template') and keyword and keyword.strip():
                 direct_search_url = engine_config['search_url_template'].format(
                     q=quote_plus(keyword.strip())
                 )
@@ -4372,6 +4981,14 @@ class AutomationWorker(QObject):
                     await page.goto(start_url, wait_until='domcontentloaded', timeout=60000)
                     nav_success = True
                 except (PlaywrightError, PlaywrightTimeoutError) as nav_err:
+                    if self._is_proxy_error(nav_err):
+                        # A dead proxy never recovers by retrying: every
+                        # retry just reloads the browser's
+                        # ERR_PROXY_CONNECTION_FAILED page. Abort the visit
+                        # at once and let the slot move to the next proxy.
+                        self._mark_visit_proxy_failed(context)
+                        self.emit_log(f'Proxy failed while opening {search_engine} — aborting visit, no retry. {nav_err} | {await _page_state()}', 'ERROR')
+                        break
                     self.emit_log(f'Navigation failed on attempt {nav_attempt} ({start_url}): {nav_err} | {await _page_state()}', 'WARNING')
 
                 if nav_success:
@@ -4390,30 +5007,29 @@ class AutomationWorker(QObject):
             await asyncio.sleep(random.uniform(3, 5))
             self.emit_log(f'✓ {search_engine} loaded successfully')
 
-            # (a) Google primary path, continued: the direct search URL
-            # above should already show results. Check the block state
-            # first (b), then look for results — if they are there the
-            # whole homepage-typing flow below is skipped.
+            # (a) Direct search-URL path, continued: the direct search
+            # URL above should already show results. Check the Google
+            # block state first (b), then look for results — if they
+            # are there the whole homepage-typing flow below is skipped.
             direct_results_ready = False
             reload_used = False
-            if search_engine == 'Google':
-                if await _google_block_state() == 'blocked':
-                    await page.close()
-                    return None
-                if direct_search_url:
-                    for selector in engine_config['results_selector']:
-                        try:
-                            await page.wait_for_selector(selector, state='visible', timeout=10000)
-                            direct_results_ready = True
-                            self.emit_log(f'✓ Google results loaded directly: {selector}')
-                            break
-                        except (PlaywrightError, PlaywrightTimeoutError):
-                            continue
-                    if not direct_results_ready:
-                        self.emit_log(
-                            f'Direct Google search URL did not render results — falling back to homepage typing. {await _page_state()}',
-                            'WARNING',
-                        )
+            if search_engine == 'Google' and await _google_block_state() == 'blocked':
+                await page.close()
+                return None
+            if direct_search_url:
+                for selector in engine_config['results_selector']:
+                    try:
+                        await page.wait_for_selector(selector, state='visible', timeout=10000)
+                        direct_results_ready = True
+                        self.emit_log(f'✓ {search_engine} results loaded directly: {selector}')
+                        break
+                    except (PlaywrightError, PlaywrightTimeoutError):
+                        continue
+                if not direct_results_ready:
+                    self.emit_log(
+                        f'Direct {search_engine} search URL did not render results — falling back to homepage typing. {await _page_state()}',
+                        'WARNING',
+                    )
             
             if not direct_results_ready:
                 if direct_search_url:
@@ -4421,6 +5037,8 @@ class AutomationWorker(QObject):
                     try:
                         await page.goto(engine_config['url'], wait_until='domcontentloaded', timeout=60000)
                     except (PlaywrightError, PlaywrightTimeoutError) as fallback_nav_error:
+                        if self._is_proxy_error(fallback_nav_error):
+                            self._mark_visit_proxy_failed(context)
                         self.emit_log(f'Homepage fallback navigation failed: {fallback_nav_error} | {await _page_state()}', 'ERROR')
                         await page.close()
                         return None
@@ -4518,7 +5136,31 @@ class AutomationWorker(QObject):
                 # Type keyword like a human (character by character with random delay)
                 self.emit_log(f'Typing search keyword: "{keyword}"...')
                 await page.type(search_selector, keyword, delay=random.randint(80, 150))
-            
+
+                # Verify the keyword actually landed in the box: a
+                # mistyped / swallowed value searches the wrong thing.
+                # If the box is empty or wrong, clear and retype once.
+                try:
+                    typed_value = await page.input_value(search_selector)
+                except (PlaywrightError, PlaywrightTimeoutError):
+                    typed_value = ''
+                if typed_value.strip() != keyword.strip():
+                    self.emit_log(
+                        f'Typed value mismatch ("{typed_value[:40]}" != "{keyword[:40]}") — retyping once',
+                        'WARNING',
+                    )
+                    try:
+                        await page.fill(search_selector, '')
+                        await page.type(search_selector, keyword, delay=random.randint(80, 150))
+                        typed_value = await page.input_value(search_selector)
+                    except (PlaywrightError, PlaywrightTimeoutError) as retype_error:
+                        self.emit_log(f'Retype failed: {retype_error}', 'WARNING')
+                if typed_value.strip() != keyword.strip():
+                    self.emit_log(
+                        f'Keyword not in search box after retype ("{typed_value[:40]}") — submitting anyway',
+                        'WARNING',
+                    )
+
                 # Press Enter to search
                 self.emit_log('Pressing Enter to search...')
                 await asyncio.sleep(random.uniform(0.5, 1.0))
@@ -4692,31 +5334,31 @@ class AutomationWorker(QObject):
                 real_url = found_url
             
             if found_link:
-                # Click the found link to open in a NEW TAB
-                self.emit_log('Clicking on target domain link to open in new tab...')
+                # Open the target in a NEW TAB. Direct navigation is the
+                # PRIMARY method: a physical click is unreliable on SERPs
+                # — an overlay element can intercept pointer events and
+                # the click then times out after 30 s (Bing b_algoheader).
+                # The click is only a fallback when direct navigation
+                # fails.
+                self.emit_log('Opening target domain link in a new tab...')
                 try:
                     # Get the href before clicking
                     href = await found_link.get_attribute('href')
-                    
+
                     # For Bing redirects, use the extracted real_url if available
                     url_to_open = real_url if real_url and real_url.startswith('http') else href
-                    
-                    # Open in a new tab by using Ctrl+Click (modifier key)
+                    if not url_to_open:
+                        self.emit_log('Found link has no usable URL — aborting search visit', 'ERROR')
+                        await page.close()
+                        return None
+
                     self.emit_log(f'Opening target domain in new tab: {url_to_open[:80]}...')
-                    
-                    # Method 1: Try Ctrl+Click to open in new tab
-                    try:
-                        await found_link.click(modifiers=['Control'])
-                        self.emit_log('✓ Ctrl+Click executed - opening in new tab')
+
+                    # Method 1 (primary): open the URL directly in a new tab.
+                    new_page = await self._open_url_in_new_tab(context, url_to_open)
+                    if new_page is not None:
                         await asyncio.sleep(random.uniform(2, 3))
-                    except (PlaywrightError, PlaywrightTimeoutError) as ctrl_click_error:
-                        self.emit_log(f'Ctrl+Click failed ({url_to_open[:80]}...): {ctrl_click_error}', 'WARNING')
-                        # Method 2: Fallback - create new page and navigate directly
-                        self.emit_log('Ctrl+Click failed, using direct new tab method...')
-                        new_page = await context.new_page()
-                        await new_page.goto(url_to_open, wait_until='domcontentloaded', timeout=30000)
-                        await asyncio.sleep(random.uniform(3, 5))
-                        
+
                         # Handle consent popups on target domain in new tab
                         self.emit_log('Checking target domain for consent popups...')
                         try:
@@ -4724,12 +5366,25 @@ class AutomationWorker(QObject):
                             await temp_consent_manager.handle_consents(new_page, max_retries=2)
                         except Exception as consent_error:
                             self.emit_log(f'Consent handling note: {consent_error}', 'DEBUG')
-                        
+
                         self.emit_log('✓ Successfully opened target domain in new tab')
-                        
+
                         # Close the search results page and return the new page
                         await page.close()
                         return new_page
+
+                    # Method 2 (fallback): Ctrl+Click to open in a new tab.
+                    # Short timeout: a covered element can never receive
+                    # the click, so fail fast instead of hanging 30 s.
+                    self.emit_log('Direct navigation failed, trying Ctrl+Click...')
+                    try:
+                        await found_link.click(modifiers=['Control'], timeout=10000)
+                        self.emit_log('✓ Ctrl+Click executed - opening in new tab')
+                        await asyncio.sleep(random.uniform(2, 3))
+                    except (PlaywrightError, PlaywrightTimeoutError) as ctrl_click_error:
+                        self.emit_log(f'Ctrl+Click failed too ({url_to_open[:80]}...): {ctrl_click_error}', 'ERROR')
+                        await page.close()
+                        return None
                     
                     # If Ctrl+Click succeeded, find the newly opened tab
                     all_pages = context.pages
@@ -4981,11 +5636,22 @@ class AutomationWorker(QObject):
                                         y = int(box['y'] + box['height'] / 2)
                                         await page.mouse.move(x, y)
                                         await asyncio.sleep(random.uniform(0.3, 0.8))
-                                    
-                                    await content_link.click()
+
+                                    # Short timeout: a covered link can never
+                                    # receive the click (the SERP-click bug).
+                                    url_before = page.url
+                                    await content_link.click(timeout=10000)
                                     await asyncio.sleep(random.uniform(3, 6))
-                                    pages_visited += 1
-                                    interactions_count += 1
+                                    # Only count the visit when the click
+                                    # actually navigated somewhere.
+                                    if page.url != url_before:
+                                        pages_visited += 1
+                                        interactions_count += 1
+                                    else:
+                                        self.emit_log(
+                                            f'Content link clicked but page did not navigate ({href[:60]}...)',
+                                            'WARNING',
+                                        )
                                     
                                     # Handle consents on new page
                                     consent_manager = ConsentManager(self.log_manager)
@@ -5035,7 +5701,14 @@ class AutomationWorker(QObject):
             
             # Create browser context
             worker_count = num_concurrent if num_concurrent is not None else self._get_concurrent_worker_count()
-            window_bounds = self._get_window_bounds_for_worker(profile_num, worker_count)
+            window_bounds = self._get_grid_window_bounds(profile_num, worker_count)
+            # Stop gate: re-check the running flag immediately before
+            # launching a browser. The slot loop checks it at the top,
+            # but Stop can land between that check and this launch —
+            # without this, a browser opens after Stop was pressed.
+            if not self.running:
+                self.emit_log(f'[Browser {profile_num}] Stop requested — not launching a browser', 'INFO')
+                return False
             self.emit_log(f'[Browser {profile_num}] Launching...')
             context = await self.browser_manager.create_context(
                 platform,
@@ -5350,7 +6023,7 @@ class AutomationWorker(QObject):
                         # Select a random product from visible ones
                         product = random.choice(visible_products)
                         await HumanBehavior.random_delay(1000, 2000)
-                        await product.click()
+                        await product.click(timeout=10000)
                         self.emit_log(f'AI Shopping: Clicked product (selector: {selector[:40]}...)')
                         return True
                         
@@ -5374,7 +6047,7 @@ class AutomationWorker(QObject):
                         for elem in elements:
                             if await elem.is_visible():
                                 await HumanBehavior.random_delay(1000, 2000)
-                                await elem.click()
+                                await elem.click(timeout=10000)
                                 self.emit_log(f'AI Shopping: Clicked item (alternative selector)')
                                 return True
                 except (PlaywrightError, PlaywrightTimeoutError) as selector_error:
@@ -5437,7 +6110,7 @@ class AutomationWorker(QObject):
                                     return True
                         else:
                             # Handle button/radio
-                            await size_elem.click()
+                            await size_elem.click(timeout=10000)
                             self.emit_log('AI Shopping: Clicked size option')
                             return True
                             
@@ -5506,7 +6179,7 @@ class AutomationWorker(QObject):
                                     return True
                         else:
                             # Handle button/swatch/radio
-                            await color_elem.click()
+                            await color_elem.click(timeout=10000)
                             self.emit_log('AI Shopping: Clicked color option')
                             return True
                             
@@ -5558,7 +6231,7 @@ class AutomationWorker(QObject):
                     for elem in elements:
                         if await elem.is_visible():
                             await HumanBehavior.random_delay(1000, 2000)
-                            await elem.click()
+                            await elem.click(timeout=10000)
                             self.emit_log(f'AI Shopping: Clicked Add to Cart button')
                             return True
                             
@@ -5608,7 +6281,7 @@ class AutomationWorker(QObject):
                     element = await page.query_selector(selector)
                     if element and await element.is_visible():
                         await HumanBehavior.random_delay(1000, 2000)
-                        await element.click()
+                        await element.click(timeout=10000)
                         self.emit_log('AI Shopping: Navigated to cart')
                         return True
                         
@@ -5653,7 +6326,7 @@ class AutomationWorker(QObject):
                     element = await page.query_selector(selector)
                     if element and await element.is_visible():
                         await HumanBehavior.random_delay(1000, 2000)
-                        await element.click()
+                        await element.click(timeout=10000)
                         self.emit_log('AI Shopping: Proceeded to checkout')
                         return True
                         
@@ -5809,9 +6482,15 @@ class AutomationWorker(QObject):
                     # Check if element is still attached and visible
                     if await element.is_visible():
                         await HumanBehavior.random_delay(1000, 2000)
+                        url_before = page.url
                         await element.click(timeout=3000)
-                        self.emit_log(f'Performed random click {i+1}/{num_clicks}')
                         await asyncio.sleep(random.uniform(1, 2))
+                        # Say what actually happened: a click that
+                        # navigated vs one that stayed on the page.
+                        if page.url != url_before:
+                            self.emit_log(f'Performed random click {i+1}/{num_clicks} (navigated to {page.url[:60]}...)')
+                        else:
+                            self.emit_log(f'Performed random click {i+1}/{num_clicks} (stayed on page)')
 
                         # Remove clicked element from list
                         all_clickable.remove(element)
@@ -5844,6 +6523,12 @@ class AutomationWorker(QObject):
                 # Search visit - opens selected search engine in a NEW tab, searches, and clicks target domain
                 search_page = await self.handle_search_visit(page.context, target_domain, search_keyword, search_engine)
                 if not search_page:
+                    if getattr(self, '_visit_proxy_failed', False):
+                        # The search died on a proxy error: raise (do not
+                        # return False) so the slot moves to the NEXT proxy
+                        # instead of retrying this dead one.
+                        self._visit_proxy_failed = False
+                        raise RuntimeError('Proxy failure during search visit — moving to next proxy')
                     self.emit_log(f'[Visit {visit_num}] Target domain not found in search', 'WARNING')
                     return False
                 # Replace page with the search result page for further interactions
@@ -5867,8 +6552,9 @@ class AutomationWorker(QObject):
             # Time-based human scrolling behavior with highlighting and continuous consent monitoring
             self.emit_log(f'[Visit {visit_num}] Starting browsing for {min_time_spend}-{max_time_spend}s with scrolling...')
             consent_mgr = consent_manager if enable_consent else None
-            await HumanBehavior.time_based_browsing(page, min_time_spend, max_time_spend, enable_highlight, 
-                                                   consent_mgr, self.log_manager)
+            await HumanBehavior.time_based_browsing(page, min_time_spend, max_time_spend, enable_highlight,
+                                                   consent_mgr, self.log_manager,
+                                                   should_stop=lambda: not self.running)
             
             # Random ad clicking (if enabled)
             if random_ad_clicking_enabled:
@@ -5934,7 +6620,14 @@ class AutomationWorker(QObject):
             engines = selected_browser_engines or ['Chromium']
             engine = engines[profile_num % len(engines)]
             worker_count = num_concurrent if num_concurrent is not None else self._get_concurrent_worker_count()
-            window_bounds = self._get_window_bounds_for_worker(profile_num, worker_count)
+            window_bounds = self._get_grid_window_bounds(profile_num, worker_count)
+            # Stop gate: re-check the running flag immediately before
+            # launching a browser. The slot loop checks it at the top,
+            # but Stop can land between that check and this launch —
+            # without this, a browser opens after Stop was pressed.
+            if not self.running:
+                self.emit_log(f'[Browser {profile_num}] Stop requested — not launching a browser', 'INFO')
+                return False
             self.emit_log(f'[Browser {profile_num}] Launching...')
             context = await self.browser_manager.create_context(
                 platform,
@@ -6054,6 +6747,10 @@ class AutomationWorker(QObject):
                 
         except Exception as e:
             self.emit_log(f'Profile {profile_num} error: {e}', 'ERROR')
+            if self._is_proxy_error(e):
+                # Let the slot see the proxy error so it moves to the
+                # next proxy instead of retrying this dead one.
+                raise
             return False
     
     async def execute_browser_with_tabs(self, browser_num, url_list, num_tabs, platforms, visit_type,
@@ -6073,8 +6770,12 @@ class AutomationWorker(QObject):
             
             # Create new context for this browser (session isolation)
             worker_count = self._get_concurrent_worker_count()
-            window_bounds = self._get_window_bounds_for_worker(browser_num, worker_count)
+            window_bounds = self._get_grid_window_bounds(browser_num, worker_count)
             self.emit_log(f'Creating browser context for browser {browser_num}...')
+            # Stop gate: do not launch a browser after Stop was pressed.
+            if not self.running:
+                self.emit_log(f'[Browser {browser_num}] Stop requested — not launching a browser', 'INFO')
+                return False
             context = await self.browser_manager.create_context(
                 platform,
                 window_bounds=window_bounds,
@@ -6196,6 +6897,8 @@ class AutomationWorker(QObject):
                 
         except Exception as e:
             self.emit_log(f'✗ Browser {browser_num} error: {e}', 'ERROR')
+            if self._is_proxy_error(e):
+                raise
             return False
     
     async def run_browser_instance(self, browser_index: int, browser_engine: str, shared_state: dict):
@@ -6274,6 +6977,9 @@ class AutomationWorker(QObject):
             custom_random_targets = self.config.get('custom_random_targets', _legacy_combined)
 
         self.emit_log(f'[Browser {browser_index}] Launching...')
+        # Default exit reason: a slot that dies did so on failures
+        # (respawned by the pool); proxy exhaustion sets 'proxies'.
+        self._slot_exit_reason[browser_index] = 'failures'
 
         retry_proxy   = None
         proxy_retries = 0
@@ -6311,6 +7017,7 @@ class AutomationWorker(QObject):
                         proxy_retries = 0
                         remaining = proxy_manager.get_remaining_proxies()
                         if remaining <= 0:
+                            self._slot_exit_reason[browser_index] = 'proxies'
                             self.emit_log(
                                 f'[Browser {browser_index}] ⛔ No more proxies, stopping slot',
                                 'INFO'
@@ -6318,6 +7025,7 @@ class AutomationWorker(QObject):
                             break
                         current_proxy = proxy_manager.get_proxy_config()
                         if current_proxy is None:
+                            self._slot_exit_reason[browser_index] = 'proxies'
                             self.emit_log(
                                 f'[Browser {browser_index}] ⛔ No more proxies, stopping slot',
                                 'INFO'
@@ -6442,6 +7150,8 @@ class AutomationWorker(QObject):
                 )
                 await asyncio.sleep(backoff)
 
+        if not self.running:
+            self._slot_exit_reason[browser_index] = 'stopped'
         self.emit_log(f'[Browser {browser_index}] ■ Browser slot stopped')
 
     async def run_automation(self):
@@ -6449,7 +7159,14 @@ class AutomationWorker(QObject):
         try:
             self.running = True
             self.emit_log('Starting automation...')
-            
+
+            # Close any browsers orphaned by a previous run (crash or a
+            # terminated thread) BEFORE opening new ones, so they cannot
+            # inflate the browser count.
+            orphaned = BrowserManager.close_orphaned_browsers()
+            if orphaned:
+                self.emit_log(f'✓ Closed {orphaned} leftover browser process(es) from a previous run', 'WARNING')
+
             # Check if RPA mode is enabled
             rpa_mode = self.config.get('rpa_mode', False)
             
@@ -6533,19 +7250,25 @@ class AutomationWorker(QObject):
             if not success:
                 self.emit_log('Failed to initialize browser', 'ERROR')
                 return
-            
+
+            # Pre-flight: test every loaded proxy through Playwright
+            # before any browser opens — a dead proxy must never reach
+            # the visit loop (it would only show ERR_PROXY_CONNECTION_FAILED).
+            if not await self._validate_proxies():
+                return
+
             # Reset active_tasks so stale references from any prior run don't affect stop()
             self.active_tasks = []
             
-            # Track running concurrent browsers in the worker's active_tasks list
-            concurrent_counter = 0
-
             # Active browser count — shared counter so logs always show the real running total
             active_browser_count = 0
 
             async def run_rpa_concurrent(concurrent_num):
                 """Run a single RPA browser slot with automatic continuous restart and proxy retry."""
-                nonlocal concurrent_counter, active_browser_count
+                nonlocal active_browser_count
+                # Default exit reason: a slot that dies did so on failures
+                # (respawned by the pool); proxy exhaustion sets 'proxies'.
+                self._slot_exit_reason[concurrent_num] = 'failures'
                 retry_proxy = None   # Proxy to retry on crash (None = get fresh from queue)
                 proxy_retries = 0    # Retry counter to avoid infinite loops on same proxy
                 # C3: consecutive failures drive exponential backoff (2s
@@ -6577,6 +7300,7 @@ class AutomationWorker(QObject):
                         if proxy_manager.proxy_enabled:
                             remaining = proxy_manager.get_remaining_proxies()
                             if remaining <= 0 and retry_proxy is None:
+                                self._slot_exit_reason[concurrent_num] = 'proxies'
                                 self.emit_log(f'[Browser {concurrent_num}] ⛔ No more proxies available, stopping slot', 'INFO')
                                 break
                             if retry_proxy is not None:
@@ -6588,7 +7312,7 @@ class AutomationWorker(QObject):
                             self.emit_log(f'[Browser {concurrent_num}] Launching...')
                         
                         # Create browser context (retry_proxy passed so queue is NOT re-consumed on retry)
-                        window_bounds = self._get_window_bounds_for_worker(concurrent_num, num_concurrent)
+                        window_bounds = self._get_grid_window_bounds(concurrent_num, num_concurrent)
                         context = await self.browser_manager.create_context(
                             platform=platform,
                             use_proxy=proxy_manager.proxy_enabled,
@@ -6695,6 +7419,7 @@ class AutomationWorker(QObject):
                         should_restart = self.running
                         if proxy_manager.proxy_enabled and proxy_manager.get_remaining_proxies() <= 0 and retry_proxy is None:
                             should_restart = False
+                            self._slot_exit_reason[concurrent_num] = 'proxies'
                             self.emit_log(f'[Browser {concurrent_num}] ⛔ No more proxies, stopping slot', 'INFO')
                         
                         if should_restart:
@@ -6714,6 +7439,8 @@ class AutomationWorker(QObject):
                         )
                         await asyncio.sleep(backoff)
 
+                if not self.running:
+                    self._slot_exit_reason[concurrent_num] = 'stopped'
                 self.emit_log(f'[Browser {concurrent_num}] ■ Browser slot stopped')
             
             try:
@@ -6728,15 +7455,12 @@ class AutomationWorker(QObject):
                 else:
                     self.emit_log(f'✓ No-proxy mode: Will run continuously until stopped')
                 self.emit_log(f'━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━')
-                for i in range(num_concurrent):
-                    concurrent_counter += 1
-                    task = asyncio.create_task(run_rpa_concurrent(concurrent_counter))
-                    self.active_tasks.append(task)  # Track in worker's task list
-                
-                self.emit_log(f'✓ Created {len(self.active_tasks)} concurrent browser slots')
                 self.emit_log(f'✓ All {num_concurrent} browser slots started and running')
                 self.emit_log('Browsers will automatically restart if closed. Press STOP to end automation.')
-                await asyncio.gather(*self.active_tasks, return_exceptions=True)
+                await self._run_slot_pool(
+                    lambda slot_num: run_rpa_concurrent(slot_num),
+                    num_concurrent,
+                )
                 
                 self.emit_log('✓ All concurrent browsers stopped')
                     
@@ -6831,6 +7555,12 @@ class AutomationWorker(QObject):
                 self.emit_log('━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━', 'ERROR')
                 return
 
+            # Pre-flight: test every loaded proxy through Playwright
+            # before any browser opens — a dead proxy must never reach
+            # the visit loop (it would only show ERR_PROXY_CONNECTION_FAILED).
+            if not await self._validate_proxies():
+                return
+
             consent_manager = ConsentManager(self.log_manager) if enable_consent else None
 
             # Reset active_tasks so stale references from any prior run don't affect stop()
@@ -6860,18 +7590,15 @@ class AutomationWorker(QObject):
 
             try:
                 # Create all browser tasks simultaneously — no delays between them
-                browser_tasks = []
-                for i in range(num_concurrent):
-                    engine = selected_browser_engines[i % len(selected_browser_engines)]
-                    task = asyncio.create_task(
-                        self.run_browser_instance(i + 1, engine, shared_state)
-                    )
-                    browser_tasks.append(task)
-                    self.active_tasks.append(task)
-
-                self.emit_log(f'✓ Created {len(browser_tasks)} browser tasks simultaneously')
                 self.emit_log('Browsers will automatically restart if closed. Press STOP to end automation.')
-                await asyncio.gather(*browser_tasks, return_exceptions=True)
+                await self._run_slot_pool(
+                    lambda slot_num: self.run_browser_instance(
+                        slot_num,
+                        selected_browser_engines[(slot_num - 1) % len(selected_browser_engines)],
+                        shared_state,
+                    ),
+                    num_concurrent,
+                )
 
                 self.emit_log('✓ All concurrent browsers stopped')
 
@@ -6900,8 +7627,44 @@ class AutomationWorker(QObject):
         try:
             loop.run_until_complete(self.run_automation())
         finally:
+            # Clean shutdown BEFORE closing the loop: close every browser,
+            # stop Playwright (its driver connection/transport tasks must
+            # finish first) and cancel/await any pending tasks. Closing
+            # the loop first destroys those tasks mid-flight ("Task was
+            # destroyed but it is pending!" + "Event loop is closed").
+            try:
+                loop.run_until_complete(self._shutdown_cleanly())
+            except Exception:
+                pass
             self._event_loop = None
             loop.close()
+
+    async def _shutdown_cleanly(self):
+        """Close browsers, stop Playwright and drain pending tasks.
+
+        Called from run() after run_automation() returns (or raises) and
+        before the event loop is closed. Every step is best-effort with a
+        short timeout so a hung browser close can never block shutdown.
+        """
+        try:
+            await asyncio.wait_for(self.browser_manager.force_close_all(), timeout=5)
+        except Exception:
+            pass
+        try:
+            await asyncio.wait_for(self.browser_manager.close(), timeout=5)
+        except Exception:
+            pass
+        # Cancel anything still pending (zoom listeners, a force-close
+        # scheduled by stop(), ...) and await it so no task is destroyed
+        # while pending.
+        pending = [
+            task for task in asyncio.all_tasks()
+            if task is not asyncio.current_task() and not task.done()
+        ]
+        for task in pending:
+            task.cancel()
+        if pending:
+            await asyncio.gather(*pending, return_exceptions=True)
 
 
 # ============================================================================
@@ -7465,18 +8228,22 @@ class AppGUI(QMainWindow):
 
     @Slot(bool, str)
     def handle_browser_setup(self, success: bool, message: str) -> None:
-        """Update the GUI when background browser provisioning completes."""
+        """Update the GUI when the background browser check completes."""
+        panel = getattr(self, 'downloads_panel', None)
+        if panel is not None:
+            panel.refresh()
         if success:
             self.retry_browser_setup_btn.setVisible(False)
             self.start_btn.setEnabled(True)
             self.start_btn.setToolTip("")
             self.statusBar().showMessage(message, 5000)
         else:
-            # Never leave Start disabled with only a tooltip — offer an
-            # in-app retry (P3-13) instead of telling the user to restart.
+            # Never leave Start disabled with only a tooltip — point at the
+            # download panel (P3-13 retry kept for re-checking).
             self.retry_browser_setup_btn.setVisible(True)
             self.statusBar().showMessage(
-                f"{message} Use 'Retry browser setup' to try again.",
+                f"{message} Download them from the 'Downloads' section in "
+                "the sidebar, or use 'Retry browser setup' to re-check.",
                 15000,
             )
             self.start_btn.setToolTip(message)
@@ -7490,9 +8257,10 @@ class AppGUI(QMainWindow):
         self.retry_browser_setup_btn.setVisible(False)
         self.start_btn.setEnabled(False)
         self.start_btn.setToolTip(
-            'Browser components must finish installing before automation can start.'
+            'Browser components are missing. Download them from the "Downloads" '
+            "section in the sidebar."
         )
-        self.statusBar().showMessage('Retrying browser setup…')
+        self.statusBar().showMessage('Re-checking browser components…')
         browser_thread = QThread(self)
         browser_worker = _BrowserSetupWorker()
         browser_worker.moveToThread(browser_thread)
@@ -7537,31 +8305,36 @@ class AppGUI(QMainWindow):
             }
             QGroupBox {
                 font-weight: bold;
-                border: 2px solid #e0e0e0;
-                border-radius: 8px;
+                border: 1px solid #e5e7eb;
+                border-radius: 10px;
                 margin-top: 10px;
-                padding-top: 10px;
+                padding-top: 12px;
                 background-color: white;
             }
             QGroupBox::title {
                 subcontrol-origin: margin;
                 left: 10px;
                 padding: 0 5px;
-                color: #2c3e50;
+                color: #1f2937;
+                font-size: 13px;
             }
             QPushButton {
                 border: none;
-                border-radius: 5px;
-                padding: 8px 15px;
+                border-radius: 8px;
+                padding: 10px 16px;
                 font-weight: bold;
             }
             QPushButton:hover {
                 opacity: 0.9;
             }
+            QPushButton:disabled {
+                background-color: #e5e7eb;
+                color: #9ca3af;
+            }
             QLineEdit, QTextEdit, QSpinBox, QDoubleSpinBox, QComboBox {
                 border: 1px solid #d0d0d0;
-                border-radius: 4px;
-                padding: 5px;
+                border-radius: 6px;
+                padding: 8px 10px;
                 background-color: white;
                 color: #000000;
             }
@@ -7642,6 +8415,57 @@ class AppGUI(QMainWindow):
                 height: 6px;
                 border-width: 0 0 2px 2px;
             }
+            QScrollBar:vertical {
+                background: #eef0f2;
+                width: 10px;
+                border-radius: 5px;
+                margin: 0;
+            }
+            QScrollBar::handle:vertical {
+                background: #cbd5e1;
+                border-radius: 5px;
+                min-height: 30px;
+            }
+            QScrollBar::handle:vertical:hover {
+                background: #94a3b8;
+            }
+            QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical {
+                height: 0;
+            }
+            QScrollBar:horizontal {
+                background: #eef0f2;
+                height: 10px;
+                border-radius: 5px;
+                margin: 0;
+            }
+            QScrollBar::handle:horizontal {
+                background: #cbd5e1;
+                border-radius: 5px;
+                min-width: 30px;
+            }
+            QScrollBar::handle:horizontal:hover {
+                background: #94a3b8;
+            }
+            QScrollBar::add-line:horizontal, QScrollBar::sub-line:horizontal {
+                width: 0;
+            }
+            QStatusBar {
+                background-color: #ffffff;
+                border-top: 1px solid #e5e7eb;
+                color: #4b5563;
+                font-size: 12px;
+            }
+            QStatusBar::item {
+                border: none;
+            }
+            QToolTip {
+                background-color: #1f2937;
+                color: white;
+                border: none;
+                padding: 6px 8px;
+                border-radius: 6px;
+                font-size: 12px;
+            }
         """)
         
         # Central widget
@@ -7671,7 +8495,9 @@ class AppGUI(QMainWindow):
         self.retry_browser_setup_btn = QPushButton('🔄 Retry browser setup')
         self.retry_browser_setup_btn.setVisible(False)
         self.retry_browser_setup_btn.setStyleSheet(
-            'background-color: #0f766e; color: white; padding: 6px 12px; font-weight: bold;'
+            'background-color: #0f766e; color: white; padding: 8px 14px; font-weight: bold; '
+            'border-radius: 6px;'
+            'QPushButton:hover { background-color: #0d5c56; }'
         )
         self.retry_browser_setup_btn.clicked.connect(self.retry_browser_setup)
         self.statusBar().addPermanentWidget(self.retry_browser_setup_btn)
@@ -7694,7 +8520,7 @@ class AppGUI(QMainWindow):
                 border-left: 4px solid transparent;
             }
             QPushButton:hover {
-                background-color: #34495e;
+                background-color: #3d566e;
                 border-left: 4px solid #2dd4bf;
             }
             QPushButton:checked {
@@ -7712,27 +8538,29 @@ class AppGUI(QMainWindow):
         layout.setSpacing(0)
         layout.setContentsMargins(0, 0, 0, 0)
         
-        # App title and logo
+        # App logo (image only — no text in the header). The .ico holds the
+        # full logo artwork and QPixmap loads it with no extra dependency
+        # (unlike the .svg, which needs QtSvg).
         title_widget = QWidget()
         title_layout = QVBoxLayout(title_widget)
-        title_layout.setContentsMargins(20, 20, 20, 10)
-        title_layout.setSpacing(5)
-        
-        logo_path = resource_path('assets', 'humanex_bot_v5.svg')
-        title = QLabel('HUMANEX v5')
-        title.setFont(QFont('Arial', 18, QFont.Bold))
-        title.setAlignment(Qt.AlignCenter)
-        title.setStyleSheet('color: white; padding: 0;')
-        title_layout.addWidget(title)
-        
-        subtitle = QLabel('Advanced Human\nBehaviour Simulation')
-        subtitle.setFont(QFont('Arial', 9))
-        subtitle.setAlignment(Qt.AlignCenter)
-        subtitle.setStyleSheet('color: #95a5a6; padding: 0;')
-        subtitle.setWordWrap(True)
-        title_layout.addWidget(subtitle)
-        
-        title_widget.setStyleSheet('background-color: #1a252f;')
+        title_layout.setContentsMargins(20, 16, 20, 14)
+        title_layout.setSpacing(0)
+
+        logo_label = QLabel()
+        logo_label.setAlignment(Qt.AlignCenter)
+        logo_pixmap = QPixmap(str(resource_path('assets', 'humanex_bot_v5.ico')))
+        if not logo_pixmap.isNull():
+            logo_label.setPixmap(
+                logo_pixmap.scaled(150, 150, Qt.KeepAspectRatio, Qt.SmoothTransformation)
+            )
+        else:
+            # Fallback to a compact text mark if the logo asset is missing.
+            logo_label.setText('HUMANEX v5')
+            logo_label.setFont(QFont('Arial', 18, QFont.Bold))
+            logo_label.setStyleSheet('color: white; padding: 0;')
+        title_layout.addWidget(logo_label)
+
+        title_widget.setStyleSheet('background-color: #1a252f; border-bottom: 1px solid #3a4b5c;')
         layout.addWidget(title_widget)
         
         # Navigation buttons
@@ -7745,7 +8573,8 @@ class AppGUI(QMainWindow):
             ('🌐 Proxy Settings', 2),
             ('🧩 RPA Script Creator', 3),
             ('🎮 Control', 4),
-            ('📋 Logs', 5)
+            ('📋 Logs', 5),
+            ('⬇️ Downloads', 6)
         ]
         
         for text, idx in nav_items:
@@ -7770,12 +8599,12 @@ class AppGUI(QMainWindow):
         
         version_label = QLabel(f'v{load_app_version()} • 2026')
         version_label.setAlignment(Qt.AlignCenter)
-        version_label.setStyleSheet('color: #7f8c8d; font-size: 11px;')
+        version_label.setStyleSheet('color: #8fa3b0; font-size: 11px;')
         footer_layout.addWidget(version_label)
         
         credit_label = QLabel('Made with <a href="https://humanexbot.com" style="color: #2dd4bf; text-decoration: none;">HumanexBot</a>')
         credit_label.setAlignment(Qt.AlignCenter)
-        credit_label.setStyleSheet('color: #7f8c8d; font-size: 10px;')
+        credit_label.setStyleSheet('color: #8fa3b0; font-size: 10px;')
         credit_label.setOpenExternalLinks(True)
         credit_label.setTextFormat(Qt.RichText)
         footer_layout.addWidget(credit_label)
@@ -7804,6 +8633,7 @@ class AppGUI(QMainWindow):
         self.stacked_widget.addWidget(self.create_script_tab())
         self.stacked_widget.addWidget(self.create_control_tab())
         self.stacked_widget.addWidget(self.create_logs_tab())
+        self.stacked_widget.addWidget(self.create_downloads_tab())
         
         layout.addWidget(self.stacked_widget)
         
@@ -7825,7 +8655,7 @@ class AppGUI(QMainWindow):
         section_title.setFont(QFont('Arial', 20, QFont.Bold))
         section_title.setStyleSheet('color: #2c3e50; padding: 10px 0;')
         layout.addWidget(section_title)
-        
+
         # Website URL - Multiple URLs Support
         self.url_group = QGroupBox('🌍 Website Configuration')
         url_layout = QVBoxLayout()
@@ -8163,6 +8993,19 @@ class AppGUI(QMainWindow):
         zoom_level_row.addWidget(self.zoom_level_combo)
         zoom_level_row.addStretch()
         traffic_layout.addLayout(zoom_level_row)
+
+        # Grid View: tile launched browser windows in a grid on the screen
+        # (the compact tiling the worker already applies). Works together
+        # with Automatic Chrome Zoom — zoomed-out pages inside small tiles.
+        self.grid_view_check = QCheckBox('🔲 Grid View — tile browser windows in a grid')
+        self.grid_view_check.setChecked(self._load_grid_view_setting())
+        self.grid_view_check.setToolTip(
+            'Arrange each launched browser window in a grid on the screen '
+            '(rows and columns sized from Number of Browsers). Off leaves '
+            'windows at their default size and position.'
+        )
+        self.grid_view_check.toggled.connect(self._save_grid_view_setting)
+        traffic_layout.addWidget(self.grid_view_check)
         
         traffic_layout.addWidget(QLabel('Content Interaction % (0-100):'))
         self.content_ratio_input = QSpinBox()
@@ -8641,8 +9484,7 @@ class AppGUI(QMainWindow):
         section_title.setFont(QFont('Arial', 20, QFont.Bold))
         section_title.setStyleSheet('color: #2c3e50; padding: 10px 0;')
         layout.addWidget(section_title)
-        layout.addWidget(SystemRequirementsPanel(self))
-        
+
         # Enable Proxy
         proxy_enable_group = QGroupBox('🔧 Proxy Configuration')
         proxy_enable_layout = QVBoxLayout()
@@ -8755,13 +9597,28 @@ class AppGUI(QMainWindow):
                 self.proxy_count_label.setText('📊 Proxies loaded: 0')
                 return
             
-            # Reuse proxy manager for parsing
+            # Reuse proxy manager for parsing (same parser Start uses, so
+            # the counter always agrees with what a run would load).
             self._proxy_count_manager.proxy_type = self.proxy_type_combo.currentText()
             proxies = self._proxy_count_manager.parse_proxy_list(proxy_text)
             count = len(proxies)
-            self.proxy_count_label.setText(f'📊 Proxies loaded: {count}')
-            
-            if count > 0:
+            # Lines that are neither blank nor comments are proxy entries;
+            # anything the parser rejected is invalid and must be visible
+            # — a box full of text with a "0" counter means a bad line,
+            # not an empty list.
+            total_lines = sum(
+                1 for line in proxy_text.strip().split('\n')
+                if line.strip() and not line.strip().startswith('#')
+            )
+            invalid = total_lines - count
+            if invalid > 0:
+                self.proxy_count_label.setText(
+                    f'📊 Proxies loaded: {count} ({invalid} line(s) invalid — check format ip:port)'
+                )
+            else:
+                self.proxy_count_label.setText(f'📊 Proxies loaded: {count}')
+
+            if count > 0 and invalid == 0:
                 self.proxy_count_label.setStyleSheet('color: #27ae60; font-weight: bold; font-size: 12px;')
             else:
                 self.proxy_count_label.setStyleSheet('color: #e74c3c; font-weight: bold; font-size: 12px;')
@@ -8795,6 +9652,50 @@ class AppGUI(QMainWindow):
             except Exception as e:
                 QMessageBox.warning(self, 'Error', f'Failed to import proxies: {str(e)}')
     
+    def create_downloads_tab(self) -> QWidget:
+        """Create the Downloads section — the single home for downloads.
+
+        The "System Requirements, Downloads" group used to sit at the top
+        of Proxy Settings; it lives here now as its own sidebar page.
+        Proxy Settings contains no download rows anymore.
+        """
+        # Create scroll area wrapper
+        scroll_area = QScrollArea()
+        scroll_area.setWidgetResizable(True)
+        scroll_area.setFrameShape(QScrollArea.NoFrame)
+
+        widget = QWidget()
+        layout = QVBoxLayout(widget)
+        layout.setSpacing(15)
+
+        # Section Title
+        section_title = QLabel('⬇️ Downloads')
+        section_title.setFont(QFont('Arial', 20, QFont.Bold))
+        section_title.setStyleSheet('color: #2c3e50; padding: 10px 0;')
+        layout.addWidget(section_title)
+
+        info = QLabel(
+            'Download and install everything the bot needs — browsers, '
+            'libraries and the Visual C++ runtime. Each missing item has '
+            'its own Download button; the progress bar under the row shows '
+            'the real download progress, and a finished download installs '
+            'itself — the row then shows a green tick \u2713 + "Installed".'
+        )
+        info.setWordWrap(True)
+        info.setStyleSheet('color: #6b7280; font-size: 12px;')
+        layout.addWidget(info)
+
+        self.downloads_panel = SystemRequirementsPanel(self)
+        self.downloads_panel.all_installed_changed.connect(
+            self._on_browser_components_changed
+        )
+        layout.addWidget(self.downloads_panel)
+
+        layout.addStretch()
+
+        scroll_area.setWidget(widget)
+        return scroll_area
+
     def create_script_tab(self) -> QWidget:
         """Create RPA script tab with visual builder and JSON editor."""
         # Create scroll area wrapper
@@ -9129,14 +10030,24 @@ class AppGUI(QMainWindow):
         
         self.start_btn = QPushButton('▶️ Start Automation')
         self.start_btn.clicked.connect(self.start_automation)
-        self.start_btn.setStyleSheet('background-color: #4CAF50; color: white; padding: 15px; font-weight: bold; font-size: 14px;')
+        self.start_btn.setStyleSheet(
+            'background-color: #4CAF50; color: white; padding: 15px; font-weight: bold; '
+            'font-size: 14px; border-radius: 8px;'
+            'QPushButton:hover { background-color: #43a047; }'
+            'QPushButton:disabled { background-color: #e5e7eb; color: #9ca3af; }'
+        )
         self.start_btn.setMinimumHeight(50)
         control_btn_layout.addWidget(self.start_btn)
-        
+
         self.stop_btn = QPushButton('⛔ Stop')
         self.stop_btn.clicked.connect(self.stop_automation)
         self.stop_btn.setEnabled(False)
-        self.stop_btn.setStyleSheet('background-color: #f44336; color: white; padding: 15px; font-weight: bold; font-size: 14px;')
+        self.stop_btn.setStyleSheet(
+            'background-color: #f44336; color: white; padding: 15px; font-weight: bold; '
+            'font-size: 14px; border-radius: 8px;'
+            'QPushButton:hover { background-color: #e53935; }'
+            'QPushButton:disabled { background-color: #e5e7eb; color: #9ca3af; }'
+        )
         self.stop_btn.setMinimumHeight(50)
         control_btn_layout.addWidget(self.stop_btn)
         
@@ -9342,9 +10253,74 @@ class AppGUI(QMainWindow):
         scroll_area.setWidget(widget)
         return scroll_area
     
+    def _show_missing_browsers_dialog(self, missing: list) -> None:
+        """Show missing browser components with a Download button each.
+
+        The bot does not start until the user downloads what's missing and
+        presses Start again.
+        """
+        dialog = QDialog(self)
+        dialog.setWindowTitle('Required Components Missing')
+        dialog.setMinimumWidth(480)
+        layout = QVBoxLayout(dialog)
+        layout.setSpacing(12)
+
+        info = QLabel(
+            'The following browser components are required before automation '
+            'can start:\n' + ', '.join(name.title() for name in missing) +
+            '\n\nDownload each one below, then press Start again.'
+        )
+        info.setWordWrap(True)
+        layout.addWidget(info)
+
+        layout.addWidget(BrowserComponentsPanel(dialog))
+
+        close_btn = QPushButton('Close')
+        close_btn.clicked.connect(dialog.accept)
+        close_btn.setStyleSheet(
+            'background-color: #0f766e; color: white; padding: 10px 16px; '
+            'font-weight: bold; border-radius: 8px;'
+        )
+        button_row = QHBoxLayout()
+        button_row.addStretch()
+        button_row.addWidget(close_btn)
+        layout.addLayout(button_row)
+        dialog.exec()
+
+    @Slot(bool)
+    def _on_browser_components_changed(self, all_installed: bool) -> None:
+        """Enable Start once every required browser is installed.
+
+        Fired by the Downloads panel after each download, so a fresh
+        install re-enables Start without restarting the app.
+        """
+        start_btn = getattr(self, 'start_btn', None)
+        if start_btn is None:
+            return
+        if all_installed:
+            start_btn.setEnabled(True)
+            start_btn.setToolTip('')
+            retry_btn = getattr(self, 'retry_browser_setup_btn', None)
+            if retry_btn is not None:
+                retry_btn.setVisible(False)
+            self.statusBar().showMessage('Browser components ready.', 5000)
+
     def start_automation(self):
         """Start the automation process."""
         try:
+            # Browsers are required before any run: never start silently or
+            # crash when one is missing — show the download panel instead.
+            missing_browsers = [
+                name for name, ok in browser_installation_status().items() if not ok
+            ]
+            if missing_browsers:
+                self.log_manager.log(
+                    'Cannot start: missing browser components: '
+                    + ', '.join(missing_browsers) + '.',
+                    'WARNING',
+                )
+                self._show_missing_browsers_dialog(missing_browsers)
+                return
             # Never start a second run while one is active (P3-7): a second
             # invocation used to overwrite automation_thread/worker and
             # orphan the first run's thread and browsers.
@@ -9395,8 +10371,8 @@ class AppGUI(QMainWindow):
                 'number_of_browsers': self.get_selected_browser_count(),
                 'zoom_out_enabled': self.zoom_out_enabled.isChecked(),
                 'zoom_out_percent': self.zoom_level_combo.currentData(),
-                'auto_grid_layout': AUTO_GRID_LAYOUT_DEFAULT,
-                'enable_smart_tiling': ENABLE_SMART_TILING_DEFAULT,
+                'auto_grid_layout': self.grid_view_check.isChecked(),
+                'enable_smart_tiling': self.grid_view_check.isChecked(),
                 'compact_window_width': COMPACT_WINDOW_WIDTH_DEFAULT,
                 'compact_window_height': COMPACT_WINDOW_HEIGHT_DEFAULT,
                 'window_spacing': WINDOW_SPACING_DEFAULT,
@@ -9651,18 +10627,34 @@ class AppGUI(QMainWindow):
             self.automation_worker = AutomationWorker(config, self.log_manager)
             
             # Configure proxy manager BEFORE starting thread
-            if config['proxy_enabled'] and config['proxy_list'].strip():
+            if config['proxy_enabled']:
+                if not config['proxy_list'].strip():
+                    self.log_manager.log('✗ Cannot start: proxy is enabled but the Proxy List is empty — add proxies (one per line, ip:port) or uncheck "Enable Proxy".', 'ERROR')
+                    QMessageBox.warning(
+                        self, 'No proxies',
+                        'Proxy is enabled but the Proxy List is empty.\n\nAdd proxies (one per line, e.g. 127.0.0.1:8080) or uncheck "Enable Proxy".',
+                    )
+                    self.automation_finished()
+                    return
                 self.log_manager.log('Configuring proxy settings...')
                 self.automation_worker.browser_manager.proxy_manager.proxy_enabled = True
                 self.automation_worker.browser_manager.proxy_manager.proxy_type = config['proxy_type']
                 # Parse proxy list
                 self.automation_worker.browser_manager.proxy_manager.proxy_list = \
                     self.automation_worker.browser_manager.proxy_manager.parse_proxy_list(config['proxy_list'])
-                
+
                 # Initialize proxy queue for sequential distribution
                 self.automation_worker.browser_manager.proxy_manager.initialize_queue()
-                
+
                 proxy_count = len(self.automation_worker.browser_manager.proxy_manager.proxy_list)
+                if proxy_count == 0:
+                    self.log_manager.log('✗ Cannot start: proxy is enabled but no valid proxies parsed from the Proxy List — check the format (ip:port, one per line). The counter above the list shows how many lines were rejected.', 'ERROR')
+                    QMessageBox.warning(
+                        self, 'No valid proxies',
+                        'Proxy is enabled but none of the lines in the Proxy List could be parsed.\n\nCheck the format (ip:port, one per line) or uncheck "Enable Proxy".',
+                    )
+                    self.automation_finished()
+                    return
                 self.log_manager.log(f'✓ Proxy configuration complete: {proxy_count} proxies loaded')
             else:
                 self.log_manager.log('Proxy disabled, using direct connection')
@@ -9690,21 +10682,44 @@ class AppGUI(QMainWindow):
             self.append_log('Stop requested...')
             # If the worker never finishes, automation_finished never fires
             # and Start would stay disabled forever — arm a fallback (P3-7).
+            self._stop_timeout_attempts = 0
             from PySide6.QtCore import QTimer
             QTimer.singleShot(5000, self._on_stop_timeout)
 
     def _on_stop_timeout(self):
-        """UI fallback: re-enable Start if a stop never completed."""
-        if self.automation_worker is not None and getattr(self.automation_worker, 'running', False):
+        """UI fallback: re-enable Start once the old run has really stopped.
+
+        Never re-enable Start while the old automation thread is still
+        running: a new run would open N more browsers on top of the old
+        run's windows. Re-arm the timer while the thread is alive (up to
+        30 s); after that, keep Start disabled and tell the user to
+        restart the app rather than risk a duplicate run.
+        """
+        thread = getattr(self, 'automation_thread', None)
+        if thread is not None and thread.isRunning():
+            attempts = getattr(self, '_stop_timeout_attempts', 0) + 1
+            self._stop_timeout_attempts = attempts
+            if attempts < 6:
+                self.log_manager.log(
+                    'Stop is still in progress — waiting for the previous run to finish before Start can be used again.',
+                    'WARNING',
+                )
+                from PySide6.QtCore import QTimer
+                QTimer.singleShot(5000, self._on_stop_timeout)
+                return
             self.log_manager.log(
-                'Stop timed out after 5 seconds — the worker did not finish. '
-                'Start has been re-enabled; the run may still be stopping in the background.',
+                'Stop timed out after 30 seconds — the previous run is still stopping. '
+                'Restart the app before starting again; Start stays disabled to avoid a duplicate run.',
                 'WARNING',
             )
-            self.start_btn.setEnabled(True)
-            self.stop_btn.setEnabled(False)
-            self.status_label.setText('📊 Status: Stop timed out — see logs')
+            self.status_label.setText('📊 Status: Stop timed out — restart the app')
             self.status_label.setStyleSheet('padding: 10px; background-color: #b7791f; color: white; border-radius: 5px; font-weight: bold;')
+            return
+        self._stop_timeout_attempts = 0
+        self.start_btn.setEnabled(True)
+        self.stop_btn.setEnabled(False)
+        self.status_label.setText('📊 Status: Ready')
+        self.status_label.setStyleSheet('padding: 10px; background-color: #e0e0e0; border-radius: 5px; font-weight: bold;')
 
     def automation_finished(self):
         """Handle automation completion."""
@@ -9724,6 +10739,15 @@ class AppGUI(QMainWindow):
                 )
                 self.automation_thread.terminate()
                 self.automation_thread.wait(2000)
+                # A terminated thread cannot close its browsers — they
+                # would stay open as orphans and inflate the next run's
+                # count. Close them by profile directory now.
+                orphaned = BrowserManager.close_orphaned_browsers()
+                if orphaned:
+                    self.log_manager.log(
+                        f'Closed {orphaned} browser process(es) orphaned by the terminated run.',
+                        'WARNING',
+                    )
             self.automation_thread = None
 
         self.automation_worker = None
@@ -10675,6 +11699,40 @@ class AppGUI(QMainWindow):
         except Exception as e:
             self.log_manager.log(f'Could not save ad selector settings: {e}', 'WARNING')
 
+    def _load_grid_view_setting(self) -> bool:
+        """Load the saved Grid View preference, defaulting to on.
+
+        Reuses bot_settings.json like the ad-selector settings; a missing
+        or unreadable file falls back to ENABLE_SMART_TILING_DEFAULT so
+        existing behaviour is unchanged.
+        """
+        try:
+            if _BOT_SETTINGS_FILE.exists():
+                with open(_BOT_SETTINGS_FILE, 'r', encoding='utf-8') as fh:
+                    data = json.load(fh)
+                stored = data.get('grid_view')
+                if isinstance(stored, bool):
+                    return stored
+        except Exception:
+            pass
+        return ENABLE_SMART_TILING_DEFAULT
+
+    def _save_grid_view_setting(self, _checked: bool = False) -> None:
+        """Persist the Grid View checkbox state to bot_settings.json."""
+        try:
+            existing: Dict[str, Any] = {}
+            if _BOT_SETTINGS_FILE.exists():
+                try:
+                    with open(_BOT_SETTINGS_FILE, 'r', encoding='utf-8') as fh:
+                        existing = json.load(fh)
+                except Exception:
+                    pass
+            existing['grid_view'] = bool(self.grid_view_check.isChecked())
+            with open(_BOT_SETTINGS_FILE, 'w', encoding='utf-8') as fh:
+                json.dump(existing, fh, indent=2)
+        except Exception as e:
+            self.log_manager.log(f'Could not save Grid View setting: {e}', 'WARNING')
+
     def _get_ad_selector_data_from_widget(self) -> List[Dict[str, Any]]:
         """Read current selector list + checked state from the QListWidget."""
         result = []
@@ -10781,6 +11839,10 @@ class AppGUI(QMainWindow):
 
 def main():
     """Main application entry point."""
+    # UTF-8 first: Windows defaults stdout/stderr to cp1252, which
+    # cannot encode the emoji in log messages (see
+    # _configure_utf8_output). Must run before any logging setup.
+    _configure_utf8_output()
     configure_browser_environment()
     base_dir = app_data_path()
     configure_startup_logging(base_dir)
@@ -10840,10 +11902,13 @@ def main():
     window = AppGUI()
     window.show()
     window.statusBar().showMessage(
-        "Preparing required browser components. You can continue configuring the bot."
+        "Checking required browser components. You can continue configuring the bot."
     )
     window.start_btn.setEnabled(False)
-    window.start_btn.setToolTip("Browser components must finish installing before automation can start.")
+    window.start_btn.setToolTip(
+        'Browser components are missing. Download them from the "Downloads" '
+        "section in the sidebar."
+    )
 
     browser_thread = QThread(window)
     browser_worker = _BrowserSetupWorker()

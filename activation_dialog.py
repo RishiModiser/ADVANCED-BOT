@@ -91,23 +91,26 @@ class ActivationDialog(QDialog):
     def _build_ui(self, logo_path: Optional[Path]) -> None:
         self.setStyleSheet(
             """
-            QDialog { background: #0b110d; color: #f2fff4; }
-            QLabel#eyebrow { color: #8ca593; font-size: 11px; letter-spacing: 1px; }
-            QLabel#title { color: #effff1; font-size: 24px; font-weight: 700; }
-            QLabel#status { color: #a7b8aa; font-size: 12px; }
+            QDialog { background: #f7f8fa; color: #1a1d21; border-top: 4px solid #0f766e; }
+            QLabel#eyebrow { color: #0f766e; font-size: 11px; letter-spacing: 1px; }
+            QLabel#title { color: #1f2937; font-size: 24px; font-weight: 700; }
+            QLabel#status { color: #6b7280; font-size: 12px; }
             QLineEdit {
-                background: #121b15; color: #f2fff4; border: 1px solid #395542;
+                background: #ffffff; color: #1a1d21; border: 1px solid #d0d0d0;
                 border-radius: 10px; padding: 13px; font-size: 14px;
             }
-            QLineEdit:focus { border: 2px solid #35d86a; }
+            QLineEdit:focus { border: 2px solid #0f766e; }
             QPushButton {
-                background: #25c85b; color: #07110a; border: 0; border-radius: 10px;
+                background: #0f766e; color: #ffffff; border: 0; border-radius: 10px;
                 padding: 12px 18px; font-weight: 700; min-width: 100px;
             }
-            QPushButton:hover { background: #35df70; }
-            QPushButton:pressed { background: #1aa64a; }
-            QPushButton:disabled { background: #304337; color: #718276; }
-            QPushButton#toggle { background: transparent; color: #69e88a; min-width: 65px; padding: 4px; }
+            QPushButton:hover { background: #0d5c56; }
+            QPushButton:pressed { background: #0b4f4a; }
+            QPushButton:disabled { background: #e5e7eb; color: #9ca3af; }
+            QPushButton#toggle { background: transparent; color: #0f766e; min-width: 65px; padding: 4px; }
+            QPushButton#toggle:hover { background: #e6f4f2; }
+            QProgressBar { background: #e5e7eb; border: 0; border-radius: 2px; }
+            QProgressBar::chunk { background: #0f766e; border-radius: 2px; }
             """
         )
         layout = QVBoxLayout(self)
@@ -188,7 +191,7 @@ class ActivationDialog(QDialog):
 
     def _set_status(self, message: str, error: bool) -> None:
         self.status_label.setText(message)
-        self.status_label.setStyleSheet("color: #ff7d7d;" if error else "")
+        self.status_label.setStyleSheet("color: #b91c1c;" if error else "")
 
     def _set_error(self, message: str, retry: bool = False) -> None:
         self._set_status(message, error=True)
