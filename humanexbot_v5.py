@@ -3627,6 +3627,10 @@ class BrowserManager:
     
     def __init__(self, log_manager: LogManager):
         self.log_manager = log_manager
+        # Cache of detected Chrome major per executable path, so the
+        # --version probe for a custom browser (e.g. Orbita 157) runs
+        # once per distinct executable, not once per profile.
+        self._exe_major_cache: Dict[str, Optional[int]] = {}
         self.playwright: Optional[Playwright] = None
         self.browser: Optional[Browser] = None  # Kept for compatibility but not used with persistent context
         self.context: Optional[BrowserContext] = None
@@ -3637,43 +3641,6 @@ class BrowserManager:
         self.imported_useragents = []  # Store imported useragents
         self.imported_cookies = []  # Store imported cookies
         self.geo_failed_servers = set()  # Proxy servers whose geolocation aborted (R8: rotate, don't retry)
-        # Cache of detected Chrome major per executable path, so the
-        # --version probe for a custom browser (e.g. Orbita 157) runs
-        # once per distinct executable, not once per profile.
-        self._exe_major_cache: Dict[str, Optional[int]] = {}
-
-    def _detect_chrome_major(self, exe_path: Path) -> Optional[int]:
-        """Best-effort Chrome major of a Chromium-based executable.
-
-        Runs `<exe> --version` (short timeout) and takes the first
-        integer: 'Chromium 158.0.0.0' -> 158, Orbita '157.1.0-3' -> 157.
-        Cached per path; None when the probe fails (caller proceeds
-        unfiltered). Never raises. Synchronous — call via
-        asyncio.to_thread so the worker loop is not blocked.
-        """
-        key = str(exe_path)
-        if key in self._exe_major_cache:
-            return self._exe_major_cache[key]
-        major: Optional[int] = None
-        try:
-            import re as _re
-            import subprocess as _subprocess
-            result = _subprocess.run(
-                [str(exe_path), '--version'],
-                capture_output=True,
-                text=True,
-                timeout=5,
-                creationflags=getattr(_subprocess, 'CREATE_NO_WINDOW', 0),
-            )
-            output = (result.stdout or '') + ' ' + (result.stderr or '')
-            match = _re.search(r'(\d+)', output)
-            if result.returncode == 0 and match:
-                major = int(match.group(1))
-        except Exception:
-            major = None
-        self._exe_major_cache[key] = major
-        return major
-
     
     async def initialize(self):
         """Initialize Playwright only (no browser launch with persistent contexts)."""
@@ -4283,6 +4250,39 @@ class BrowserManager:
             self.log_manager.log('  - Managed Chromium or Firefox component is unavailable', 'ERROR')
             self.log_manager.log('  - Browser crash or resource exhaustion', 'ERROR')
             return None
+    
+    def _detect_chrome_major(self, exe_path: Path) -> Optional[int]:
+        """Best-effort Chrome major of a Chromium-based executable.
+
+        Runs `<exe> --version` (short timeout) and takes the first
+        integer: 'Chromium 158.0.0.0' -> 158, Orbita '157.1.0-3' -> 157.
+        Cached per path; None when the probe fails (caller proceeds
+        unfiltered). Never raises. Synchronous — call via
+        asyncio.to_thread so the worker loop is not blocked.
+        """
+        key = str(exe_path)
+        if key in self._exe_major_cache:
+            return self._exe_major_cache[key]
+        major: Optional[int] = None
+        try:
+            import re as _re
+            import subprocess as _subprocess
+            result = _subprocess.run(
+                [str(exe_path), '--version'],
+                capture_output=True,
+                text=True,
+                timeout=5,
+                creationflags=getattr(_subprocess, 'CREATE_NO_WINDOW', 0),
+            )
+            output = (result.stdout or '') + ' ' + (result.stderr or '')
+            match = _re.search(r'(\d+)', output)
+            if result.returncode == 0 and match:
+                major = int(match.group(1))
+        except Exception:
+            major = None
+        self._exe_major_cache[key] = major
+        return major
+
     
     async def close(self):
         """Close all browser contexts and cleanup."""
@@ -9891,7 +9891,6 @@ class AppGUI(QMainWindow):
         utm_params_group = QGroupBox('📊 UTM Parameters')
         utm_params_layout = QFormLayout()
         utm_params_layout.setSpacing(12)
-        utm_params_layout.setFieldGrowthPolicy(QFormLayout.FieldsStayAtSizeHint)
         
 
         # Campaign Name
@@ -9899,6 +9898,7 @@ class AppGUI(QMainWindow):
         self.utm_campaign_input.setPlaceholderText('summer_sale_2024')
         self.utm_campaign_input.setMinimumWidth(240)
         utm_params_layout.addRow('Campaign Name:', self.utm_campaign_input)
+        utm_params_layout.setFieldGrowthPolicy(QFormLayout.FieldsStayAtSizeHint)
 
         # UTM Medium
         self.utm_medium_combo = QComboBox()
@@ -9925,14 +9925,6 @@ class AppGUI(QMainWindow):
         platform_selector_group = QGroupBox('🌐 Select Social Media Platforms')
         platform_grid = QGridLayout()
         platform_grid.setSpacing(12)
-        # Pin the three checkbox columns and let a trailing stretch
-        # column absorb the extra width, so maximizing the window does
-        # not spread the checkboxes apart.
-        platform_grid.setColumnStretch(0, 0)
-        platform_grid.setColumnStretch(1, 0)
-        platform_grid.setColumnStretch(2, 0)
-        platform_grid.setColumnStretch(3, 1)
-
         
         platform_label = QLabel('Select platforms for referral traffic (multi-select):')
         platform_grid.addWidget(platform_label, 0, 0, 1, 3)
@@ -9957,6 +9949,13 @@ class AppGUI(QMainWindow):
         self.referral_vk = QCheckBox('✅ VK')
         self.referral_weibo = QCheckBox('✅ Weibo')
         self.referral_line = QCheckBox('✅ LINE')
+        # Pin the three checkbox columns and let a trailing stretch
+        # column absorb the extra width, so maximizing the window does
+        # not spread the checkboxes apart.
+        platform_grid.setColumnStretch(0, 0)
+        platform_grid.setColumnStretch(1, 0)
+        platform_grid.setColumnStretch(2, 0)
+        platform_grid.setColumnStretch(3, 1)
         
         # Set default checked
         self.referral_facebook.setChecked(True)

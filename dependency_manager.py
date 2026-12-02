@@ -298,16 +298,18 @@ class _DownloadRow(QWidget):
         elif status.status == "Missing" or status.status.endswith(" Missing"):
             self._state.setText(status.status)
             self._state.setStyleSheet("color: #dc2626; font-weight: bold;")
-        elif status.status in ("Broken", "Partial"):
-            self._state.setText(f"{status.status}{detail}")
-            self._state.setStyleSheet("color: #b45309; font-weight: bold;")
-
         elif status.status == "Not applicable":
             self._state.setText("Not applicable")
             self._state.setStyleSheet("color: #6b7280;")
         else:
             self._state.setText(f"{status.status}{detail}")
             self._state.setStyleSheet("")
+        # Broken/Partial items get the amber state here: the chain
+        # above leaves unknown statuses unstyled, and a genuinely
+        # broken item must never look like a healthy one.
+        if status.status in ("Broken", "Partial"):
+            self._state.setText(f"{status.status}{detail}")
+            self._state.setStyleSheet("color: #b45309; font-weight: bold;")
         # Repair exists ONLY for a genuinely broken/partial item. A
         # healthy item shows the green tick and no action at all — the
         # old code offered Repair on every healthy row, which is why
