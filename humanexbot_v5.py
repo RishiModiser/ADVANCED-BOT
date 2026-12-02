@@ -107,8 +107,8 @@ class _BrowserSetupWorker(QObject):
     def run(self) -> None:
         # Check only — no silent auto-download. A missing browser is the
         # user's choice to download: each one has its own Download button
-        # in the "Required Components" panel (Website Traffic page) and in
-        # the prompt shown when Start is pressed.
+        # in the Downloads section (sidebar) and in the prompt shown when
+        # Start is pressed.
         try:
             self.status.emit("Checking browser components...")
             current = browser_installation_status()
@@ -118,7 +118,7 @@ class _BrowserSetupWorker(QObject):
                     False,
                     "Missing browser components: "
                     + ", ".join(name.title() for name in missing)
-                    + ". Download them from 'Required Components'.",
+                    + ". Download them from the 'Downloads' section.",
                 )
                 return
             self.finished.emit(True, "Browser components ready.")
@@ -3050,6 +3050,16 @@ class BrowserManager:
             self.log_manager.log('Initializing Playwright...')
             self.playwright = await async_playwright().start()
             self.log_manager.log('✓ Playwright started successfully')
+            # Log the exact managed browser executables so there is no
+            # doubt which browser the bot launches: the Playwright
+            # bundled Chromium (the same one the Downloads section
+            # installs), never the system Chrome.
+            for _browser_name in SUPPORTED_BROWSERS:
+                _exe = Path(getattr(self.playwright, _browser_name).executable_path)
+                self.log_manager.log(
+                    f'✓ Managed {_browser_name.title()} executable: {_exe} '
+                    f'(exists: {_exe.exists()})'
+                )
             self.log_manager.log('━━━ Browser Initialization Complete ━━━')
             
             return True
@@ -3252,9 +3262,30 @@ class BrowserManager:
                 if proxy_config:
                     context_options['proxy'] = proxy_config
                 else:
+                    # Force a direct connection: without this, Chromium
+                    # inherits the OS system proxy (e.g. a stale
+                    # 127.0.0.1:8080 left by another tool), which fails
+                    # with ERR_PROXY_CONNECTION_FAILED even though the
+                    # bot configured no proxy at all.
+                    chromium_args.append('--no-proxy-server')
                     self.log_manager.log('No proxy configured, using direct connection')
                 playwright_browser = self.playwright.chromium
             
+            # Pin the launch to the Playwright-managed executable (the
+            # same Chromium the Downloads section installs and verifies).
+            # There is no fallback to the system Chrome: if the managed
+            # build is missing, this profile aborts (raised here so the
+            # H3 cleanup below removes the temp profile dir) and the
+            # Downloads section / start prompt offers the download.
+            executable_path = Path(playwright_browser.executable_path)
+            if not executable_path.exists():
+                raise RuntimeError(
+                    f'Managed {engine_display} executable not found: {executable_path} — '
+                    'download it from the Downloads section.'
+                )
+            context_options['executable_path'] = str(executable_path)
+            self.log_manager.log(f'Launching {engine_display} from: {executable_path}')
+
             # Try to create persistent context with proxy
             try:
                 context = await playwright_browser.launch_persistent_context(
@@ -3473,6 +3504,48 @@ class BrowserManager:
             self.log_manager.log(f'Force close error: {e}', 'ERROR')
 
 
+    @staticmethod
+    def close_orphaned_browsers() -> int:
+        """Close Chromium/Firefox processes left behind by a previous run.
+
+        Only targets browser processes whose command line references the
+        app's own temp-profile directory (profiles/profile_*), so the
+        user's own Chrome/Firefox is never touched. Best effort — never
+        raises; returns how many processes were stopped (0 when the
+        count is unknown, e.g. on POSIX where pkill reports none).
+        Called at run start (leftovers from a crash or a terminated
+        thread) and after a forced thread terminate.
+        """
+        profiles_root = str(app_data_path("profiles"))
+        if sys.platform.startswith("win"):
+            script = (
+                "$root = '" + profiles_root.replace("'", "''") + "'; "
+                "$procs = Get-CimInstance Win32_Process -Filter "
+                "\"Name='chrome.exe' OR Name='firefox.exe'\" | "
+                "Where-Object { $_.CommandLine -and $_.CommandLine.Contains($root) }; "
+                "$procs | ForEach-Object { Stop-Process -Id $_.ProcessId -Force "
+                "-ErrorAction SilentlyContinue }; "
+                "$procs.Count"
+            )
+            try:
+                result = subprocess.run(
+                    ["powershell", "-NoProfile", "-NonInteractive", "-Command", script],
+                    capture_output=True, text=True, timeout=20,
+                    creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+                )
+                return int((result.stdout or "0").strip().split()[-1])
+            except (OSError, ValueError, subprocess.SubprocessError):
+                return 0
+        try:
+            subprocess.run(
+                ["pkill", "-f", profiles_root],
+                capture_output=True, text=True, timeout=20,
+            )
+            return 0
+        except (OSError, subprocess.SubprocessError):
+            return 0
+
+
 # ============================================================================
 # AUTOMATION WORKER (Background Thread)
 # ============================================================================
@@ -3512,11 +3585,195 @@ class AutomationWorker(QObject):
         self._zoom_page_context_ids = {}
         self._event_loop = None  # H9: worker event loop, set in run()
         self._captcha_unsolved = False  # H6: set when a CAPTCHA is detected but not solved
+        self._visit_proxy_failed = False  # B1: set when a visit dies on a proxy error
+        self._slot_exit_reason: Dict[int, str] = {}  # B2: slot_num -> 'failures' | 'proxies' | 'stopped'
     
     def emit_log(self, message: str, level: str = 'INFO'):
         """Emit log to GUI."""
         log_entry = self.log_manager.log(message, level)
         self.log_signal.emit(log_entry)
+
+    @staticmethod
+    def _is_proxy_error(error: Exception) -> bool:
+        """True when an exception is a proxy/connection failure."""
+        text = str(error).lower()
+        return 'proxy' in text or 'net::err' in text
+
+    @staticmethod
+    def _proxy_failure_reason(detail: str) -> str:
+        """Human-readable reason for a failed proxy check."""
+        text = (detail or '').lower()
+        if 'econnrefused' in text or 'connection refused' in text:
+            return 'connection refused — no server listening at that address'
+        if 'etimedout' in text or 'timeout' in text or 'timed out' in text:
+            return 'connection timed out — the proxy did not answer'
+        if 'enotfound' in text or 'getaddrinfo' in text or 'name resolution' in text:
+            return 'proxy host could not be resolved'
+        if '407' in text or 'unauthorized' in text:
+            return 'proxy authentication failed — check username/password'
+        if 'proxy' in text or 'err_proxy' in text:
+            return 'proxy connection failed'
+        return (detail[:100] if detail else 'unknown error')
+
+    def _mark_visit_proxy_failed(self, context) -> None:
+        """Record that the current visit died on a proxy error.
+
+        Marks the proxy failed in the manager and flags the visit, so
+        the visit layer raises a proxy error instead of returning False
+        (which would make the slot retry the SAME dead proxy).
+        """
+        proxy_config = getattr(context, '_proxy_config', None)
+        if proxy_config:
+            self.browser_manager.proxy_manager.mark_proxy_failed(proxy_config)
+        self._visit_proxy_failed = True
+
+    async def _validate_proxies(self) -> bool:
+        """Pre-flight check: test every loaded proxy THROUGH Playwright before any visit.
+
+        A dead proxy must never reach the visit loop: it would only show
+        the browser's ERR_PROXY_CONNECTION_FAILED page. Each proxy is
+        tested concurrently with a short timeout via a lightweight
+        Playwright API request (no browser window), using the exact
+        proxy config the browsers will use (server + auth, all types).
+        Dead proxies are dropped from the queue with a clear log naming
+        the proxy; if none survive, the run is aborted (False) and no
+        browser is opened.
+        """
+        proxy_manager = self.browser_manager.proxy_manager
+        if not proxy_manager.proxy_enabled:
+            return True
+        proxies = list(proxy_manager.proxy_list)
+        if not proxies:
+            self.emit_log('✗ Cannot start: proxy enabled but no proxies loaded — add proxies to the Proxy List or disable Proxy.', 'ERROR')
+            return False
+        if not self.browser_manager.playwright:
+            self.emit_log('✗ Cannot validate proxies: Playwright is not initialised.', 'ERROR')
+            return False
+
+        async def _check(proxy_config):
+            request_context = None
+            try:
+                request_context = await self.browser_manager.playwright.request.new_context(proxy=proxy_config)
+                response = await request_context.get('https://example.com', timeout=8000)
+                return proxy_config, response.status < 400, '' if response.status < 400 else f'HTTP {response.status}'
+            except Exception as exc:
+                return proxy_config, False, str(exc)
+            finally:
+                if request_context is not None:
+                    try:
+                        await request_context.dispose()
+                    except Exception:
+                        pass
+
+        results = await asyncio.gather(*[_check(item) for item in proxies])
+        working = []
+        dead = []
+        for proxy_config, ok, detail in results:
+            masked = proxy_manager.mask_proxy_for_logging(proxy_config)
+            if ok:
+                working.append(proxy_config)
+                self.emit_log(f'✓ Proxy OK: {masked}')
+            else:
+                dead.append(proxy_config)
+                self.emit_log(
+                    f'✗ Proxy FAILED: {masked} — {self._proxy_failure_reason(detail)}. '
+                    'Check the proxy (is anything listening on it?).',
+                    'ERROR',
+                )
+                proxy_manager.mark_proxy_failed(proxy_config)
+        if dead:
+            proxy_manager.proxy_list = working
+            proxy_manager.initialize_queue()
+        if not working:
+            self.emit_log('✗ Cannot start: every configured proxy failed the pre-flight check. No visits started — fix the proxies or disable Proxy.', 'ERROR')
+            return False
+        if dead:
+            self.emit_log(f'⚠ Starting with {len(working)} working prox(y/ies); {len(dead)} dead prox(y/ies) removed from the queue.', 'WARNING')
+        return True
+
+    MAX_SLOT_REPLACEMENTS = 3
+
+    async def _run_slot_pool(self, make_slot, num_concurrent: int) -> None:
+        """Run exactly N browser slots, respawning failed ones (bounded).
+
+        ``make_slot(slot_num)`` returns the coroutine for one slot
+        (slot numbers are 1-based and stable across respawns). A slot
+        that dies on repeated failures is respawned (up to
+        MAX_SLOT_REPLACEMENTS per slot) so the open count stays at N
+        when recovery is possible; a slot that stops because proxies
+        ran out is NOT respawned (there is nothing to run with), and a
+        slot that stops because the user pressed Stop is not respawned
+        either. After the first wave opens, the REAL open-window count
+        is logged against the requested number — never silently
+        under or over.
+        """
+        try:
+            requested = max(1, int(num_concurrent))
+        except (TypeError, ValueError):
+            requested = 1
+        tasks: dict = {}
+        replacements: dict = {}
+
+        def _spawn(slot_num: int) -> None:
+            task = asyncio.create_task(make_slot(slot_num))
+            tasks[task] = slot_num
+            self.active_tasks.append(task)
+
+        for slot_num in range(1, requested + 1):
+            _spawn(slot_num)
+        self.emit_log(f'✓ Created {len(tasks)} browser slots (requested {requested})')
+
+        # Let the first wave open (interruptible so an instant Stop is
+        # not delayed), then report the REAL open-window count.
+        for _ in range(10):
+            if not self.running:
+                break
+            await asyncio.sleep(0.5)
+        opened = len(self.browser_manager.active_contexts)
+        if opened == requested:
+            self.emit_log(f'📊 Browsers open: {opened}/{requested} (requested {requested})')
+        else:
+            self.emit_log(
+                f'⚠ Browsers open: {opened}/{requested} requested — some slots are still '
+                'starting or failed to open; see the slot logs above.',
+                'WARNING',
+            )
+
+        while tasks and self.running:
+            done, _pending = await asyncio.wait(
+                set(tasks), return_when=asyncio.FIRST_COMPLETED
+            )
+            for task in done:
+                slot_num = tasks.pop(task)
+                try:
+                    self.active_tasks.remove(task)
+                except ValueError:
+                    pass
+                try:
+                    task_exc = task.exception()
+                except asyncio.CancelledError:
+                    task_exc = None
+                if task_exc is not None:
+                    self.emit_log(f'[Browser {slot_num}] Slot task ended with error: {task_exc}', 'ERROR')
+                if not self.running:
+                    continue
+                reason = self._slot_exit_reason.pop(slot_num, 'failures')
+                if reason == 'failures' and replacements.get(slot_num, 0) < self.MAX_SLOT_REPLACEMENTS:
+                    replacements[slot_num] = replacements.get(slot_num, 0) + 1
+                    self.emit_log(
+                        f'[Browser {slot_num}] ⟳ Respawning slot after repeated failures '
+                        f'(replacement {replacements[slot_num]}/{self.MAX_SLOT_REPLACEMENTS})…'
+                    )
+                    _spawn(slot_num)
+                elif reason == 'failures':
+                    self.emit_log(
+                        f'[Browser {slot_num}] ⛔ Slot stopped permanently after repeated failures — '
+                        f'running with fewer than {requested} browsers.',
+                        'ERROR',
+                    )
+                # 'proxies' / 'stopped': no respawn.
+        if tasks:
+            await asyncio.gather(*tasks, return_exceptions=True)
 
     def _get_concurrent_worker_count(self) -> int:
         """Resolve configured concurrent worker count safely."""
@@ -4379,6 +4636,14 @@ class AutomationWorker(QObject):
                     await page.goto(start_url, wait_until='domcontentloaded', timeout=60000)
                     nav_success = True
                 except (PlaywrightError, PlaywrightTimeoutError) as nav_err:
+                    if self._is_proxy_error(nav_err):
+                        # A dead proxy never recovers by retrying: every
+                        # retry just reloads the browser's
+                        # ERR_PROXY_CONNECTION_FAILED page. Abort the visit
+                        # at once and let the slot move to the next proxy.
+                        self._mark_visit_proxy_failed(context)
+                        self.emit_log(f'Proxy failed while opening {search_engine} — aborting visit, no retry. {nav_err} | {await _page_state()}', 'ERROR')
+                        break
                     self.emit_log(f'Navigation failed on attempt {nav_attempt} ({start_url}): {nav_err} | {await _page_state()}', 'WARNING')
 
                 if nav_success:
@@ -4428,6 +4693,8 @@ class AutomationWorker(QObject):
                     try:
                         await page.goto(engine_config['url'], wait_until='domcontentloaded', timeout=60000)
                     except (PlaywrightError, PlaywrightTimeoutError) as fallback_nav_error:
+                        if self._is_proxy_error(fallback_nav_error):
+                            self._mark_visit_proxy_failed(context)
                         self.emit_log(f'Homepage fallback navigation failed: {fallback_nav_error} | {await _page_state()}', 'ERROR')
                         await page.close()
                         return None
@@ -5851,6 +6118,12 @@ class AutomationWorker(QObject):
                 # Search visit - opens selected search engine in a NEW tab, searches, and clicks target domain
                 search_page = await self.handle_search_visit(page.context, target_domain, search_keyword, search_engine)
                 if not search_page:
+                    if getattr(self, '_visit_proxy_failed', False):
+                        # The search died on a proxy error: raise (do not
+                        # return False) so the slot moves to the NEXT proxy
+                        # instead of retrying this dead one.
+                        self._visit_proxy_failed = False
+                        raise RuntimeError('Proxy failure during search visit — moving to next proxy')
                     self.emit_log(f'[Visit {visit_num}] Target domain not found in search', 'WARNING')
                     return False
                 # Replace page with the search result page for further interactions
@@ -6061,6 +6334,10 @@ class AutomationWorker(QObject):
                 
         except Exception as e:
             self.emit_log(f'Profile {profile_num} error: {e}', 'ERROR')
+            if self._is_proxy_error(e):
+                # Let the slot see the proxy error so it moves to the
+                # next proxy instead of retrying this dead one.
+                raise
             return False
     
     async def execute_browser_with_tabs(self, browser_num, url_list, num_tabs, platforms, visit_type,
@@ -6203,6 +6480,8 @@ class AutomationWorker(QObject):
                 
         except Exception as e:
             self.emit_log(f'✗ Browser {browser_num} error: {e}', 'ERROR')
+            if self._is_proxy_error(e):
+                raise
             return False
     
     async def run_browser_instance(self, browser_index: int, browser_engine: str, shared_state: dict):
@@ -6281,6 +6560,9 @@ class AutomationWorker(QObject):
             custom_random_targets = self.config.get('custom_random_targets', _legacy_combined)
 
         self.emit_log(f'[Browser {browser_index}] Launching...')
+        # Default exit reason: a slot that dies did so on failures
+        # (respawned by the pool); proxy exhaustion sets 'proxies'.
+        self._slot_exit_reason[browser_index] = 'failures'
 
         retry_proxy   = None
         proxy_retries = 0
@@ -6318,6 +6600,7 @@ class AutomationWorker(QObject):
                         proxy_retries = 0
                         remaining = proxy_manager.get_remaining_proxies()
                         if remaining <= 0:
+                            self._slot_exit_reason[browser_index] = 'proxies'
                             self.emit_log(
                                 f'[Browser {browser_index}] ⛔ No more proxies, stopping slot',
                                 'INFO'
@@ -6325,6 +6608,7 @@ class AutomationWorker(QObject):
                             break
                         current_proxy = proxy_manager.get_proxy_config()
                         if current_proxy is None:
+                            self._slot_exit_reason[browser_index] = 'proxies'
                             self.emit_log(
                                 f'[Browser {browser_index}] ⛔ No more proxies, stopping slot',
                                 'INFO'
@@ -6449,6 +6733,8 @@ class AutomationWorker(QObject):
                 )
                 await asyncio.sleep(backoff)
 
+        if not self.running:
+            self._slot_exit_reason[browser_index] = 'stopped'
         self.emit_log(f'[Browser {browser_index}] ■ Browser slot stopped')
 
     async def run_automation(self):
@@ -6456,7 +6742,14 @@ class AutomationWorker(QObject):
         try:
             self.running = True
             self.emit_log('Starting automation...')
-            
+
+            # Close any browsers orphaned by a previous run (crash or a
+            # terminated thread) BEFORE opening new ones, so they cannot
+            # inflate the browser count.
+            orphaned = BrowserManager.close_orphaned_browsers()
+            if orphaned:
+                self.emit_log(f'✓ Closed {orphaned} leftover browser process(es) from a previous run', 'WARNING')
+
             # Check if RPA mode is enabled
             rpa_mode = self.config.get('rpa_mode', False)
             
@@ -6540,19 +6833,25 @@ class AutomationWorker(QObject):
             if not success:
                 self.emit_log('Failed to initialize browser', 'ERROR')
                 return
-            
+
+            # Pre-flight: test every loaded proxy through Playwright
+            # before any browser opens — a dead proxy must never reach
+            # the visit loop (it would only show ERR_PROXY_CONNECTION_FAILED).
+            if not await self._validate_proxies():
+                return
+
             # Reset active_tasks so stale references from any prior run don't affect stop()
             self.active_tasks = []
             
-            # Track running concurrent browsers in the worker's active_tasks list
-            concurrent_counter = 0
-
             # Active browser count — shared counter so logs always show the real running total
             active_browser_count = 0
 
             async def run_rpa_concurrent(concurrent_num):
                 """Run a single RPA browser slot with automatic continuous restart and proxy retry."""
-                nonlocal concurrent_counter, active_browser_count
+                nonlocal active_browser_count
+                # Default exit reason: a slot that dies did so on failures
+                # (respawned by the pool); proxy exhaustion sets 'proxies'.
+                self._slot_exit_reason[concurrent_num] = 'failures'
                 retry_proxy = None   # Proxy to retry on crash (None = get fresh from queue)
                 proxy_retries = 0    # Retry counter to avoid infinite loops on same proxy
                 # C3: consecutive failures drive exponential backoff (2s
@@ -6584,6 +6883,7 @@ class AutomationWorker(QObject):
                         if proxy_manager.proxy_enabled:
                             remaining = proxy_manager.get_remaining_proxies()
                             if remaining <= 0 and retry_proxy is None:
+                                self._slot_exit_reason[concurrent_num] = 'proxies'
                                 self.emit_log(f'[Browser {concurrent_num}] ⛔ No more proxies available, stopping slot', 'INFO')
                                 break
                             if retry_proxy is not None:
@@ -6702,6 +7002,7 @@ class AutomationWorker(QObject):
                         should_restart = self.running
                         if proxy_manager.proxy_enabled and proxy_manager.get_remaining_proxies() <= 0 and retry_proxy is None:
                             should_restart = False
+                            self._slot_exit_reason[concurrent_num] = 'proxies'
                             self.emit_log(f'[Browser {concurrent_num}] ⛔ No more proxies, stopping slot', 'INFO')
                         
                         if should_restart:
@@ -6721,6 +7022,8 @@ class AutomationWorker(QObject):
                         )
                         await asyncio.sleep(backoff)
 
+                if not self.running:
+                    self._slot_exit_reason[concurrent_num] = 'stopped'
                 self.emit_log(f'[Browser {concurrent_num}] ■ Browser slot stopped')
             
             try:
@@ -6735,15 +7038,12 @@ class AutomationWorker(QObject):
                 else:
                     self.emit_log(f'✓ No-proxy mode: Will run continuously until stopped')
                 self.emit_log(f'━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━')
-                for i in range(num_concurrent):
-                    concurrent_counter += 1
-                    task = asyncio.create_task(run_rpa_concurrent(concurrent_counter))
-                    self.active_tasks.append(task)  # Track in worker's task list
-                
-                self.emit_log(f'✓ Created {len(self.active_tasks)} concurrent browser slots')
                 self.emit_log(f'✓ All {num_concurrent} browser slots started and running')
                 self.emit_log('Browsers will automatically restart if closed. Press STOP to end automation.')
-                await asyncio.gather(*self.active_tasks, return_exceptions=True)
+                await self._run_slot_pool(
+                    lambda slot_num: run_rpa_concurrent(slot_num),
+                    num_concurrent,
+                )
                 
                 self.emit_log('✓ All concurrent browsers stopped')
                     
@@ -6838,6 +7138,12 @@ class AutomationWorker(QObject):
                 self.emit_log('━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━', 'ERROR')
                 return
 
+            # Pre-flight: test every loaded proxy through Playwright
+            # before any browser opens — a dead proxy must never reach
+            # the visit loop (it would only show ERR_PROXY_CONNECTION_FAILED).
+            if not await self._validate_proxies():
+                return
+
             consent_manager = ConsentManager(self.log_manager) if enable_consent else None
 
             # Reset active_tasks so stale references from any prior run don't affect stop()
@@ -6867,18 +7173,15 @@ class AutomationWorker(QObject):
 
             try:
                 # Create all browser tasks simultaneously — no delays between them
-                browser_tasks = []
-                for i in range(num_concurrent):
-                    engine = selected_browser_engines[i % len(selected_browser_engines)]
-                    task = asyncio.create_task(
-                        self.run_browser_instance(i + 1, engine, shared_state)
-                    )
-                    browser_tasks.append(task)
-                    self.active_tasks.append(task)
-
-                self.emit_log(f'✓ Created {len(browser_tasks)} browser tasks simultaneously')
                 self.emit_log('Browsers will automatically restart if closed. Press STOP to end automation.')
-                await asyncio.gather(*browser_tasks, return_exceptions=True)
+                await self._run_slot_pool(
+                    lambda slot_num: self.run_browser_instance(
+                        slot_num,
+                        selected_browser_engines[(slot_num - 1) % len(selected_browser_engines)],
+                        shared_state,
+                    ),
+                    num_concurrent,
+                )
 
                 self.emit_log('✓ All concurrent browsers stopped')
 
@@ -7473,7 +7776,7 @@ class AppGUI(QMainWindow):
     @Slot(bool, str)
     def handle_browser_setup(self, success: bool, message: str) -> None:
         """Update the GUI when the background browser check completes."""
-        panel = getattr(self, 'browser_components_panel', None)
+        panel = getattr(self, 'downloads_panel', None)
         if panel is not None:
             panel.refresh()
         if success:
@@ -7486,8 +7789,8 @@ class AppGUI(QMainWindow):
             # download panel (P3-13 retry kept for re-checking).
             self.retry_browser_setup_btn.setVisible(True)
             self.statusBar().showMessage(
-                f"{message} Download them from 'Required Components' on the "
-                "Website Traffic page, or use 'Retry browser setup' to re-check.",
+                f"{message} Download them from the 'Downloads' section in "
+                "the sidebar, or use 'Retry browser setup' to re-check.",
                 15000,
             )
             self.start_btn.setToolTip(message)
@@ -7501,8 +7804,8 @@ class AppGUI(QMainWindow):
         self.retry_browser_setup_btn.setVisible(False)
         self.start_btn.setEnabled(False)
         self.start_btn.setToolTip(
-            'Browser components are missing. Download them from "Required Components" '
-            "on the Website Traffic page."
+            'Browser components are missing. Download them from the "Downloads" '
+            "section in the sidebar."
         )
         self.statusBar().showMessage('Re-checking browser components…')
         browser_thread = QThread(self)
@@ -7817,7 +8120,8 @@ class AppGUI(QMainWindow):
             ('🌐 Proxy Settings', 2),
             ('🧩 RPA Script Creator', 3),
             ('🎮 Control', 4),
-            ('📋 Logs', 5)
+            ('📋 Logs', 5),
+            ('⬇️ Downloads', 6)
         ]
         
         for text, idx in nav_items:
@@ -7876,6 +8180,7 @@ class AppGUI(QMainWindow):
         self.stacked_widget.addWidget(self.create_script_tab())
         self.stacked_widget.addWidget(self.create_control_tab())
         self.stacked_widget.addWidget(self.create_logs_tab())
+        self.stacked_widget.addWidget(self.create_downloads_tab())
         
         layout.addWidget(self.stacked_widget)
         
@@ -7897,14 +8202,6 @@ class AppGUI(QMainWindow):
         section_title.setFont(QFont('Arial', 20, QFont.Bold))
         section_title.setStyleSheet('color: #2c3e50; padding: 10px 0;')
         layout.addWidget(section_title)
-
-        # Required browser components (visible here, on the first page, so
-        # a missing browser is one click away instead of a status-bar note).
-        self.browser_components_panel = BrowserComponentsPanel(self)
-        self.browser_components_panel.all_installed_changed.connect(
-            self._on_browser_components_changed
-        )
-        layout.addWidget(self.browser_components_panel)
 
         # Website URL - Multiple URLs Support
         self.url_group = QGroupBox('🌍 Website Configuration')
@@ -8734,8 +9031,7 @@ class AppGUI(QMainWindow):
         section_title.setFont(QFont('Arial', 20, QFont.Bold))
         section_title.setStyleSheet('color: #2c3e50; padding: 10px 0;')
         layout.addWidget(section_title)
-        layout.addWidget(SystemRequirementsPanel(self))
-        
+
         # Enable Proxy
         proxy_enable_group = QGroupBox('🔧 Proxy Configuration')
         proxy_enable_layout = QVBoxLayout()
@@ -8848,13 +9144,28 @@ class AppGUI(QMainWindow):
                 self.proxy_count_label.setText('📊 Proxies loaded: 0')
                 return
             
-            # Reuse proxy manager for parsing
+            # Reuse proxy manager for parsing (same parser Start uses, so
+            # the counter always agrees with what a run would load).
             self._proxy_count_manager.proxy_type = self.proxy_type_combo.currentText()
             proxies = self._proxy_count_manager.parse_proxy_list(proxy_text)
             count = len(proxies)
-            self.proxy_count_label.setText(f'📊 Proxies loaded: {count}')
-            
-            if count > 0:
+            # Lines that are neither blank nor comments are proxy entries;
+            # anything the parser rejected is invalid and must be visible
+            # — a box full of text with a "0" counter means a bad line,
+            # not an empty list.
+            total_lines = sum(
+                1 for line in proxy_text.strip().split('\n')
+                if line.strip() and not line.strip().startswith('#')
+            )
+            invalid = total_lines - count
+            if invalid > 0:
+                self.proxy_count_label.setText(
+                    f'📊 Proxies loaded: {count} ({invalid} line(s) invalid — check format ip:port)'
+                )
+            else:
+                self.proxy_count_label.setText(f'📊 Proxies loaded: {count}')
+
+            if count > 0 and invalid == 0:
                 self.proxy_count_label.setStyleSheet('color: #27ae60; font-weight: bold; font-size: 12px;')
             else:
                 self.proxy_count_label.setStyleSheet('color: #e74c3c; font-weight: bold; font-size: 12px;')
@@ -8888,6 +9199,50 @@ class AppGUI(QMainWindow):
             except Exception as e:
                 QMessageBox.warning(self, 'Error', f'Failed to import proxies: {str(e)}')
     
+    def create_downloads_tab(self) -> QWidget:
+        """Create the Downloads section — the single home for downloads.
+
+        The "System Requirements, Downloads" group used to sit at the top
+        of Proxy Settings; it lives here now as its own sidebar page.
+        Proxy Settings contains no download rows anymore.
+        """
+        # Create scroll area wrapper
+        scroll_area = QScrollArea()
+        scroll_area.setWidgetResizable(True)
+        scroll_area.setFrameShape(QScrollArea.NoFrame)
+
+        widget = QWidget()
+        layout = QVBoxLayout(widget)
+        layout.setSpacing(15)
+
+        # Section Title
+        section_title = QLabel('⬇️ Downloads')
+        section_title.setFont(QFont('Arial', 20, QFont.Bold))
+        section_title.setStyleSheet('color: #2c3e50; padding: 10px 0;')
+        layout.addWidget(section_title)
+
+        info = QLabel(
+            'Download and install everything the bot needs — browsers, '
+            'libraries and the Visual C++ runtime. Each missing item has '
+            'its own Download button; the progress bar under the row shows '
+            'the real download progress, and a finished download installs '
+            'itself — the row then shows a green tick \u2713 + "Installed".'
+        )
+        info.setWordWrap(True)
+        info.setStyleSheet('color: #6b7280; font-size: 12px;')
+        layout.addWidget(info)
+
+        self.downloads_panel = SystemRequirementsPanel(self)
+        self.downloads_panel.all_installed_changed.connect(
+            self._on_browser_components_changed
+        )
+        layout.addWidget(self.downloads_panel)
+
+        layout.addStretch()
+
+        scroll_area.setWidget(widget)
+        return scroll_area
+
     def create_script_tab(self) -> QWidget:
         """Create RPA script tab with visual builder and JSON editor."""
         # Create scroll area wrapper
@@ -9483,8 +9838,8 @@ class AppGUI(QMainWindow):
     def _on_browser_components_changed(self, all_installed: bool) -> None:
         """Enable Start once every required browser is installed.
 
-        Fired by the "Required Components" panel after each download, so a
-        fresh install re-enables Start without restarting the app.
+        Fired by the Downloads panel after each download, so a fresh
+        install re-enables Start without restarting the app.
         """
         start_btn = getattr(self, 'start_btn', None)
         if start_btn is None:
@@ -9819,18 +10174,34 @@ class AppGUI(QMainWindow):
             self.automation_worker = AutomationWorker(config, self.log_manager)
             
             # Configure proxy manager BEFORE starting thread
-            if config['proxy_enabled'] and config['proxy_list'].strip():
+            if config['proxy_enabled']:
+                if not config['proxy_list'].strip():
+                    self.log_manager.log('✗ Cannot start: proxy is enabled but the Proxy List is empty — add proxies (one per line, ip:port) or uncheck "Enable Proxy".', 'ERROR')
+                    QMessageBox.warning(
+                        self, 'No proxies',
+                        'Proxy is enabled but the Proxy List is empty.\n\nAdd proxies (one per line, e.g. 127.0.0.1:8080) or uncheck "Enable Proxy".',
+                    )
+                    self.automation_finished()
+                    return
                 self.log_manager.log('Configuring proxy settings...')
                 self.automation_worker.browser_manager.proxy_manager.proxy_enabled = True
                 self.automation_worker.browser_manager.proxy_manager.proxy_type = config['proxy_type']
                 # Parse proxy list
                 self.automation_worker.browser_manager.proxy_manager.proxy_list = \
                     self.automation_worker.browser_manager.proxy_manager.parse_proxy_list(config['proxy_list'])
-                
+
                 # Initialize proxy queue for sequential distribution
                 self.automation_worker.browser_manager.proxy_manager.initialize_queue()
-                
+
                 proxy_count = len(self.automation_worker.browser_manager.proxy_manager.proxy_list)
+                if proxy_count == 0:
+                    self.log_manager.log('✗ Cannot start: proxy is enabled but no valid proxies parsed from the Proxy List — check the format (ip:port, one per line). The counter above the list shows how many lines were rejected.', 'ERROR')
+                    QMessageBox.warning(
+                        self, 'No valid proxies',
+                        'Proxy is enabled but none of the lines in the Proxy List could be parsed.\n\nCheck the format (ip:port, one per line) or uncheck "Enable Proxy".',
+                    )
+                    self.automation_finished()
+                    return
                 self.log_manager.log(f'✓ Proxy configuration complete: {proxy_count} proxies loaded')
             else:
                 self.log_manager.log('Proxy disabled, using direct connection')
@@ -9858,21 +10229,44 @@ class AppGUI(QMainWindow):
             self.append_log('Stop requested...')
             # If the worker never finishes, automation_finished never fires
             # and Start would stay disabled forever — arm a fallback (P3-7).
+            self._stop_timeout_attempts = 0
             from PySide6.QtCore import QTimer
             QTimer.singleShot(5000, self._on_stop_timeout)
 
     def _on_stop_timeout(self):
-        """UI fallback: re-enable Start if a stop never completed."""
-        if self.automation_worker is not None and getattr(self.automation_worker, 'running', False):
+        """UI fallback: re-enable Start once the old run has really stopped.
+
+        Never re-enable Start while the old automation thread is still
+        running: a new run would open N more browsers on top of the old
+        run's windows. Re-arm the timer while the thread is alive (up to
+        30 s); after that, keep Start disabled and tell the user to
+        restart the app rather than risk a duplicate run.
+        """
+        thread = getattr(self, 'automation_thread', None)
+        if thread is not None and thread.isRunning():
+            attempts = getattr(self, '_stop_timeout_attempts', 0) + 1
+            self._stop_timeout_attempts = attempts
+            if attempts < 6:
+                self.log_manager.log(
+                    'Stop is still in progress — waiting for the previous run to finish before Start can be used again.',
+                    'WARNING',
+                )
+                from PySide6.QtCore import QTimer
+                QTimer.singleShot(5000, self._on_stop_timeout)
+                return
             self.log_manager.log(
-                'Stop timed out after 5 seconds — the worker did not finish. '
-                'Start has been re-enabled; the run may still be stopping in the background.',
+                'Stop timed out after 30 seconds — the previous run is still stopping. '
+                'Restart the app before starting again; Start stays disabled to avoid a duplicate run.',
                 'WARNING',
             )
-            self.start_btn.setEnabled(True)
-            self.stop_btn.setEnabled(False)
-            self.status_label.setText('📊 Status: Stop timed out — see logs')
+            self.status_label.setText('📊 Status: Stop timed out — restart the app')
             self.status_label.setStyleSheet('padding: 10px; background-color: #b7791f; color: white; border-radius: 5px; font-weight: bold;')
+            return
+        self._stop_timeout_attempts = 0
+        self.start_btn.setEnabled(True)
+        self.stop_btn.setEnabled(False)
+        self.status_label.setText('📊 Status: Ready')
+        self.status_label.setStyleSheet('padding: 10px; background-color: #e0e0e0; border-radius: 5px; font-weight: bold;')
 
     def automation_finished(self):
         """Handle automation completion."""
@@ -9892,6 +10286,15 @@ class AppGUI(QMainWindow):
                 )
                 self.automation_thread.terminate()
                 self.automation_thread.wait(2000)
+                # A terminated thread cannot close its browsers — they
+                # would stay open as orphans and inflate the next run's
+                # count. Close them by profile directory now.
+                orphaned = BrowserManager.close_orphaned_browsers()
+                if orphaned:
+                    self.log_manager.log(
+                        f'Closed {orphaned} browser process(es) orphaned by the terminated run.',
+                        'WARNING',
+                    )
             self.automation_thread = None
 
         self.automation_worker = None
@@ -11046,8 +11449,8 @@ def main():
     )
     window.start_btn.setEnabled(False)
     window.start_btn.setToolTip(
-        'Browser components are missing. Download them from "Required Components" '
-        "on the Website Traffic page."
+        'Browser components are missing. Download them from the "Downloads" '
+        "section in the sidebar."
     )
 
     browser_thread = QThread(window)

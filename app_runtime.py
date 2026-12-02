@@ -4,10 +4,11 @@ from __future__ import annotations
 
 import os
 import platform
+import re
 import subprocess
 import sys
 from pathlib import Path
-from typing import Dict, Iterable
+from typing import Callable, Dict, Iterable
 
 APP_NAME = "HumanexBot"
 SUPPORTED_BROWSERS = ("chromium", "firefox")
@@ -75,25 +76,76 @@ def browser_installation_status() -> Dict[str, bool]:
         return {name: False for name in SUPPORTED_BROWSERS}
 
 
+def _browser_install_command(browsers: Iterable[str]) -> list[str]:
+    """Build the Playwright browser-install command (frozen or source)."""
+    requested = [name for name in browsers if name in SUPPORTED_BROWSERS]
+    if getattr(sys, "frozen", False):
+        from playwright._impl._driver import compute_driver_executable
+
+        return [*compute_driver_executable(), "install", *requested]
+    return [sys.executable, "-m", "playwright", "install", *requested]
+
+
+def run_command_streaming(
+    command: list[str], on_output: Callable[[str], None]
+) -> subprocess.CompletedProcess[str]:
+    """Run a command, streaming its merged output as it arrives.
+
+    ``on_output`` is called for each output segment (split on CR/LF) as
+    soon as the child writes it, so callers can report REAL download
+    progress parsed from the installer's own output. Returns the
+    CompletedProcess with the full merged output in ``stdout``.
+    """
+    flags = {"creationflags": getattr(subprocess, "CREATE_NO_WINDOW", 0)}
+    proc = subprocess.Popen(
+        command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, **flags
+    )
+    chunks: list[str] = []
+    buf = ""
+    assert proc.stdout is not None
+    while True:
+        data = proc.stdout.read1(8192)
+        if not data:
+            break
+        text = data.decode("utf-8", errors="replace")
+        chunks.append(text)
+        buf += text
+        parts = re.split(r"[\r\n]", buf)
+        buf = parts.pop()
+        for part in parts:
+            if part.strip():
+                on_output(part)
+    if buf.strip():
+        on_output(buf)
+    proc.wait()
+    return subprocess.CompletedProcess(command, proc.returncode, "".join(chunks), "")
+
+
 def install_missing_browsers(
     browsers: Iterable[str] = SUPPORTED_BROWSERS,
 ) -> subprocess.CompletedProcess[str]:
     """Install missing browsers through the bundled or source Playwright CLI."""
     configure_browser_environment()
-    requested = [name for name in browsers if name in SUPPORTED_BROWSERS]
-    if getattr(sys, "frozen", False):
-        from playwright._impl._driver import compute_driver_executable
-
-        command = [*compute_driver_executable(), "install", *requested]
-    else:
-        command = [sys.executable, "-m", "playwright", "install", *requested]
     return subprocess.run(
-        command,
+        _browser_install_command(browsers),
         capture_output=True,
         text=True,
         check=False,
         creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
     )
+
+
+def install_missing_browsers_streaming(
+    browsers: Iterable[str], on_output: Callable[[str], None]
+) -> subprocess.CompletedProcess[str]:
+    """Like install_missing_browsers, but streams installer output.
+
+    ``on_output`` receives each output segment as the Playwright
+    installer writes it, so the Downloads section can show the real
+    download progress (percent / MB) instead of a fake animation.
+    """
+    configure_browser_environment()
+    return run_command_streaming(_browser_install_command(browsers), on_output)
 
 
 class SingleInstance:
