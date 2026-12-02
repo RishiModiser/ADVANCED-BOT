@@ -8,6 +8,9 @@
 
 set -e
 
+# Always run from the script's own directory, wherever it is invoked from.
+cd "$(dirname "$0")"
+
 echo ""
 echo "========================================================"
 echo "|      HUMANEX BOT v5.0 - Build Script                          |"
@@ -31,11 +34,21 @@ fi
 echo "[1/3] Python found: $($PYTHON_CMD --version)"
 echo ""
 
+# ── Build virtualenv ───────────────────────────────────────────────────────
+# Install into a dedicated .build-venv (like build.bat does) instead of the
+# system Python: PEP 668 systems (Debian/Ubuntu 23.04+, Fedora) refuse
+# pip installs into the system interpreter ("externally-managed-environment").
+if [ ! -x ".build-venv/bin/python" ]; then
+    echo "Creating build virtualenv (.build-venv)..."
+    "$PYTHON_CMD" -m venv .build-venv
+fi
+VENV_PYTHON=".build-venv/bin/python"
+
 # ── Install build dependencies ─────────────────────────────────────────────
 echo "[2/3] Installing dependencies..."
-"$PYTHON_CMD" -m pip install --upgrade pip
-"$PYTHON_CMD" -m pip install pyinstaller==6.11.1
-"$PYTHON_CMD" -m pip install -r requirements.txt
+"$VENV_PYTHON" -m pip install --upgrade pip
+"$VENV_PYTHON" -m pip install pyinstaller==6.11.1
+"$VENV_PYTHON" -m pip install -r requirements.txt
 echo ""
 
 # ── Build executable ───────────────────────────────────────────────────────
@@ -44,8 +57,8 @@ echo "      This may take several minutes..."
 echo ""
 rm -rf build dist
 export PLAYWRIGHT_BROWSERS_PATH="$PWD/playwright-browsers"
-"$PYTHON_CMD" -m playwright install chromium firefox
-"$PYTHON_CMD" -m PyInstaller --clean --noconfirm humanexbot_v5.spec
+"$VENV_PYTHON" -m playwright install chromium firefox
+"$VENV_PYTHON" -m PyInstaller --clean --noconfirm humanexbot_v5.spec
 
 if [ -f "dist/HumanexBot" ]; then
     chmod +x "dist/HumanexBot"

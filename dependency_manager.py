@@ -11,7 +11,7 @@ import sys
 import urllib.request
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Callable, Iterable, Optional
+from typing import Callable, Dict, Iterable, Optional
 
 from PySide6.QtCore import QObject, QThread, Signal, Slot
 from PySide6.QtWidgets import QGroupBox, QHBoxLayout, QLabel, QPushButton, QProgressBar, QVBoxLayout
@@ -20,6 +20,29 @@ from app_runtime import SUPPORTED_BROWSERS, app_data_path, browser_installation_
 
 
 REQUIRED_PACKAGES = ("PySide6", "playwright", "python-dateutil", "aiohttp", "cryptography")
+
+
+def _pinned_requirements() -> Dict[str, str]:
+    """Parse requirements.txt into {lowercase name: 'name==version'}.
+
+    Installs must use these pinned specs, never a bare ``pip install
+    <package>`` / ``--upgrade`` which pulls the latest release and can
+    break the app. Missing or unparsable requirements.txt yields an
+    empty map and callers fall back to the bare package name.
+    """
+    pinned: Dict[str, str] = {}
+    requirements_file = Path(__file__).resolve().parent / "requirements.txt"
+    try:
+        for line in requirements_file.read_text(encoding="utf-8").splitlines():
+            line = line.strip()
+            if not line or line.startswith("#"):
+                continue
+            if "==" in line:
+                name, version = line.split("==", 1)
+                pinned[name.strip().lower()] = f"{name.strip()}=={version.strip()}"
+    except OSError:
+        pass
+    return pinned
 
 
 @dataclass(frozen=True)
@@ -139,15 +162,20 @@ class SystemRequirementsPanel(QGroupBox):
         missing = [item.name for item in package_status() if item.status == "Missing"]
         if not missing:
             return True, "All required libraries are installed."
+        pinned = _pinned_requirements()
+        specs = [pinned.get(name.lower(), name) for name in missing]
         flags = {"creationflags": getattr(subprocess, "CREATE_NO_WINDOW", 0)}
-        result = subprocess.run([sys.executable, "-m", "pip", "install", *missing],
+        result = subprocess.run([sys.executable, "-m", "pip", "install", *specs],
                                 capture_output=True, text=True, check=False, **flags)
         return result.returncode == 0, (result.stderr or result.stdout or "Library installation finished.").strip()
 
     def _install_package(self, package: str) -> tuple[bool, str]:
+        # Install the version pinned in requirements.txt, not latest.
+        # (No --upgrade: upgrading past the pinned version can break the app.)
+        spec = _pinned_requirements().get(package.lower(), package)
         flags = {"creationflags": getattr(subprocess, "CREATE_NO_WINDOW", 0)}
         result = subprocess.run(
-            [sys.executable, "-m", "pip", "install", "--upgrade", package],
+            [sys.executable, "-m", "pip", "install", spec],
             capture_output=True,
             text=True,
             check=False,
@@ -170,6 +198,14 @@ class SystemRequirementsPanel(QGroupBox):
             return True, "Microsoft Visual C++ Runtime is already installed."
         target = app_data_path("downloads") / "vc_redist.x64.exe"
         target.parent.mkdir(parents=True, exist_ok=True)
+        # Official Microsoft evergreen link (aka.ms/vs/17/release) — the
+        # download URL is the official one. NOTE: no SHA-256 is pinned
+        # here because Microsoft does not publish a fixed hash for this
+        # evergreen link (the binary is re-issued). The size + MZ checks
+        # below are only a sanity check, NOT integrity verification, and
+        # the download is rejected (fail closed) if either check fails.
+        # A published SHA-256 should be pinned here if Microsoft ever
+        # provides one for a fixed redistributable build.
         urllib.request.urlretrieve("https://aka.ms/vs/17/release/vc_redist.x64.exe", target)
         if target.stat().st_size < 1_000_000 or target.read_bytes()[:2] != b"MZ":
             target.unlink(missing_ok=True)

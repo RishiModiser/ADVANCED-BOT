@@ -1,6 +1,5 @@
 # -*- mode: python ; coding: utf-8 -*-
 from pathlib import Path
-from PyInstaller.utils.hooks import collect_submodules
 
 browser_data = []
 if Path('playwright-browsers').exists():
@@ -14,7 +13,6 @@ a = Analysis(
         ('assets/humanex_bot_v5.svg', 'assets'),
         ('assets/humanex_bot_v5.ico', 'assets'),
         ('version.json', '.'),
-        ('requirements.txt', '.'),
         *browser_data,
     ],
     hiddenimports=[
@@ -33,7 +31,6 @@ a = Analysis(
         'app_runtime',
         'platform_behavior',
         'dependency_manager',
-        *collect_submodules('PySide6'),
     ],
     hookspath=[],
     hooksconfig={},
@@ -54,7 +51,7 @@ exe = EXE(
     name='HumanexBot',
     debug=False,
     strip=False,
-    upx=True,
+    upx=False,
     upx_exclude=[],
     runtime_tmpdir=None,
     console=False,

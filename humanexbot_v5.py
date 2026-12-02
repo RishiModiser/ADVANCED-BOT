@@ -10,6 +10,7 @@ import os
 import json
 import html
 import random
+import re
 import time
 import logging
 import math
@@ -63,15 +64,26 @@ except ImportError:
 
 # Import security manager for advanced protection
 try:
-    from security_manager import SecurityManager, RateLimiter
+    from security_manager import (
+        CRYPTO_AVAILABLE,
+        SecurityManager,
+        RateLimiter,
+        is_encrypted_blob,
+    )
     SECURITY_AVAILABLE = True
 except ImportError:
     SECURITY_AVAILABLE = False
+    CRYPTO_AVAILABLE = False
     print("Warning: Security manager not available. Running with basic security.")
+
+    def is_encrypted_blob(data) -> bool:
+        # Fallback magic check (must match security_manager.ENCRYPTED_MAGIC)
+        # so an encrypted cookie cache is still recognised as such when
+        # the security manager cannot be imported.
+        return isinstance(data, (bytes, bytearray)) and bytes(data[:4]) == b'HXB1'
 
 from activation_dialog import ActivationDialog
 from startup_diagnostics import configure_startup_logging, log_startup_status
-from proxy_utils import parse_proxy
 from script_utils import validate_rpa_script_data
 from app_runtime import (
     SUPPORTED_BROWSERS,
@@ -114,7 +126,9 @@ class _BrowserSetupWorker(QObject):
                 self.finished.emit(True, "Browser components ready.")
             else:
                 self.finished.emit(False, "Browser components could not be verified.")
-        except (OSError, RuntimeError, ValueError) as exc:
+        except Exception as exc:
+            # Catch-all: any other error must still emit finished, otherwise
+            # the GUI can wait forever for a worker that will never report.
             self.finished.emit(False, f"Browser setup failed: {exc}")
 
 
@@ -122,22 +136,41 @@ class _BrowserSetupWorker(QObject):
 # CONFIGURATION & CONSTANTS
 # ============================================================================
 
-CONSENT_BUTTON_TEXTS= [
+# Consent buttons that ACCEPT cookies / dismiss a banner by agreeing.
+# ONLY these texts count as a successful consent handling. Reject /
+# settings / customize actions are in CONSENT_REJECT_SETTINGS_TEXTS below
+# and must NEVER be reported as success.
+CONSENT_ACCEPT_BUTTON_TEXTS = [
     'accept', 'accept all', 'agree', 'allow all', 'i agree',
     'agree and close', 'allow cookies', 'got it', 'ok', 'okay', 'consent',
     'agree and continue', 'akzeptieren', 'accepter', 'aceptar',
     'accept cookies', 'accepter tout', 'alle akzeptieren', 'tout accepter',
     'accept all cookies', 'allow all cookies', 'i accept', 'i understand',
     'agree to all', 'j\'accepte', 'acepto', 'accetto', 'continuar',
-    'continue', 'understood', 'dismiss', 'close', 'yes', 'allow',
+    'continue', 'understood', 'yes', 'allow',
     'enable', 'enable all', 'confirm', 'accept & close', 'agree & close',
     'that\'s ok', 'fine by me', 'sounds good', 'accept recommended',
-    'i understand', 'proceed', 'agree all', 'allow cookies and close',
-    'accept and proceed', 'accept selected', 'save and close',
-    'save preferences', 'all cookies', 'necessary cookies only',
-    'reject all', 'only necessary', 'customize', 'preferences',
-    'manage options', 'cookie settings', 'privacy settings'
+    'proceed', 'agree all', 'allow cookies and close',
+    'accept and proceed', 'accept selected',
+    'all cookies',
 ]
+
+# Buttons that REJECT cookies or open settings/customize dialogs.
+# Clicking one of these is NOT a successful consent handling: it can open a
+# settings dialog instead of dismissing the banner, so the handler must
+# never return success for them.
+CONSENT_REJECT_SETTINGS_TEXTS = [
+    'reject all', 'only necessary', 'necessary cookies only',
+    'customize', 'preferences', 'manage options',
+    'cookie settings', 'privacy settings',
+    'save and close', 'save preferences',
+    'dismiss', 'close',
+]
+
+# Backwards-compatible alias: accept-only texts. (Previously this list mixed
+# accept, reject and settings texts, so clicking "Reject all" / "Customize"
+# was wrongly reported as "Successfully handled consent".)
+CONSENT_BUTTON_TEXTS = CONSENT_ACCEPT_BUTTON_TEXTS
 
 ZOOM_OUT_PERCENT_DEFAULT = 25
 AUTO_GRID_LAYOUT_DEFAULT = True
@@ -212,8 +245,10 @@ AD_SELECTORS: List[Dict[str, Any]] = [
     {"selector": "ins[class*='ads']", "enabled": True},
     {"selector": "a[href*='ad']", "enabled": True},
     {"selector": "a[href*='ads']", "enabled": True},
-    {"selector": "div[data-ad-*]", "enabled": True},
-    {"selector": "div[data-ads-*]", "enabled": True},
+    # NOTE: "div[data-ad-*]" / "div[data-ads-*]" were removed: '*' is not a
+    # valid suffix wildcard in a CSS attribute name, so those selectors
+    # raised on every scan. The over-broad a[href*='go'/'out'/'click'/
+    # 'track'] patterns were removed too: they match almost any link.
     {"selector": "[id*='banner']", "enabled": True},
     {"selector": "[class*='banner']", "enabled": True},
     {"selector": "[id*='sponsor']", "enabled": True},
@@ -224,16 +259,49 @@ AD_SELECTORS: List[Dict[str, Any]] = [
     {"selector": "div:has-text('Sponsored')", "enabled": True},
     {"selector": "div:has-text('Advertisement')", "enabled": True},
     {"selector": "div:has-text('Promoted')", "enabled": True},
-    {"selector": "a[href*='click']", "enabled": True},
-    {"selector": "a[href*='go']", "enabled": True},
-    {"selector": "a[href*='out']", "enabled": True},
     {"selector": "a[href*='redirect']", "enabled": True},
-    {"selector": "a[href*='track']", "enabled": True},
 ]
 
-# Path to the bot settings file used for selector persistence
-_BOT_SETTINGS_FILE = app_data_path('bot_settings.json')
-_COOKIES_CACHE_FILE = app_data_path('cookies_cache.json')
+# Paths to the bot settings / cookies cache files. Resolved lazily on first
+# use (not at import time) so importing this module has no filesystem /
+# app-data side effects; the files themselves live in the same locations.
+class _LazyAppDataPath:
+    """Path-like object that resolves an app-data path on first use."""
+
+    def __init__(self, filename: str):
+        self._filename = filename
+        self._path = None
+
+    def _resolve(self):
+        if self._path is None:
+            self._path = app_data_path(self._filename)
+        return self._path
+
+    def __fspath__(self):
+        return os.fspath(self._resolve())
+
+    def __str__(self):
+        return str(self._resolve())
+
+    def __repr__(self):
+        return repr(self._resolve())
+
+    def exists(self):
+        return self._resolve().exists()
+
+    def unlink(self, missing_ok: bool = False):
+        return self._resolve().unlink(missing_ok=missing_ok)
+
+    def open(self, *args, **kwargs):
+        return self._resolve().open(*args, **kwargs)
+
+
+_BOT_SETTINGS_FILE = _LazyAppDataPath('bot_settings.json')
+# Cookie cache path. The '.json' name is legacy: the file now holds an
+# encrypted blob (magic b'HXB1' + version + Fernet token, see
+# security_manager); the path is kept so a legacy plaintext cache can
+# be migrated in place by _load_cached_cookies().
+_COOKIES_CACHE_FILE = _LazyAppDataPath('cookies_cache.json')
 
 
 # Referrer URLs for different sources
@@ -264,6 +332,11 @@ REFERRER_URLS = {
 SEARCH_ENGINES = {
     'Google': {
         'url': 'https://www.google.com',
+        # Direct search-URL template (primary path): navigates straight to
+        # results, skipping the homepage where Google often redirects to
+        # consent.google.com or serves no search box. '{q}' is the
+        # urlencoded keyword.
+        'search_url_template': 'https://www.google.com/search?q={q}&hl=en',
         'search_box_selectors': [
             'textarea[name="q"]',
             'input[name="q"]',
@@ -362,6 +435,11 @@ class DragDropTextEdit(QTextEdit):
         else:
             super().dragMoveEvent(event)
     
+    # Maximum size of a dropped .txt file (larger files are refused so a
+    # huge drop cannot freeze the UI by loading everything into the editor).
+    MAX_DROP_FILE_SIZE = 1 * 1024 * 1024  # 1 MB
+    _DROP_READ_CHUNK_SIZE = 64 * 1024  # 64 KB
+
     def dropEvent(self, event):
         """Handle drop event for files."""
         if event.mimeData().hasUrls():
@@ -369,15 +447,33 @@ class DragDropTextEdit(QTextEdit):
                 file_path = url.toLocalFile()
                 if file_path.lower().endswith('.txt'):
                     try:
+                        file_size = os.path.getsize(file_path)
+                        if file_size > self.MAX_DROP_FILE_SIZE:
+                            QMessageBox.warning(
+                                self, 'File too large',
+                                f"'{os.path.basename(file_path)}' is "
+                                f"{file_size / (1024 * 1024):.1f} MB; "
+                                "only .txt files up to 1 MB can be dropped here."
+                            )
+                            continue
+                        chunks = []
                         with open(file_path, 'r', encoding='utf-8') as f:
-                            content = f.read()
-                            current_text = self.toPlainText()
-                            if current_text.strip():
-                                self.setPlainText(current_text + '\n' + content)
-                            else:
-                                self.setPlainText(content)
-                    except Exception as e:
-                        print(f"Error reading file: {e}")
+                            while True:
+                                chunk = f.read(self._DROP_READ_CHUNK_SIZE)
+                                if not chunk:
+                                    break
+                                chunks.append(chunk)
+                        content = ''.join(chunks)
+                        current_text = self.toPlainText()
+                        if current_text.strip():
+                            self.setPlainText(current_text + '\n' + content)
+                        else:
+                            self.setPlainText(content)
+                    except OSError as e:
+                        QMessageBox.warning(
+                            self, 'Could not read file',
+                            f"Could not read '{os.path.basename(file_path)}': {e}"
+                        )
             event.acceptProposedAction()
         else:
             super().dropEvent(event)
@@ -386,34 +482,88 @@ class DragDropTextEdit(QTextEdit):
 # LOGGING MANAGER
 # ============================================================================
 
+# Module-level guard so logging is configured exactly once per process
+# (see LogManager._setup_file_logger); _LOG_FILE_HANDLER / _LOG_STREAM_HANDLER
+# are the handlers owned by the first LogManager, reused by later instances.
+_LOGGING_CONFIGURED = False
+_LOG_FILE_HANDLER = None
+_LOG_STREAM_HANDLER = None
+
+
 class LogManager:
     """Centralized logging management."""
-    
+
     def __init__(self):
         self.logs = []
         self.max_logs = 1000
         self.file_logger = None
+        self._file_handler = None
+        self._stream_handler = None
         self._setup_file_logger()
-    
+
     def _setup_file_logger(self):
-        """Setup file-based logging."""
+        """Setup file-based logging.
+
+        Logging is configured exactly once per process (module-level guard):
+        constructing a second LogManager reuses the existing handlers instead
+        of calling basicConfig again and stacking duplicate FileHandlers.
+        """
+        global _LOGGING_CONFIGURED, _LOG_FILE_HANDLER, _LOG_STREAM_HANDLER
         log_dir = app_data_path('logs')
         log_dir.mkdir(exist_ok=True)
-        
+
         log_file = log_dir / f'automation_{datetime.now().strftime("%Y%m%d_%H%M%S")}.log'
-        
+
         # Clean up old log files (keep only 10 most recent)
         self._cleanup_old_logs(max_log_files=10)
-        
-        logging.basicConfig(
-            level=logging.INFO,
-            format='%(asctime)s [%(levelname)s] %(message)s',
-            handlers=[
-                logging.FileHandler(log_file),
-                logging.StreamHandler()
-            ]
-        )
+
+        if _LOGGING_CONFIGURED:
+            # Reuse the handlers configured by the first LogManager.
+            self._file_handler = _LOG_FILE_HANDLER
+            self._stream_handler = _LOG_STREAM_HANDLER
+            self.file_logger = logging.getLogger(__name__)
+            return
+
+        formatter = logging.Formatter('%(asctime)s [%(levelname)s] %(message)s')
+        file_handler = logging.FileHandler(log_file)
+        file_handler.setFormatter(formatter)
+        stream_handler = logging.StreamHandler()
+        stream_handler.setFormatter(formatter)
+
+        root_logger = logging.getLogger()
+        root_logger.setLevel(logging.INFO)
+        root_logger.addHandler(file_handler)
+        root_logger.addHandler(stream_handler)
+
+        _LOG_FILE_HANDLER = file_handler
+        _LOG_STREAM_HANDLER = stream_handler
+        self._file_handler = file_handler
+        self._stream_handler = stream_handler
+        _LOGGING_CONFIGURED = True
         self.file_logger = logging.getLogger(__name__)
+
+    def close(self):
+        """Close and remove the logging handlers owned by this LogManager.
+
+        Safe to call more than once; after close() a later LogManager()
+        configures logging fresh.
+        """
+        global _LOGGING_CONFIGURED, _LOG_FILE_HANDLER, _LOG_STREAM_HANDLER
+        root_logger = logging.getLogger()
+        for handler in (self._file_handler, self._stream_handler):
+            if handler is not None:
+                try:
+                    root_logger.removeHandler(handler)
+                    handler.close()
+                except Exception:
+                    pass
+        if self._file_handler is not None and _LOG_FILE_HANDLER is self._file_handler:
+            _LOG_FILE_HANDLER = None
+            _LOG_STREAM_HANDLER = None
+            _LOGGING_CONFIGURED = False
+        self._file_handler = None
+        self._stream_handler = None
+        self.file_logger = None
     
     def _cleanup_old_logs(self, max_log_files: int = 10):
         """Keep only the most recent N log files, delete older ones.
@@ -636,13 +786,38 @@ class HumanBehavior:
             max_speed: Maximum speed (pause duration in ms) between scroll steps
         """
         try:
+            # Validate/coerce all numeric inputs BEFORE use. These values can
+            # come from RPA-script JSON, so a non-int / out-of-range value
+            # must never reach the page as interpolated JS (C8) or break
+            # random.uniform (min_speed > max_speed raises ValueError, M13).
             if depth_percent is None:
                 depth_percent = random.randint(30, 100)
-            
+            try:
+                depth_percent = int(depth_percent)
+            except (TypeError, ValueError):
+                depth_percent = 50
+            depth_percent = max(0, min(100, depth_percent))
+            try:
+                min_speed = int(min_speed)
+            except (TypeError, ValueError):
+                min_speed = 100
+            try:
+                max_speed = int(max_speed)
+            except (TypeError, ValueError):
+                max_speed = 500
+            min_speed = max(0, min(5000, min_speed))
+            max_speed = max(0, min(5000, max_speed))
+            if min_speed > max_speed:
+                min_speed, max_speed = max_speed, min_speed
+            if position not in ('Top', 'Bottom', 'Intermediate'):
+                position = 'Intermediate'
+
             # Get page and viewport info
             page_height = await page.evaluate('document.documentElement.scrollHeight')
             viewport_height = await page.evaluate('window.innerHeight')
-            
+            page_height = max(0, int(page_height))
+            viewport_height = max(1, int(viewport_height))
+
             # Calculate initial position and target based on position parameter
             if position == 'Top':
                 # Start from top (0%) and scroll down to depth_percent
@@ -661,14 +836,18 @@ class HumanBehavior:
                 start_position = int(page_height * 0.3)
                 target_scroll = int(page_height * ((30 + depth_percent * 0.7) / 100))  # Scale to remaining 70%
                 scroll_direction = 1  # scroll down
-            
-            # Scroll to start position first
-            await page.evaluate(f'''
-                window.scrollTo({{
-                    top: {start_position},
-                    behavior: 'smooth'
-                }})
-            ''')
+
+            # Clamp positions to >= 0 (page shorter than viewport makes the
+            # Bottom start position negative).
+            start_position = max(0, start_position)
+            target_scroll = max(0, target_scroll)
+
+            # Scroll to start position first (value passed as an evaluate
+            # argument, never interpolated into the JS string).
+            await page.evaluate(
+                '(top) => window.scrollTo({top: top, behavior: "smooth"})',
+                start_position,
+            )
             await asyncio.sleep(0.5)
             
             current_position = start_position
@@ -697,12 +876,10 @@ class HumanBehavior:
                 
                 # Use scroll behavior based on scroll_type
                 scroll_behavior = 'smooth' if scroll_type == 'Smooth' else 'auto'
-                await page.evaluate(f'''
-                    window.scrollTo({{
-                        top: {next_position},
-                        behavior: '{scroll_behavior}'
-                    }})
-                ''')
+                await page.evaluate(
+                    '(args) => window.scrollTo({top: args.top, behavior: args.behavior})',
+                    {'top': next_position, 'behavior': scroll_behavior},
+                )
                 
                 current_position = next_position
                 
@@ -714,12 +891,10 @@ class HumanBehavior:
                 if random.random() < BACK_SCROLL_CHANCE and current_position > viewport_height:
                     back_scroll = int(viewport_height * random.uniform(0.1, 0.3))
                     current_position = max(0, current_position - back_scroll)
-                    await page.evaluate(f'''
-                        window.scrollTo({{
-                            top: {current_position},
-                            behavior: 'smooth'
-                        }})
-                    ''')
+                    await page.evaluate(
+                        '(top) => window.scrollTo({top: top, behavior: "smooth"})',
+                        current_position,
+                    )
                     await asyncio.sleep(random.uniform(0.4, 0.9))
                 
                 # Random pause to simulate reading content
@@ -852,23 +1027,28 @@ class HumanBehavior:
                     
                     # Press mouse down (start selection)
                     await page.mouse.down()
-                    await asyncio.sleep(random.uniform(0.05, 0.15))
-                    
-                    # Drag to end position with intermediate steps (more realistic)
-                    steps = random.randint(5, 10)
-                    for i in range(steps):
-                        progress = (i + 1) / steps
-                        intermediate_x = int(start_x + (end_x - start_x) * progress)
-                        intermediate_y = int(start_y + (end_y - start_y) * progress)
-                        
-                        await page.mouse.move(
-                            intermediate_x + random.randint(-2, 2),
-                            intermediate_y + random.randint(-2, 2)
-                        )
-                        await asyncio.sleep(random.uniform(0.02, 0.05))
-                    
-                    # Release mouse (end selection)
-                    await page.mouse.up()
+                    try:
+                        await asyncio.sleep(random.uniform(0.05, 0.15))
+
+                        # Drag to end position with intermediate steps (more realistic)
+                        steps = random.randint(5, 10)
+                        for i in range(steps):
+                            progress = (i + 1) / steps
+                            intermediate_x = int(start_x + (end_x - start_x) * progress)
+                            intermediate_y = int(start_y + (end_y - start_y) * progress)
+
+                            await page.mouse.move(
+                                intermediate_x + random.randint(-2, 2),
+                                intermediate_y + random.randint(-2, 2)
+                            )
+                            await asyncio.sleep(random.uniform(0.02, 0.05))
+                    finally:
+                        # Always release the mouse, even if the drag fails
+                        # mid-way, so mouse.down() is never left held.
+                        try:
+                            await page.mouse.up()
+                        except Exception:
+                            pass
                     
                     # Pause to simulate reading the highlighted text
                     await asyncio.sleep(random.uniform(0.5, 2.0))
@@ -887,68 +1067,11 @@ class HumanBehavior:
                     continue
             
         except Exception as e:
+            # Single handler: the old duplicated fallback implementation that
+            # used to live here referenced `text_elements`, which is unbound
+            # when query_selector_all itself raised, masking the original
+            # error with an UnboundLocalError and leaving mouse.down() held.
             logging.error(f'Error in highlight_text: {e}')
-            
-            if not text_elements:
-                return
-            
-            # Select random element with text
-            element = random.choice(text_elements[:min(20, len(text_elements))])
-            
-            # Check if element has text content
-            text_content = await element.text_content()
-            if not text_content or len(text_content.strip()) < 10:
-                return
-            
-            # Get element position and scroll to it
-            box = await element.bounding_box()
-            if not box:
-                return
-            
-            # Calculate word positions for selection
-            words = text_content.strip().split()
-            if len(words) < 3:
-                return
-            
-            # Select random portion of text (2-8 words)
-            num_words = random.randint(2, min(8, len(words)))
-            start_word = random.randint(0, len(words) - num_words)
-            
-            # Simulate text selection with mouse
-            # Move to start position
-            start_x = box['x'] + random.uniform(0, box['width'] * 0.3)
-            start_y = box['y'] + random.uniform(box['height'] * 0.2, box['height'] * 0.8)
-            await page.mouse.move(start_x, start_y)
-            
-            # Mouse down to start selection
-            await page.mouse.down()
-            await asyncio.sleep(random.uniform(0.1, 0.2))
-            
-            # Move to end position (simulate dragging)
-            end_x = start_x + random.uniform(50, 150)
-            end_y = start_y + random.uniform(-5, 5)
-            
-            # Move in small steps to simulate human dragging
-            steps = random.randint(3, 6)
-            for i in range(steps):
-                intermediate_x = start_x + (end_x - start_x) * (i + 1) / steps
-                intermediate_y = start_y + (end_y - start_y) * (i + 1) / steps
-                await page.mouse.move(intermediate_x, intermediate_y)
-                await asyncio.sleep(random.uniform(0.05, 0.15))
-            
-            # Mouse up to complete selection
-            await page.mouse.up()
-            
-            # Pause to "view" highlighted text
-            await asyncio.sleep(random.uniform(0.5, 1.5))
-            
-            # Click elsewhere to deselect
-            clear_x = box['x'] + box['width'] + random.uniform(20, 50)
-            clear_y = box['y'] + random.uniform(0, 50)
-            await page.mouse.click(clear_x, clear_y)
-            
-        except Exception as e:
-            logging.error(f'Text highlight error: {e}')
     
     @staticmethod
     async def time_based_browsing(page: Page, min_time: int, max_time: int, enable_highlight: bool = False, 
@@ -1039,9 +1162,23 @@ class ConsentManager:
     - iFrame-based consent managers
     """
     
+    # Maximum handled-popup identifiers kept; the set is cleared when full
+    # so it cannot grow unbounded over the app lifetime (L4).
+    MAX_HANDLED_POPUPS = 500
+
     def __init__(self, log_manager: LogManager):
         self.log_manager = log_manager
         self.handled_popups = set()  # Track handled popups to avoid duplicates
+
+    def _remember_handled_popup(self, element_id: str) -> None:
+        """Record a handled popup, clearing the set when it hits the cap."""
+        if len(self.handled_popups) >= self.MAX_HANDLED_POPUPS:
+            self.handled_popups.clear()
+        self.handled_popups.add(element_id)
+
+    def reset_handled_popups(self) -> None:
+        """Clear handled-popup memory; call after a navigation (new page state)."""
+        self.handled_popups.clear()
     
     async def handle_consents(self, page: Page, max_retries: int = 3) -> bool:
         """Detect and handle consent dialogs with multiple strategies and retries.
@@ -1123,34 +1260,37 @@ class ConsentManager:
             return False
     
     async def _handle_text_based_buttons(self, page: Page) -> bool:
-        """Strategy 1: Detect buttons by text content."""
+        """Strategy 1: Detect buttons by text content.
+
+        Only accept/allow/agree texts (CONSENT_ACCEPT_BUTTON_TEXTS) count as
+        a handled consent. Reject/settings texts are never clicked here.
+        Text matching uses locator.filter(has_text=...) so texts containing
+        quotes (e.g. "j'accepte") need no selector escaping (M15).
+        """
         try:
-            for text in CONSENT_BUTTON_TEXTS:
-                # Case-insensitive selectors with various element types
-                selectors = [
-                    f'button:has-text("{text}")',
-                    f'a:has-text("{text}")',
-                    f'[role="button"]:has-text("{text}")',
-                    f'div[onclick]:has-text("{text}")',
-                    f'span[onclick]:has-text("{text}")'
-                ]
-                
-                for selector in selectors:
+            base_locators = ['button', 'a', '[role="button"]', 'div[onclick]', 'span[onclick]']
+            for text in CONSENT_ACCEPT_BUTTON_TEXTS:
+                for base in base_locators:
                     try:
-                        elements = await page.query_selector_all(selector)
+                        elements = await page.locator(base).filter(has_text=text).all()
                         for element in elements:
                             # Check if element is visible and clickable
                             is_visible = await element.is_visible()
                             if is_visible:
-                                # Get element ID to avoid duplicate clicks
-                                element_id = await element.evaluate('el => el.outerHTML.substring(0, 100)')
+                                # Stable identifier (tag/id/class/text) instead
+                                # of outerHTML[:100], which collides and churns.
+                                element_id = await element.evaluate(
+                                    'el => (el.tagName || "") + "|" + (el.id || "") + "|" +'
+                                    ' (typeof el.className === "string" ? el.className : "") + "|" +'
+                                    ' (el.textContent || "").trim().slice(0, 50)'
+                                )
                                 if element_id in self.handled_popups:
                                     continue
-                                
+
                                 # Human-like delay before clicking
                                 await HumanBehavior.random_delay(500, 1500)
                                 await element.click()
-                                self.handled_popups.add(element_id)
+                                self._remember_handled_popup(element_id)
                                 self.log_manager.log(f'✓ Clicked consent button: "{text}"')
                                 await asyncio.sleep(0.5)
                                 return True
@@ -1181,8 +1321,9 @@ class ConsentManager:
                         for button in buttons:
                             try:
                                 text = (await button.inner_text()).lower()
-                                # Check if text matches any consent phrase
-                                if any(consent_text in text for consent_text in CONSENT_BUTTON_TEXTS):
+                                # Check if text matches any ACCEPT consent phrase.
+                                # Reject/settings phrases must never count as success.
+                                if any(consent_text in text for consent_text in CONSENT_ACCEPT_BUTTON_TEXTS):
                                     await HumanBehavior.random_delay(500, 1500)
                                     await button.click()
                                     self.log_manager.log(f'✓ Clicked dialog consent button: "{text[:30]}"')
@@ -1241,17 +1382,12 @@ class ConsentManager:
                     continue
                 
                 try:
-                    # Check for consent-related content in iframe
+                    # Check for consent-related content in iframe (accept texts only)
                     for text in ['accept', 'agree', 'allow', 'ok', 'okay', 'consent']:
-                        selectors = [
-                            f'button:has-text("{text}")',
-                            f'a:has-text("{text}")'
-                        ]
-                        
-                        for selector in selectors:
+                        for base in ['button', 'a']:
                             try:
-                                element = await frame.query_selector(selector)
-                                if element:
+                                elements = await frame.locator(base).filter(has_text=text).all()
+                                for element in elements:
                                     is_visible = await element.is_visible()
                                     if is_visible:
                                         await HumanBehavior.random_delay(500, 1500)
@@ -1287,8 +1423,9 @@ class ConsentManager:
                 # Try to find and click accept buttons in high z-index elements
                 for text in ['accept', 'agree', 'allow', 'ok', 'okay', 'got it']:
                     try:
-                        button = await page.query_selector(f'button:has-text("{text}")')
-                        if button:
+                        buttons = await page.locator('button').filter(has_text=text).all()
+                        if buttons:
+                            button = buttons[0]
                             is_visible = await button.is_visible()
                             if is_visible:
                                 await HumanBehavior.random_delay(500, 1500)
@@ -1408,9 +1545,53 @@ class RandomAdClickEngine:
         # Keep a reference to all selectors for logging.
         self._all_selectors = all_selectors
 
+    # Tag allow-list for clickable ad/promo elements. Anything else
+    # (inputs, selects, scripts, ...) is never a safe click target.
+    _SAFE_CLICK_TAGS = {'a', 'button', 'div', 'ins', 'span', 'iframe'}
+
     async def is_safe_element(self, element, page: Page) -> bool:
-        """Check if element is safe to click."""
-        return True
+        """Check if element is safe to click.
+
+        Returns True only if the element is visible, has a non-empty
+        bounding box at least partly inside the viewport, is not disabled
+        or aria-hidden, and its tag is on the click allow-list. Anything
+        that cannot be verified is unsafe (False).
+        """
+        try:
+            if not await element.is_visible():
+                return False
+
+            box = await element.bounding_box()
+            if not box or box['width'] <= 0 or box['height'] <= 0:
+                return False
+
+            viewport = page.viewport_size
+            if viewport:
+                # Must overlap the viewport (not hidden off-screen).
+                if (box['x'] + box['width'] <= 0 or box['y'] + box['height'] <= 0
+                        or box['x'] >= viewport['width']
+                        or box['y'] >= viewport['height']):
+                    return False
+
+            tag_info = await element.evaluate(
+                """el => ({
+                    tag: (el.tagName || '').toLowerCase(),
+                    disabled: !!el.disabled,
+                    ariaHidden: el.getAttribute('aria-hidden') === 'true',
+                    type: (el.getAttribute('type') || '').toLowerCase()
+                })"""
+            )
+            if tag_info.get('tag') not in self._SAFE_CLICK_TAGS:
+                return False
+            if tag_info.get('disabled') or tag_info.get('ariaHidden'):
+                return False
+            # Never click a submit control (could submit a form / pay).
+            if tag_info.get('type') == 'submit':
+                return False
+
+            return True
+        except Exception:
+            return False
 
     async def calculate_confidence(self, element) -> float:
         """Calculate confidence score for an element."""
@@ -1627,23 +1808,258 @@ class RandomAdClickEngine:
 # ============================================================================
 
 class ScriptExecutor:
-    """Executes RPA scripts with JSON-based steps."""
-    
+    """Executes RPA scripts with JSON-based steps.
+
+    Conditional/loop steps are interpreted by _execute_steps, which
+    recurses into nested step lists:
+
+    - ``if``: ``condition_type`` / ``condition_value`` /
+      ``condition_selector`` (see _evaluate_condition); the ``then_steps``
+      list runs when the condition holds, ``else_steps`` otherwise.
+      A legacy free-text ``condition`` string is treated as an
+      element-exists check on the selector it names; it is never
+      evaluated as code.
+    - ``forLoopTimes``: repeats ``steps`` ``iterations`` times (alias
+      ``count``), clamped to MAX_LOOP_TIMES.
+    - ``forLoopElements``: runs ``steps`` once per element matching
+      ``selector``, capped at MAX_LOOP_ELEMENTS. Inside the loop,
+      ``self.loop_element`` is the current element: a ``click``/``input``
+      step with no selector acts on it; a step WITH a selector behaves
+      exactly as outside the loop.
+    - ``while``: repeats ``steps`` while the condition holds, bounded by
+      ``max_iterations`` (clamped to MAX_WHILE_ITERATIONS) and a
+      per-loop wall-clock ``timeout`` in ms.
+    - ``break``: exits the innermost enclosing loop only. It is
+      implemented as a return signal ('break') from _execute_steps, so
+      unlike the old global flag it can never leak into an outer loop.
+      A 'break' with no enclosing loop ends the rest of the script.
+    - ``quitBrowser`` ends the whole run: it returns a 'quit' signal
+      that propagates out of every enclosing loop/if.
+
+    Safety caps (all enforced here, even for scripts that bypass
+    validation on the run path): loops are bounded as above, nesting
+    depth is capped at MAX_NESTING_DEPTH, and every condition failure
+    evaluates to False instead of crashing the script. No CAPTCHA
+    solving or stealth behaviour is implemented.
+    """
+
+    # Hard caps for loop/condition execution (see class docstring).
+    MAX_LOOP_TIMES = 100
+    MAX_LOOP_ELEMENTS = 50
+    MAX_WHILE_ITERATIONS = 100
+    DEFAULT_WHILE_TIMEOUT_MS = 60000
+    MAX_WHILE_TIMEOUT_MS = 600000
+    MAX_NESTING_DEPTH = 10
+
     def __init__(self, log_manager: LogManager, consent_manager: Optional['ConsentManager'] = None):
         self.log_manager = log_manager
         self.current_page = None
         self.consent_manager = consent_manager
         self.context = None
-        self.loop_break = False  # Flag for break statement
+        # Element / index of the current forLoopElements iteration, or
+        # None / -1 outside such a loop. A click/input step with no
+        # selector acts on loop_element while it is set.
+        self.loop_element = None
+        self.loop_index = -1
+
+    @staticmethod
+    def _step_field(step: Dict[str, Any], key: str, default: Any = None) -> Any:
+        """Return a step field, flat or inside its 'config' dict.
+
+        Normalized scripts store fields flat on the step, but raw
+        (un-normalized) scripts may nest them under 'config'.
+        """
+        if key in step:
+            return step.get(key)
+        config = step.get('config')
+        if isinstance(config, dict) and key in config:
+            return config.get(key)
+        return default
+
+    @staticmethod
+    def _coerce_count(value: Any, default: int) -> int:
+        """Coerce a loop count to int, falling back to *default*.
+
+        Accepts ints and int-like strings ('5'); bools and anything
+        unparseable fall back. The result is NOT clamped here — callers
+        clamp against the relevant MAX_* cap and log when they do.
+        """
+        try:
+            if isinstance(value, bool):
+                raise TypeError('bool is not a count')
+            return int(value)
+        except (TypeError, ValueError):
+            return default
+
+    def _nested_steps(self, step: Dict[str, Any], key: str) -> List[Dict[str, Any]]:
+        """Return a step's nested step list (*key*), or [] if absent.
+
+        A non-list value is a malformed script: log an error and treat
+        it as empty rather than crashing the run (validation rejects it
+        on the load/save paths).
+        """
+        nested = self._step_field(step, key, [])
+        if nested is None:
+            return []
+        if not isinstance(nested, list):
+            self.log_manager.log(
+                f"✗ Step '{step.get('type')}': '{key}' must be a list — "
+                'nested steps skipped',
+                'ERROR',
+            )
+            return []
+        return nested
+
+    async def _evaluate_condition(self, step: Dict[str, Any]) -> bool:
+        """Evaluate an 'if' / 'while' condition. Never raises.
+
+        Structured format (written by the GUI panels, validated by
+        script_utils.validate_rpa_script_data):
+
+        - ``condition_type``: 'element_exists' | 'text_contains' |
+          'url_contains' | 'title_contains'
+        - ``condition_selector``: CSS selector, used by 'element_exists'
+          and (to scope the text) by 'text_contains'. Falls back to the
+          step's plain 'selector' field.
+        - ``condition_value``: text to look for (text_contains /
+          url_contains / title_contains). Matching is a case-insensitive
+          substring search.
+
+        Legacy format: a free-text ``condition`` string (what the old GUI
+        panel stored, e.g. ``page.locator(".x").is_visible()``). The
+        quoted selector is extracted when present, otherwise the bare
+        string is used as a CSS selector for an element-exists check.
+        Free-form code is NEVER evaluated.
+
+        Any failure (no page, bad selector, Playwright error, missing
+        condition) evaluates to False and is logged, so a bad condition
+        can only skip a branch / end a loop, never crash the script.
+        """
+        condition_type = self._step_field(step, 'condition_type', '')
+        condition_value = self._step_field(step, 'condition_value', '')
+        condition_selector = (
+            self._step_field(step, 'condition_selector', '')
+            or self._step_field(step, 'selector', '')
+        )
+
+        if not isinstance(condition_type, str) or not condition_type:
+            # Legacy free-text condition: recover a selector from it.
+            legacy = self._step_field(step, 'condition', '')
+            if not isinstance(legacy, str) or not legacy.strip():
+                self.log_manager.log(
+                    "⚠ Condition has no 'condition_type'/'condition' — "
+                    'treated as false',
+                    'WARNING',
+                )
+                return False
+            match = re.search(
+                r'''locator\(\s*["']([^"']+)["']''', legacy
+            )
+            if match:
+                condition_type = 'element_exists'
+                condition_selector = match.group(1)
+            elif '(' not in legacy and ' ' not in legacy.strip():
+                condition_type = 'element_exists'
+                condition_selector = legacy.strip()
+            else:
+                self.log_manager.log(
+                    '⚠ Free-form code conditions are not supported '
+                    f"(got {legacy!r}) — treated as false. Use "
+                    "'condition_type' / 'condition_value' / "
+                    "'condition_selector' instead.",
+                    'WARNING',
+                )
+                return False
+
+        if condition_type not in (
+            'element_exists', 'text_contains', 'url_contains', 'title_contains'
+        ):
+            self.log_manager.log(
+                f"⚠ Unknown condition_type {condition_type!r} — "
+                'treated as false',
+                'WARNING',
+            )
+            return False
+
+        if self.current_page is None:
+            self.log_manager.log(
+                '⚠ Condition evaluated with no page available — '
+                'treated as false',
+                'WARNING',
+            )
+            return False
+
+        try:
+            if condition_type == 'element_exists':
+                if not isinstance(condition_selector, str) or not condition_selector.strip():
+                    self.log_manager.log(
+                        "⚠ 'element_exists' needs a non-empty "
+                        "'condition_selector' — treated as false",
+                        'WARNING',
+                    )
+                    return False
+                elements = await self.current_page.query_selector_all(
+                    condition_selector
+                )
+                return len(elements) > 0
+
+            needle = condition_value if isinstance(condition_value, str) else str(condition_value)
+            if not needle:
+                self.log_manager.log(
+                    f"⚠ '{condition_type}' needs a non-empty "
+                    "'condition_value' — treated as false",
+                    'WARNING',
+                )
+                return False
+            needle = needle.lower()
+
+            if condition_type == 'text_contains':
+                if isinstance(condition_selector, str) and condition_selector.strip():
+                    elements = await self.current_page.query_selector_all(
+                        condition_selector
+                    )
+                    for element in elements:
+                        try:
+                            text = await element.inner_text()
+                        except Exception:
+                            continue
+                        if needle in (text or '').lower():
+                            return True
+                    return False
+                body_text = await self.current_page.inner_text('body')
+                return needle in (body_text or '').lower()
+
+            if condition_type == 'url_contains':
+                return needle in (self.current_page.url or '').lower()
+
+            # title_contains
+            title = await self.current_page.title()
+            return needle in (title or '').lower()
+
+        except Exception as e:
+            self.log_manager.log(
+                f'⚠ Condition evaluation failed ({condition_type}): {e} — '
+                'treated as false',
+                'WARNING',
+            )
+            return False
     
     async def execute_script(self, script: Dict[str, Any], context: BrowserContext):
         """Execute a full RPA script with enhanced error handling and logging."""
         try:
             self.context = context
             steps = script.get('steps', [])
-            
-            # Execute steps with loop control
-            await self._execute_steps(steps, 0, len(steps))
+
+            # Execute steps with loop control. _execute_steps returns a
+            # control signal: None (ran to the end), 'break' (a break
+            # step with no enclosing loop — remaining steps are skipped),
+            # or 'quit' (quitBrowser ended the run from inside a loop/if).
+            signal = await self._execute_steps(steps, 0, len(steps))
+            if signal == 'break':
+                self.log_manager.log(
+                    "⚠ 'break' outside any loop — remaining steps skipped",
+                    'WARNING',
+                )
             
             self.log_manager.log('Script execution completed')
             return True
@@ -1652,14 +2068,28 @@ class ScriptExecutor:
             self.log_manager.log(f'Script execution error: {e}', 'ERROR')
             return False
     
-    async def _execute_steps(self, steps: List[Dict[str, Any]], start_idx: int, end_idx: int):
-        """Execute a range of steps with support for loops and conditionals."""
+    async def _execute_steps(self, steps: List[Dict[str, Any]], start_idx: int, end_idx: int, _depth: int = 0):
+        """Execute a range of steps, recursing into nested step lists.
+
+        Returns a control signal: None when the range ran to the end,
+        'break' when a 'break' step was hit (the innermost enclosing
+        loop consumes it; an 'if' propagates it), or 'quit' when a
+        'quitBrowser' step ended the run (propagates out of everything).
+
+        Nested-step depth is capped at MAX_NESTING_DEPTH so a malicious
+        or malformed script cannot recurse forever. Per-step errors are
+        logged and execution continues with the next step, as before.
+        """
+        if _depth > self.MAX_NESTING_DEPTH:
+            self.log_manager.log(
+                f'✗ Nested steps too deep (>{self.MAX_NESTING_DEPTH}) — '
+                'refusing to execute deeper levels',
+                'ERROR',
+            )
+            return None
+
         idx = start_idx
         while idx < end_idx:
-            if self.loop_break:
-                self.loop_break = False
-                break
-                
             step = steps[idx]
             step_type = step.get('type')
             self.log_manager.log(f'▶ Starting step {idx + 1}/{len(steps)}: {step_type}')
@@ -1698,6 +2128,9 @@ class ScriptExecutor:
                         # Handle consent popups after navigation if consent manager is available
                         if self.consent_manager:
                             try:
+                                # New page state: previously handled popups
+                                # no longer apply.
+                                self.consent_manager.reset_handled_popups()
                                 await self.consent_manager.handle_consents(self.current_page)
                             except Exception as e:
                                 self.log_manager.log(f'Consent handler error: {e}', 'WARNING')
@@ -1739,7 +2172,15 @@ class ScriptExecutor:
                     selector = step.get('selector', '')
                     confidence = step.get('confidence', 0.8)
                     
-                    if self.current_page and selector:
+                    if not selector and self.loop_element is not None:
+                        # Inside forLoopElements: a click with no selector
+                        # acts on the current matched element.
+                        try:
+                            await self.loop_element.click()
+                            self.log_manager.log(f'✓ Step {idx + 1}: Clicked loop element #{self.loop_index + 1}')
+                        except Exception as e:
+                            self.log_manager.log(f'✗ Step {idx + 1}: Click failed on loop element #{self.loop_index + 1}: {e}', 'ERROR')
+                    elif self.current_page and selector:
                         # Click with confidence scoring
                         try:
                             await self.current_page.wait_for_selector(selector, timeout=5000)
@@ -1763,7 +2204,15 @@ class ScriptExecutor:
                     text = step.get('text', '')
                     typing_delay = step.get('typing_delay', 100)  # ms between keystrokes
                     
-                    if self.current_page and selector:
+                    if not selector and self.loop_element is not None:
+                        # Inside forLoopElements: an input with no selector
+                        # fills the current matched element.
+                        try:
+                            await self.loop_element.fill(text)
+                            self.log_manager.log(f'✓ Step {idx + 1}: Typed text into loop element #{self.loop_index + 1}')
+                        except Exception as e:
+                            self.log_manager.log(f'✗ Step {idx + 1}: Input failed on loop element #{self.loop_index + 1}: {e}', 'ERROR')
+                    elif self.current_page and selector:
                         try:
                             await self.current_page.wait_for_selector(selector, timeout=5000)
                             
@@ -1797,6 +2246,7 @@ class ScriptExecutor:
                         # Handle consent popups after refresh if consent manager is available
                         if self.consent_manager:
                             try:
+                                self.consent_manager.reset_handled_popups()
                                 await self.consent_manager.handle_consents(self.current_page)
                             except Exception as e:
                                 self.log_manager.log(f'Consent handler error: {e}', 'WARNING')
@@ -1819,79 +2269,203 @@ class ScriptExecutor:
                             await self.context.close()
                             self.current_page = None
                             self.log_manager.log(f'✓ Step {idx + 1}: Browser quit')
-                            return  # Exit execution after quitting
+                            return 'quit'  # End the whole run, even from inside a loop/if
                         except Exception as e:
                             self.log_manager.log(f'✗ Step {idx + 1}: Failed to quit browser: {e}', 'ERROR')
                     else:
                         self.log_manager.log(f'✗ Step {idx + 1}: No browser context', 'ERROR')
                 
                 elif step_type == 'if':
-                    # Statement If - conditional execution
-                    selector = step.get('selector', '')
-                    condition = step.get('condition', '')
-                    
-                    if self.current_page:
-                        try:
-                            # Simple condition check using selector visibility
-                            condition_met = False
-                            if selector:
-                                try:
-                                    condition_met = await self.current_page.is_visible(selector, timeout=2000)
-                                except:
-                                    condition_met = False
-                            
-                            if condition_met:
-                                self.log_manager.log(f'✓ Step {idx + 1}: Condition met')
-                                # Note: In a full implementation, you would execute nested steps here
-                                # For now, just log that condition was met
-                            else:
-                                self.log_manager.log(f'✓ Step {idx + 1}: Condition not met, skipping')
-                        except Exception as e:
-                            self.log_manager.log(f'✗ Step {idx + 1}: If statement error: {e}', 'ERROR')
-                    else:
-                        self.log_manager.log(f'✗ Step {idx + 1}: No page available', 'ERROR')
-                
+                    # Conditional: run then_steps when the condition holds,
+                    # else_steps otherwise. A 'break'/'quit' inside a
+                    # branch propagates to the enclosing loop / run.
+                    condition_result = await self._evaluate_condition(step)
+                    branch_key = 'then_steps' if condition_result else 'else_steps'
+                    branch = self._nested_steps(step, branch_key)
+                    self.log_manager.log(
+                        f'▶ Step {idx + 1}: If condition '
+                        f"{'true' if condition_result else 'false'} — running "
+                        f'{branch_key} ({len(branch)} step(s))'
+                    )
+                    signal = await self._execute_steps(
+                        branch, 0, len(branch), _depth=_depth + 1
+                    )
+                    if signal in ('break', 'quit'):
+                        return signal
+
                 elif step_type == 'forLoopElements':
-                    # For Loop Elements - iterate over elements
-                    selector = step.get('selector', '')
-                    max_items = step.get('max_items', 10)
-                    
-                    if self.current_page and selector:
-                        try:
-                            # Get all matching elements
-                            elements = await self.current_page.query_selector_all(selector)
-                            count = min(len(elements), max_items)
-                            self.log_manager.log(f'✓ Step {idx + 1}: Found {len(elements)} elements, processing {count}')
-                            
-                            # Note: In a full implementation, you would execute nested steps for each element
-                            # For now, just log the count
-                        except Exception as e:
-                            self.log_manager.log(f'✗ Step {idx + 1}: For loop elements error: {e}', 'ERROR')
+                    # Run nested steps once per element matching the
+                    # selector (cap MAX_LOOP_ELEMENTS). The current
+                    # element is exposed as self.loop_element so a
+                    # selector-less click/input inside can act on it.
+                    selector = self._step_field(step, 'selector', '')
+                    nested = self._nested_steps(step, 'steps')
+                    if not isinstance(selector, str) or not selector.strip():
+                        self.log_manager.log(
+                            f"✗ Step {idx + 1}: 'forLoopElements' requires "
+                            "a non-empty 'selector'",
+                            'ERROR',
+                        )
+                    elif self.current_page is None:
+                        self.log_manager.log(
+                            f'✗ Step {idx + 1}: No page available', 'ERROR'
+                        )
                     else:
-                        self.log_manager.log(f'✗ Step {idx + 1}: No page or selector', 'ERROR')
-                
+                        requested = self._coerce_count(
+                            self._step_field(step, 'max_items', self.MAX_LOOP_ELEMENTS),
+                            self.MAX_LOOP_ELEMENTS,
+                        )
+                        limit = max(0, min(self.MAX_LOOP_ELEMENTS, requested))
+                        if requested > self.MAX_LOOP_ELEMENTS:
+                            self.log_manager.log(
+                                f'⚠ Step {idx + 1}: max_items {requested} '
+                                f'capped at {self.MAX_LOOP_ELEMENTS}',
+                                'WARNING',
+                            )
+                        elements = await self.current_page.query_selector_all(selector)
+                        take = min(len(elements), limit)
+                        self.log_manager.log(
+                            f'▶ Step {idx + 1}: For-each loop over '
+                            f'{len(elements)} element(s) for {selector!r} '
+                            f'(running {take})'
+                        )
+                        prev_element, prev_index = self.loop_element, self.loop_index
+                        try:
+                            for element_idx in range(take):
+                                self.loop_element = elements[element_idx]
+                                self.loop_index = element_idx
+                                signal = await self._execute_steps(
+                                    nested, 0, len(nested), _depth=_depth + 1
+                                )
+                                if signal == 'break':
+                                    self.log_manager.log(
+                                        f'✓ Step {idx + 1}: Loop exited by '
+                                        f'break after {element_idx + 1} '
+                                        'element(s)'
+                                    )
+                                    break
+                                if signal == 'quit':
+                                    return 'quit'
+                        finally:
+                            self.loop_element, self.loop_index = prev_element, prev_index
+
                 elif step_type == 'forLoopTimes':
-                    # For Loop Times - iterate N times
-                    iterations = step.get('iterations', 5)
-                    self.log_manager.log(f'✓ Step {idx + 1}: Starting loop for {iterations} iterations')
-                    
-                    # Note: In a full implementation, you would execute nested steps N times
-                    # For now, just log the iteration count
-                
+                    # Repeat nested steps N times (clamped to
+                    # MAX_LOOP_TIMES). 'count' is accepted as an alias
+                    # for 'iterations'.
+                    requested = self._coerce_count(
+                        self._step_field(
+                            step, 'iterations',
+                            self._step_field(step, 'count', 5),
+                        ),
+                        5,
+                    )
+                    count = max(0, min(self.MAX_LOOP_TIMES, requested))
+                    if requested > self.MAX_LOOP_TIMES:
+                        self.log_manager.log(
+                            f'⚠ Step {idx + 1}: iterations {requested} '
+                            f'capped at {self.MAX_LOOP_TIMES}',
+                            'WARNING',
+                        )
+                    nested = self._nested_steps(step, 'steps')
+                    self.log_manager.log(
+                        f'▶ Step {idx + 1}: For loop ×{count}'
+                    )
+                    for iteration in range(count):
+                        signal = await self._execute_steps(
+                            nested, 0, len(nested), _depth=_depth + 1
+                        )
+                        if signal == 'break':
+                            self.log_manager.log(
+                                f'✓ Step {idx + 1}: Loop exited by break '
+                                f'after {iteration + 1} iteration(s)'
+                            )
+                            break
+                        if signal == 'quit':
+                            return 'quit'
+                    else:
+                        self.log_manager.log(
+                            f'✓ Step {idx + 1}: Loop finished '
+                            f'({count} iteration(s))'
+                        )
+
                 elif step_type == 'while':
-                    # While Loop - loop while condition is true
-                    condition = step.get('condition', '')
-                    max_iterations = step.get('max_iterations', 10)
-                    
-                    self.log_manager.log(f'✓ Step {idx + 1}: While loop started (max: {max_iterations} iterations)')
-                    
-                    # Note: In a full implementation, you would check condition and execute nested steps
-                    # For now, just log that the loop was started
+                    # Repeat nested steps while the condition holds,
+                    # bounded by max_iterations (clamped to
+                    # MAX_WHILE_ITERATIONS) and a per-loop wall-clock
+                    # timeout so it cannot hang forever.
+                    nested = self._nested_steps(step, 'steps')
+                    requested = self._coerce_count(
+                        self._step_field(step, 'max_iterations', 10), 10
+                    )
+                    limit = max(0, min(self.MAX_WHILE_ITERATIONS, requested))
+                    if requested > self.MAX_WHILE_ITERATIONS:
+                        self.log_manager.log(
+                            f'⚠ Step {idx + 1}: max_iterations {requested} '
+                            f'capped at {self.MAX_WHILE_ITERATIONS}',
+                            'WARNING',
+                        )
+                    timeout_ms = self._coerce_count(
+                        self._step_field(
+                            step, 'timeout', self.DEFAULT_WHILE_TIMEOUT_MS
+                        ),
+                        self.DEFAULT_WHILE_TIMEOUT_MS,
+                    )
+                    timeout_ms = max(1000, min(self.MAX_WHILE_TIMEOUT_MS, timeout_ms))
+                    deadline = time.monotonic() + timeout_ms / 1000.0
+                    self.log_manager.log(
+                        f'▶ Step {idx + 1}: While loop (max {limit} '
+                        f'iteration(s), {timeout_ms} ms timeout)'
+                    )
+                    iteration = 0
+                    stop_reason = 'max_iterations'
+                    while iteration < limit:
+                        if time.monotonic() >= deadline:
+                            stop_reason = 'timeout'
+                            break
+                        if not await self._evaluate_condition(step):
+                            stop_reason = 'condition_false'
+                            break
+                        signal = await self._execute_steps(
+                            nested, 0, len(nested), _depth=_depth + 1
+                        )
+                        iteration += 1
+                        if signal == 'break':
+                            stop_reason = 'break'
+                            break
+                        if signal == 'quit':
+                            return 'quit'
+                    if stop_reason == 'timeout':
+                        self.log_manager.log(
+                            f'⚠ Step {idx + 1}: While loop stopped by '
+                            f'timeout after {iteration} iteration(s)',
+                            'WARNING',
+                        )
+                    elif stop_reason == 'max_iterations':
+                        self.log_manager.log(
+                            f'⚠ Step {idx + 1}: While loop stopped at max '
+                            f'iterations ({limit}) — condition may still '
+                            'be true',
+                            'WARNING',
+                        )
+                    elif stop_reason == 'break':
+                        self.log_manager.log(
+                            f'✓ Step {idx + 1}: While loop exited by break '
+                            f'after {iteration} iteration(s)'
+                        )
+                    else:
+                        self.log_manager.log(
+                            f'✓ Step {idx + 1}: While loop ended — '
+                            f'condition false after {iteration} '
+                            'iteration(s)'
+                        )
                 
                 elif step_type == 'break':
-                    # Exit Loop - break out of current loop
-                    self.loop_break = True
+                    # Exit the innermost loop only: return the signal and
+                    # let the enclosing loop consume it. With no enclosing
+                    # loop, execute_script ends the rest of the script.
                     self.log_manager.log(f'✓ Step {idx + 1}: Loop exit triggered')
+                    return 'break'
                 
                 else:
                     self.log_manager.log(f'⚠ Step {idx + 1}: Unknown step type: {step_type}', 'WARNING')
@@ -1919,144 +2493,170 @@ class ProxyManager:
         self.failed_proxies = set()
         self.proxy_queue = []  # Queue for thread-safe proxy distribution
         self.proxy_queue_index = 0  # Track position in queue
+        # Guards proxy_queue / proxy_queue_index: get_proxy_config is called
+        # from concurrent workers and the increment is not atomic (H11).
+        self._queue_lock = threading.Lock()
     
+    @staticmethod
+    def _parse_proxy_line(line: str, proxy_type: str) -> Dict[str, str]:
+        """Parse ONE proxy line into a Playwright proxy config.
+
+        Supported forms (scheme optional; defaults to the selected type):
+        - host:port
+        - user:pass@host:port
+        - host:port:user:pass
+        - [ipv6]:port, [ipv6]:port:user:pass, user:pass@[ipv6]:port
+        - protocol://... for any of the above (http/https/socks5 only)
+
+        Raises ValueError for anything malformed (bad/missing port, auth
+        without ':', unknown scheme, unclosed IPv6 bracket, extra fields).
+        Malformed lines are rejected, never silently repaired.
+        """
+        original = line
+        scheme = proxy_type.lower()
+        if '://' in line:
+            scheme, line = line.split('://', 1)
+            scheme = scheme.lower()
+            if scheme not in ('http', 'https', 'socks5'):
+                raise ValueError(f"unsupported proxy scheme {scheme!r} in {original!r}")
+
+        username = password = None
+        if '@' in line:
+            auth_part, line = line.rsplit('@', 1)
+            if ':' not in auth_part:
+                raise ValueError(f"proxy auth without ':' in {original!r}")
+            username, password = auth_part.split(':', 1)
+            if not username or not password:
+                raise ValueError(f"empty proxy username/password in {original!r}")
+
+        host = port = None
+        if line.startswith('['):
+            # IPv6: [ipv6]:port or [ipv6]:port:user:pass
+            bracket_end = line.find(']')
+            if bracket_end == -1:
+                raise ValueError(f"unclosed IPv6 bracket in {original!r}")
+            host = line[:bracket_end + 1]
+            rest = line[bracket_end + 1:]
+            if not rest.startswith(':'):
+                raise ValueError(f"missing port after IPv6 host in {original!r}")
+            parts = rest[1:].split(':')
+            if len(parts) == 1:
+                port = parts[0]
+            elif len(parts) == 3:
+                port, username, password = parts
+            else:
+                raise ValueError(f"malformed IPv6 proxy in {original!r}")
+        else:
+            parts = line.split(':')
+            if len(parts) == 2:
+                host, port = parts
+            elif len(parts) == 4:
+                host, port, username, password = parts
+            else:
+                raise ValueError(f"malformed proxy (expected host:port) in {original!r}")
+
+        if not host:
+            raise ValueError(f"missing proxy host in {original!r}")
+        try:
+            port_num = int(port)
+        except (TypeError, ValueError):
+            raise ValueError(f"non-numeric proxy port {port!r} in {original!r}") from None
+        if not 1 <= port_num <= 65535:
+            raise ValueError(
+                f"proxy port out of range (1-65535): {port_num} in {original!r}"
+            )
+        if username is not None and (not username or not password):
+            raise ValueError(f"incomplete proxy auth in {original!r}")
+
+        config: Dict[str, str] = {'server': f"{scheme}://{host}:{port_num}"}
+        if username is not None:
+            config['username'] = username
+            config['password'] = password
+        return config
+
     def parse_proxy_list(self, proxy_text: str) -> List[Dict[str, str]]:
         """Parse proxy list from text input.
-        
-        Supported formats:
+
+        Supported formats (see _parse_proxy_line for the single parser):
         - ip:port or host:port
         - user:pass@ip:port or user:pass@host:port
         - ip:port:username:password or host:port:username:password
         - protocol://ip:port or protocol://host:port (http, https, socks5)
         - protocol://user:pass@ip:port or protocol://user:pass@host:port
         - IPv6: [ipv6]:port or protocol://[ipv6]:port
-        
+
+        Malformed lines are skipped with a warning, never silently
+        repaired (a line that cannot be parsed exactly is rejected).
+
         Returns:
             List of parsed proxy configurations
         """
         proxies = []
         lines = proxy_text.strip().split('\n')
-        
+
         for line_num, line in enumerate(lines, 1):
             line = line.strip()
             if not line or line.startswith('#'):
                 continue
-            
+
             try:
-                proxy_config = {}
-                proxy_type = self.proxy_type.lower()  # Default to selected type
-                
-                # Check if protocol is specified in the line
-                if '://' in line:
-                    protocol, rest = line.split('://', 1)
-                    proxy_type = protocol.lower()
-                    if proxy_type not in ['http', 'https', 'socks5']:
-                        proxy_type = self.proxy_type.lower()
-                    line = rest
-                
-                # Check for user:pass@host:port format
-                if '@' in line:
-                    auth_part, server_part = line.split('@', 1)
-                    if ':' in auth_part:
-                        username, password = auth_part.split(':', 1)
-                        proxy_config['username'] = username
-                        proxy_config['password'] = password
-
-                    # Build server URL from host:port
-                    if ':' in server_part:
-                        # Handle IPv6 addresses [ipv6]:port
-                        if server_part.startswith('['):
-                            # IPv6 format
-                            bracket_end = server_part.find(']')
-                            if bracket_end != -1:
-                                host = server_part[:bracket_end+1]
-                                port_part = server_part[bracket_end+1:]
-                                if port_part.startswith(':'):
-                                    port = port_part[1:]
-                                    proxy_config['server'] = f"{proxy_type}://{host}:{port}"
-                        else:
-                            host, port = server_part.rsplit(':', 1)
-                            proxy_config['server'] = f"{proxy_type}://{host}:{port}"
-                else:
-                    # Parse without @ symbol
-                    # Check for IPv6 addresses first
-                    if line.startswith('['):
-                        # IPv6 format: [ipv6]:port or [ipv6]:port:username:password
-                        bracket_end = line.find(']')
-                        if bracket_end != -1:
-                            host = line[:bracket_end+1]
-                            rest_parts = line[bracket_end+1:].lstrip(':').split(':')
-                            if len(rest_parts) >= 1:
-                                port = rest_parts[0]
-                                proxy_config['server'] = f"{proxy_type}://{host}:{port}"
-                                if len(rest_parts) == 3:
-                                    # [ipv6]:port:username:password
-                                    proxy_config['username'] = rest_parts[1]
-                                    proxy_config['password'] = rest_parts[2]
-                    else:
-                        # Use parse_proxy for both host:port:username:password and
-                        # simple host:port formats
-                        parts = line.split(':')
-                        if len(parts) == 4:
-                            # host:port:username:password
-                            parsed = parse_proxy(line)
-                            # Rebuild server URL with the selected proxy protocol
-                            server_host_port = parsed['server'][len('http://'):]
-                            proxy_config['server'] = f"{proxy_type}://{server_host_port}"
-                            proxy_config['username'] = parsed['username']
-                            proxy_config['password'] = parsed['password']
-                        elif len(parts) == 2:
-                            # Simple host:port format
-                            host, port = parts
-                            proxy_config['server'] = f"{proxy_type}://{host}:{port}"
-                        elif len(parts) > 2:
-                            # Assume last part is port, rest is hostname
-                            # This could be hostname:with:colons:port
-                            port = parts[-1]
-                            host = ':'.join(parts[:-1])
-                            proxy_config['server'] = f"{proxy_type}://{host}:{port}"
-
-                if proxy_config.get('server'):
-                    proxies.append(proxy_config)
-                    logging.info("Proxy parsed successfully: %s", proxy_config['server'])
-
-            except Exception as e:
-                # Log parsing error but continue with other proxies
-                logging.warning("Failed to parse proxy on line %d: %r - %s", line_num, line, e)
+                proxy_config = self._parse_proxy_line(line, self.proxy_type)
+            except ValueError as e:
+                # Reject malformed lines with a warning; never silently
+                # repair them or drop credentials.
+                logging.warning(
+                    "Skipping malformed proxy on line %d: %r - %s",
+                    line_num, line, e,
+                )
                 continue
-        
+
+            proxies.append(proxy_config)
+            logging.info("Proxy parsed successfully: %s", proxy_config['server'])
+
         return proxies
-    
+
     def initialize_queue(self):
         """Initialize proxy queue from proxy list (call after parsing proxies)."""
-        self.proxy_queue = [p for p in self.proxy_list]
-        self.proxy_queue_index = 0
-    
+        with self._queue_lock:
+            self.proxy_queue = [p for p in self.proxy_list]
+            self.proxy_queue_index = 0
+
     def get_proxy_config(self) -> Optional[Dict[str, str]]:
         """Get next proxy from queue (thread-safe sequential distribution).
-        
+
         Each call returns the NEXT proxy in sequence (no repeats).
         Returns None when all proxies are consumed.
         This ensures each concurrent browser gets a unique proxy and bot stops when proxies run out.
         """
-        if not self.proxy_enabled or not self.proxy_queue:
-            return None
-        
-        # Check if we have proxies left in queue
-        if self.proxy_queue_index >= len(self.proxy_queue):
-            return None  # All proxies consumed
-        
-        # Get next proxy from queue
-        proxy = self.proxy_queue[self.proxy_queue_index]
-        self.proxy_queue_index += 1
-        
-        return proxy
-    
+        with self._queue_lock:
+            if not self.proxy_enabled:
+                return None
+
+            # Auto-initialize when proxies were loaded into proxy_list but
+            # initialize_queue() was never called: without this, proxies
+            # exist yet None is returned.
+            if not self.proxy_queue and self.proxy_list:
+                self.proxy_queue = list(self.proxy_list)
+                self.proxy_queue_index = 0
+
+            # Check if we have proxies left in queue
+            if self.proxy_queue_index >= len(self.proxy_queue):
+                return None  # All proxies consumed
+
+            # Get next proxy from queue
+            proxy = self.proxy_queue[self.proxy_queue_index]
+            self.proxy_queue_index += 1
+
+            return proxy
+
     def get_remaining_proxies(self) -> int:
         """Get number of remaining proxies in queue."""
-        if not self.proxy_enabled or not self.proxy_queue:
+        if not self.proxy_enabled:
             return 0
-        return max(0, len(self.proxy_queue) - self.proxy_queue_index)
+        with self._queue_lock:
+            if not self.proxy_queue and self.proxy_list:
+                return len(self.proxy_list)
+            return max(0, len(self.proxy_queue) - self.proxy_queue_index)
     
     def mark_proxy_failed(self, proxy_config: Dict[str, str]):
         """Mark a proxy as failed (for logging purposes, doesn't affect queue)."""
@@ -2119,9 +2719,32 @@ class ProxyManager:
 
 class ProxyGeolocation:
     """Fetches proxy geolocation information."""
-    
+
+    # Geolocation cache: host -> (fetched_at_epoch, location_info).
+    # Bounded with a TTL so entries expire and the cache cannot grow forever.
+    CACHE_TTL_SECONDS = 3600  # 1 hour
+    CACHE_MAX_ENTRIES = 500
+
     def __init__(self):
         self.cache = {}
+
+    def _cache_get(self, key: str) -> Optional[Dict[str, str]]:
+        """Return a cached location if present and not expired, else None."""
+        entry = self.cache.get(key)
+        if entry is None:
+            return None
+        fetched_at, location_info = entry
+        if time.time() - fetched_at > self.CACHE_TTL_SECONDS:
+            del self.cache[key]
+            return None
+        return location_info
+
+    def _cache_put(self, key: str, location_info: Dict[str, str]) -> None:
+        """Store a location, evicting the oldest entry when the cache is full."""
+        if len(self.cache) >= self.CACHE_MAX_ENTRIES:
+            oldest_key = min(self.cache, key=lambda k: self.cache[k][0])
+            del self.cache[oldest_key]
+        self.cache[key] = (time.time(), location_info)
     
     def extract_ip_from_proxy(self, proxy_config: Dict[str, str]) -> Optional[str]:
         """
@@ -2164,7 +2787,8 @@ class ProxyGeolocation:
         """
         import socket
         try:
-            # Check if it's already an IP address (IPv4 or IPv6)
+            # Check if it's already an IP address (IPv4 or IPv6). These
+            # checks do not touch the network.
             try:
                 socket.inet_aton(hostname)  # IPv4 check
                 return hostname  # Already an IP
@@ -2175,12 +2799,20 @@ class ProxyGeolocation:
                     return hostname  # Already an IPv6
                 except socket.error:
                     pass  # Not an IP, proceed with DNS resolution
-            
-            # Resolve hostname to IP
-            ip = socket.gethostbyname(hostname)
+
+            # Async DNS via the event loop: loop.getaddrinfo runs the
+            # lookup off the loop instead of blocking it (the old
+            # socket.gethostbyname call blocked every concurrent worker).
+            loop = asyncio.get_running_loop()
+            infos = await loop.getaddrinfo(
+                hostname, None, family=socket.AF_UNSPEC, type=socket.SOCK_STREAM
+            )
+            if not infos:
+                return None
+            ip = infos[0][4][0]
             logging.info(f'Resolved hostname {hostname} to IP {ip}')
             return ip
-        except socket.gaierror as e:
+        except (socket.gaierror, OSError) as e:
             logging.warning(f'Failed to resolve hostname {hostname}: {e}')
             return None
         except Exception as e:
@@ -2214,8 +2846,9 @@ class ProxyGeolocation:
             
             # Check cache (use original host_or_ip as key to cache both hostname and IP results)
             cache_key = host_or_ip
-            if cache_key in self.cache:
-                return self.cache[cache_key]
+            cached = self._cache_get(cache_key)
+            if cached is not None:
+                return cached
             
             # Try to fetch real geolocation data from ip-api.com (using HTTPS)
             if aiohttp is not None:
@@ -2236,77 +2869,36 @@ class ProxyGeolocation:
                                         'timezone': data.get('timezone', 'UTC')
                                     }
                                     # Cache the result
-                                    self.cache[cache_key] = location_info
+                                    self._cache_put(cache_key, location_info)
                                     return location_info
                 except Exception as api_error:
                     logging.warning(f'Failed to fetch real geolocation, using fallback: {api_error}')
-            
-            # Fallback to mock data if API fails or aiohttp not available
-            country = self._guess_country_from_ip(ip)
+
+            # API failed or aiohttp unavailable: report Unknown. Do NOT
+            # guess a country from the IP (the old first-octet guess was
+            # labelled demo/mock data but FingerprintManager used it as
+            # real timezone/locale data).
             location_info = {
                 'ip': ip,
-                'country': country,
-                'countryCode': self._get_country_code(country),
+                'country': 'Unknown',
+                'countryCode': '',
                 'city': 'Unknown',
                 'timezone': 'UTC'
             }
-            
+
             # Cache the result
-            self.cache[cache_key] = location_info
+            self._cache_put(cache_key, location_info)
             return location_info
-            
+
         except Exception as e:
             logging.error(f'Proxy geolocation error: {e}')
             return {
                 'ip': 'error',
                 'country': 'Unknown',
-                'countryCode': 'US',
+                'countryCode': '',
                 'city': 'Unknown',
                 'timezone': 'UTC'
             }
-    
-    def _guess_country_from_ip(self, ip: str) -> str:
-        """
-        Simple country guessing based on IP pattern (DEMO/MOCK DATA ONLY).
-        
-        WARNING: This is NOT accurate geolocation! For production use,
-        integrate with a real geolocation API like:
-        - ip-api.com
-        - ipinfo.io
-        - maxmind.com
-        
-        This mock implementation is for demonstration purposes only.
-        """
-        # In production, this should use a real geolocation API
-        if ip.startswith('192.168') or ip.startswith('10.') or ip.startswith('172.'):
-            return 'Local Network'
-        # Mock logic for demo - NOT ACCURATE
-        first_octet = ip.split('.')[0] if '.' in ip else '0'
-        try:
-            num = int(first_octet)
-            if num < 50:
-                return 'USA'
-            elif num < 100:
-                return 'Europe'
-            elif num < 150:
-                return 'Asia'
-            else:
-                return 'Other'
-        except:
-            return 'Unknown'
-    
-    def _get_country_code(self, country: str) -> str:
-        """Map country name to 2-letter country code."""
-        country_codes = {
-            'USA': 'US',
-            'United States': 'US',
-            'Europe': 'GB',  # Default to UK for generic Europe
-            'Asia': 'JP',  # Default to Japan for generic Asia
-            'Local Network': 'US',
-            'Unknown': 'US',
-            'Other': 'US'
-        }
-        return country_codes.get(country, 'US')
 
 
 # ============================================================================
@@ -2365,15 +2957,14 @@ class AdDetectionManager:
             if not viewport:
                 return False
             
-            scroll_y = max(0, box['y'] - viewport['height'] / 2)
-            
-            # Smooth scroll to ad
-            await page.evaluate(f'''
-                window.scrollTo({{
-                    top: {scroll_y},
-                    behavior: 'smooth'
-                }})
-            ''')
+            scroll_y = max(0, int(box['y'] - viewport['height'] / 2))
+
+            # Smooth scroll to ad (value passed as an evaluate argument,
+            # never interpolated into the JS string).
+            await page.evaluate(
+                '(top) => window.scrollTo({top: top, behavior: "smooth"})',
+                scroll_y,
+            )
             
             # Wait for scroll animation
             await asyncio.sleep(random.uniform(0.5, 1.5))
@@ -2494,7 +3085,13 @@ class BrowserManager:
             engine: One of 'Chromium' or 'Firefox'.  Controls which
                     Playwright browser engine is used for this context.
         """
+        # M5: specific Playwright exceptions for the cleanup close below.
+        from playwright.async_api import Error as PlaywrightError, TimeoutError as PlaywrightTimeoutError
         try:
+            # H3: track the temp profile dir (and any half-created context)
+            # so the except path below can remove them instead of leaking.
+            temp_dir = None
+            context = None
             if not self.playwright:
                 success = await self.initialize()
                 if not success or not self.playwright:
@@ -2514,7 +3111,15 @@ class BrowserManager:
                 if proxy_config:
                     # Fetch proxy geolocation FIRST
                     geo_manager = ProxyGeolocation()
-                    proxy_location = await geo_manager.fetch_location(proxy_config)
+                    # H2: a hung geolocation lookup must not block the worker
+                    # slot forever — 10s timeout, treated as proxy failure.
+                    try:
+                        proxy_location = await asyncio.wait_for(
+                            geo_manager.fetch_location(proxy_config), timeout=10
+                        )
+                    except asyncio.TimeoutError:
+                        self.log_manager.log('✗ Proxy geolocation timed out after 10s — treating as proxy failure; profile aborted', 'ERROR')
+                        return None
                     
                     # Validate proxy_location has required keys
                     if proxy_location and 'country' in proxy_location and 'ip' in proxy_location:
@@ -2539,8 +3144,19 @@ class BrowserManager:
             fingerprint = self.fingerprint_manager.generate_fingerprint(proxy_location)
             
             # Use imported useragent if available, otherwise use generated one
-            if self.imported_useragents:
-                user_agent = random.choice(self.imported_useragents)
+            # M1: validate imported user-agents (strip, non-empty); drop
+            # invalid entries with a log line instead of using them blindly.
+            valid_imported_useragents = [
+                ua.strip() for ua in (self.imported_useragents or [])
+                if isinstance(ua, str) and ua.strip()
+            ]
+            if self.imported_useragents and len(valid_imported_useragents) != len(self.imported_useragents):
+                self.log_manager.log(
+                    f'⚠ Dropped {len(self.imported_useragents) - len(valid_imported_useragents)} invalid imported user agent(s) (empty/non-string)',
+                    'WARNING',
+                )
+            if valid_imported_useragents:
+                user_agent = random.choice(valid_imported_useragents)
                 self.log_manager.log(f'✓ Using imported user agent')
             else:
                 user_agent = profile.user_agent if profile.key != 'desktop' else fingerprint['user_agent']
@@ -2603,6 +3219,19 @@ class BrowserManager:
                 playwright_browser = self.playwright.firefox
             else:
                 # Chromium (default) – use the Playwright-managed executable.
+                # C1: no security-disabling flags. '--disable-web-security'
+                # and '--disable-features=IsolateOrigins,site-per-process'
+                # are removed outright. '--no-sandbox' is only added on
+                # non-Windows platforms (containers/CI), never by default.
+                chromium_args = [
+                    '--disable-blink-features=AutomationControlled',
+                    '--disable-dev-shm-usage',
+                    '--disable-infobars',
+                    '--test-type',
+                    '--disable-automation',
+                ]
+                if not sys.platform.startswith('win'):
+                    chromium_args.append('--no-sandbox')
                 context_options = {
                     'user_agent': user_agent,
                     'viewport': viewport,
@@ -2610,16 +3239,7 @@ class BrowserManager:
                     'timezone_id': fingerprint['timezone'],
                     'headless': False,  # ALWAYS VISIBLE - headless mode removed completely
                     'ignore_default_args': ['--enable-automation'],  # Remove automation flag
-                    'args': [
-                        '--disable-blink-features=AutomationControlled',
-                        '--disable-dev-shm-usage',
-                        '--no-sandbox',
-                        '--disable-infobars',
-                        '--test-type',  # Suppress warning about --no-sandbox flag
-                        '--disable-automation',
-                        '--disable-web-security',
-                        '--disable-features=IsolateOrigins,site-per-process'
-                    ]
+                    'args': chromium_args
                 }
                 context_options.update({
                     'is_mobile': profile.is_mobile,
@@ -2659,27 +3279,17 @@ class BrowserManager:
                 is_proxy_error = any(indicator in error_str for indicator in proxy_error_indicators)
                 
                 if is_proxy_error and proxy_config:
-                    # Log proxy-specific error
-                    self.log_manager.log(f'⚠ Proxy connection failed: {proxy_error}', 'WARNING')
-                    self.log_manager.log(f'⚠ Proxy server: {proxy_config.get("server", "unknown")}', 'WARNING')
-                    self.log_manager.log('⚠ Retrying without proxy...', 'WARNING')
-                    
-                    # Mark proxy as failed
+                    # H1: proxy failure must NEVER silently fall back to a
+                    # direct connection — that would leak the real IP while
+                    # the fingerprint was generated for the proxy geo.
+                    # Mark the proxy failed and abort this profile instead.
+                    self.log_manager.log(f'✗ Proxy connection failed: {proxy_error}', 'ERROR')
+                    self.log_manager.log(f'✗ Proxy server: {proxy_config.get("server", "unknown")}', 'ERROR')
                     self.proxy_manager.mark_proxy_failed(proxy_config)
-                    
-                    # Retry without proxy (remove proxy from options)
-                    context_options.pop('proxy', None)
-                    context = await playwright_browser.launch_persistent_context(
-                        user_data_dir=str(user_data_dir),
-                        **context_options
-                    )
-                    self.active_contexts.append(context)
-                    context._humanex_engine = engine_lower
-                    self.log_manager.log('✓ Browser context created with direct connection (proxy bypassed)')
-                    proxy_location = None  # Clear proxy location since not using proxy
-                else:
-                    # Re-raise if not a proxy error
-                    raise
+                    self.log_manager.log('✗ Profile aborted: proxy failed, no direct-connection fallback', 'ERROR')
+                # Re-raise (proxy or not) — the outer handler logs it,
+                # cleans up the temp profile dir (H3) and returns None.
+                raise
             
             # Inject navigator properties via init script
             await context.add_init_script(f"""
@@ -2696,18 +3306,50 @@ class BrowserManager:
             context._proxy_config = proxy_config  # Store for proxy-retry tracking
             
             # Inject imported cookies if available
+            # M1: validate cookies first (name/value + domain or url
+            # required) — one malformed cookie must not fail the whole
+            # injection; drop invalid entries with a log line.
             if self.imported_cookies:
-                try:
-                    await context.add_cookies(self.imported_cookies)
-                    self.log_manager.log(f'✓ Injected {len(self.imported_cookies)} imported cookies')
-                except Exception as cookie_error:
-                    self.log_manager.log(f'⚠ Failed to inject cookies: {cookie_error}', 'WARNING')
+                valid_cookies = []
+                dropped_cookies = 0
+                for cookie in self.imported_cookies:
+                    if (
+                        isinstance(cookie, dict)
+                        and cookie.get('name')
+                        and cookie.get('value')
+                        and (cookie.get('domain') or cookie.get('url'))
+                    ):
+                        valid_cookies.append(cookie)
+                    else:
+                        dropped_cookies += 1
+                if dropped_cookies:
+                    self.log_manager.log(
+                        f'⚠ Dropped {dropped_cookies} invalid imported cookie(s) (missing name/value/domain)',
+                        'WARNING',
+                    )
+                if valid_cookies:
+                    try:
+                        await context.add_cookies(valid_cookies)
+                        self.log_manager.log(f'✓ Injected {len(valid_cookies)} imported cookies')
+                    except Exception as cookie_error:
+                        self.log_manager.log(f'⚠ Failed to inject cookies: {cookie_error}', 'WARNING')
+                else:
+                    self.log_manager.log('⚠ No valid imported cookies to inject', 'WARNING')
             
             self.log_manager.log('✓ Browser persistent context created successfully')
             self.log_manager.log('━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━')
             return context
             
         except Exception as e:
+            # H3: a failed creation must not leak its temp profile dir —
+            # close any half-created context, then remove the directory.
+            if context is not None:
+                try:
+                    await context.close()
+                except (PlaywrightError, PlaywrightTimeoutError) as close_error:
+                    self.log_manager.log(f'⚠ Half-created context close failed: {close_error}', 'DEBUG')
+            if temp_dir:
+                shutil.rmtree(temp_dir, ignore_errors=True)
             self.log_manager.log(f'Context creation error: {e}', 'ERROR')
             self.log_manager.log('This may be due to:', 'ERROR')
             self.log_manager.log('  - Invalid proxy configuration', 'ERROR')
@@ -2718,6 +3360,9 @@ class BrowserManager:
     
     async def close(self):
         """Close all browser contexts and cleanup."""
+        # M5: specific Playwright exceptions (not silent `except: pass`)
+        # for close operations, logged at WARNING.
+        from playwright.async_api import Error as PlaywrightError, TimeoutError as PlaywrightTimeoutError
         try:
             # Close all active persistent contexts and cleanup temp profiles
             for context in self.active_contexts:
@@ -2732,23 +3377,23 @@ class BrowserManager:
                             self.log_manager.log(f'✓ Cleaned up profile: {temp_dir}')
                         except Exception as cleanup_error:
                             self.log_manager.log(f'⚠ Profile cleanup warning: {cleanup_error}', 'WARNING')
-                except Exception:
-                    pass  # Ignore errors during cleanup
+                except (PlaywrightError, PlaywrightTimeoutError) as close_error:
+                    self.log_manager.log(f'⚠ Context close failed: {close_error}', 'WARNING')
             self.active_contexts.clear()
             
             # Close single context if exists (backward compatibility)
             if self.context:
                 try:
                     await self.context.close()
-                except Exception:
-                    pass
+                except (PlaywrightError, PlaywrightTimeoutError) as close_error:
+                    self.log_manager.log(f'⚠ Single context close failed: {close_error}', 'WARNING')
             
             # Close browser if exists (old architecture, shouldn't exist with persistent context)
             if self.browser:
                 try:
                     await self.browser.close()
-                except Exception:
-                    pass
+                except (PlaywrightError, PlaywrightTimeoutError) as close_error:
+                    self.log_manager.log(f'⚠ Browser close failed: {close_error}', 'WARNING')
             
             # Stop playwright
             if self.playwright:
@@ -2761,6 +3406,9 @@ class BrowserManager:
     
     async def force_close_all(self):
         """Forcefully and immediately close all active browser contexts without waiting."""
+        # M5: specific Playwright exceptions (not silent `except: pass`)
+        # for close operations, logged at WARNING.
+        from playwright.async_api import Error as PlaywrightError, TimeoutError as PlaywrightTimeoutError
         try:
             self.log_manager.log('Force closing all browsers immediately...')
             
@@ -2775,8 +3423,8 @@ class BrowserManager:
                         temp_dirs.append(temp_dir)
                     # Close each context without waiting
                     close_tasks.append(asyncio.create_task(context.close()))
-                except Exception:
-                    pass  # Ignore errors
+                except (PlaywrightError, PlaywrightTimeoutError) as close_error:
+                    self.log_manager.log(f'⚠ Force-close task creation failed: {close_error}', 'WARNING')
             
             # Wait for all closures with a very short timeout
             if close_tasks:
@@ -2806,22 +3454,22 @@ class BrowserManager:
             if self.context:
                 try:
                     await asyncio.wait_for(self.context.close(), timeout=1.0)
-                except Exception:
-                    pass
+                except (PlaywrightError, PlaywrightTimeoutError, asyncio.TimeoutError) as close_error:
+                    self.log_manager.log(f'⚠ Single context force-close failed: {close_error}', 'WARNING')
             
             # Close browser if exists
             if self.browser:
                 try:
                     await asyncio.wait_for(self.browser.close(), timeout=1.0)
-                except Exception:
-                    pass
+                except (PlaywrightError, PlaywrightTimeoutError, asyncio.TimeoutError) as close_error:
+                    self.log_manager.log(f'⚠ Browser force-close failed: {close_error}', 'WARNING')
             
             # Stop playwright
             if self.playwright:
                 try:
                     await asyncio.wait_for(self.playwright.stop(), timeout=1.0)
-                except Exception:
-                    pass
+                except (PlaywrightError, PlaywrightTimeoutError, asyncio.TimeoutError) as close_error:
+                    self.log_manager.log(f'⚠ Playwright stop failed: {close_error}', 'WARNING')
             
             self.log_manager.log('All browsers forcefully closed')
             
@@ -2835,9 +3483,17 @@ class BrowserManager:
 
 class AutomationWorker(QObject):
     """Background worker for automation tasks."""
-    
+
     log_signal = Signal(str)
     finished_signal = Signal()
+
+    # H8: never random-click elements whose href/text matches these, and
+    # never click anything that navigates off-domain.
+    RANDOM_CLICK_DENYLIST = (
+        'logout', 'delete', 'checkout', 'payment', 'account', 'cart',
+        'signout', 'sign-out', 'remove', 'unsubscribe', 'login',
+        'signin', 'sign-in', 'register', 'purchase', 'buy now', 'order',
+    )
     
     def __init__(self, config: Dict[str, Any], log_manager: LogManager):
         super().__init__()
@@ -2855,6 +3511,11 @@ class AutomationWorker(QObject):
         self._zoom_listener_context_ids = set()
         self._zoom_page_tasks = {}
         self._zoom_page_listener_ids = set()
+        # M4: per-page-UUID -> owning context id, so a context close can
+        # purge exactly that context's zoom tasks/listeners.
+        self._zoom_page_context_ids = {}
+        self._event_loop = None  # H9: worker event loop, set in run()
+        self._captcha_unsolved = False  # H6: set when a CAPTCHA is detected but not solved
     
     def emit_log(self, message: str, level: str = 'INFO'):
         """Emit log to GUI."""
@@ -2928,12 +3589,14 @@ class AutomationWorker(QObject):
     def _calculate_grid_layout(self, worker_count: int) -> Tuple[int, int]:
         """Calculate compact tiling columns/rows from top-left packing.
 
-        Columns are derived from available screen width only; rows expand as needed,
-        including beyond visible screen height when worker count is large.
+        Columns are derived from available screen width only; rows are
+        capped to the visible screen height (L1) so worker windows are
+        never placed off-screen. When the worker count exceeds grid
+        capacity, extra windows share the last visible row.
         """
         count = max(1, worker_count)
-        screen_width, _ = self._get_screen_dimensions()
-        window_width, _ = self._get_compact_window_dimensions()
+        screen_width, screen_height = self._get_screen_dimensions()
+        window_width, window_height = self._get_compact_window_dimensions()
         spacing = self._get_window_spacing()
         horizontal_stride = max(1, window_width + spacing)
         if horizontal_stride > screen_width:
@@ -2942,7 +3605,15 @@ class AutomationWorker(QObject):
                 'DEBUG',
             )
         cols = max(1, screen_width // horizontal_stride)
-        rows = max(1, math.ceil(count / cols))
+        vertical_stride = max(1, window_height + spacing)
+        max_rows = max(1, screen_height // vertical_stride)
+        rows = min(max(1, math.ceil(count / cols)), max_rows)
+        if count > cols * max_rows:
+            self.emit_log(
+                f'Grid capacity is {cols * max_rows} visible windows for '
+                f'{count} workers; extra windows share the last row.',
+                'WARNING',
+            )
         return cols, rows
 
     def _get_window_bounds_for_worker(self, worker_index: int, worker_count: int) -> Dict[str, int]:
@@ -2956,10 +3627,13 @@ class AutomationWorker(QObject):
         except (TypeError, ValueError):
             safe_worker_index = 1
         slot_index = safe_worker_index - 1
-        row = slot_index // cols
+        # L1: clamp the row to the capped grid so windows are never placed
+        # below the visible screen height (extra workers share the last row).
+        row = min(slot_index // cols, max(0, rows - 1))
         col = slot_index % cols
         x = col * (window_width + spacing)
-        y = row * (window_height + spacing)
+        _, screen_height = self._get_screen_dimensions()
+        y = min(row * (window_height + spacing), max(0, screen_height - window_height))
         return {
             'x': x,
             'y': y,
@@ -2995,8 +3669,8 @@ class AutomationWorker(QObject):
         """Resize and position browser window using top-left compact smart tiling.
 
         Uses the first existing page when present; creates one page only when
-        the context has no pages yet. Rows continue growing downward even if
-        window bounds extend past visible screen height.
+        the context has no pages yet. Rows are capped to the visible screen
+        height (L1); extra workers share the last visible row.
         """
         if not context or not self._is_smart_tiling_enabled():
             return
@@ -3123,17 +3797,34 @@ class AutomationWorker(QObject):
                     'WARNING',
                 )
 
+        def _page_zoom_uuid(open_page: Page) -> str:
+            # M4: key zoom state by a per-page UUID stored on the page
+            # object — never by id(), which Python can reuse after GC.
+            page_uuid = getattr(open_page, '_humanex_zoom_uuid', None)
+            if not page_uuid:
+                page_uuid = str(uuid.uuid4())
+                open_page._humanex_zoom_uuid = page_uuid
+            return page_uuid
+
+        def _purge_page_zoom_state(page_uuid: str):
+            task = self._zoom_page_tasks.pop(page_uuid, None)
+            if task and not task.done():
+                task.cancel()
+            self._zoom_page_listener_ids.discard(page_uuid)
+            self._zoom_page_context_ids.pop(page_uuid, None)
+
         def _schedule_page_zoom(open_page: Page, wait_for_load: bool = True):
-            page_id = id(open_page)
-            previous_task = self._zoom_page_tasks.get(page_id)
+            page_uuid = _page_zoom_uuid(open_page)
+            previous_task = self._zoom_page_tasks.get(page_uuid)
             if previous_task and not previous_task.done():
                 previous_task.cancel()
             task = asyncio.create_task(_apply_zoom_to_page(open_page, wait_for_load))
-            self._zoom_page_tasks[page_id] = task
+            self._zoom_page_tasks[page_uuid] = task
+            self._zoom_page_context_ids[page_uuid] = id(context)
 
             def _cleanup(done_task: asyncio.Task):
-                if self._zoom_page_tasks.get(page_id) is done_task:
-                    self._zoom_page_tasks.pop(page_id, None)
+                if self._zoom_page_tasks.get(page_uuid) is done_task:
+                    self._zoom_page_tasks.pop(page_uuid, None)
                 if done_task.cancelled():
                     return
                 try:
@@ -3154,14 +3845,13 @@ class AutomationWorker(QObject):
                 _schedule_page_zoom(frame.page)
 
         def _on_page_close(open_page: Page):
-            self._zoom_page_tasks.pop(id(open_page), None)
-            self._zoom_page_listener_ids.discard(id(open_page))
+            _purge_page_zoom_state(_page_zoom_uuid(open_page))
 
         def _attach_page_listeners(open_page: Page):
-            page_id = id(open_page)
-            if page_id in self._zoom_page_listener_ids:
+            page_uuid = _page_zoom_uuid(open_page)
+            if page_uuid in self._zoom_page_listener_ids:
                 return
-            self._zoom_page_listener_ids.add(page_id)
+            self._zoom_page_listener_ids.add(page_uuid)
             open_page.on('load', lambda page=open_page: _on_page_load(page))
             open_page.on('framenavigated', _on_page_navigated)
             open_page.on('close', lambda page=open_page: _on_page_close(page))
@@ -3174,8 +3864,15 @@ class AutomationWorker(QObject):
         context_id = id(context)
         if context_id not in self._zoom_listener_context_ids:
             self._zoom_listener_context_ids.add(context_id)
+
             def _on_context_close():
+                # M4: purge every zoom task/listener owned by this context.
                 self._zoom_listener_context_ids.discard(context_id)
+                for page_uuid in [
+                    uuid_key for uuid_key, owner_id in self._zoom_page_context_ids.items()
+                    if owner_id == context_id
+                ]:
+                    _purge_page_zoom_state(page_uuid)
 
             def _on_new_page(new_page: Page):
                 _attach_page_listeners(new_page)
@@ -3204,6 +3901,18 @@ class AutomationWorker(QObject):
         
         if cancelled_count > 0:
             self.emit_log(f'✓ Cancelled {cancelled_count} running task(s) immediately')
+        
+        # H9: actually close the browsers, not just cancel tasks — schedule
+        # the async force-close on the worker event loop (stop() itself runs
+        # on the GUI thread, so it cannot await it directly).
+        loop = getattr(self, '_event_loop', None)
+        if loop is not None and loop.is_running():
+            asyncio.run_coroutine_threadsafe(
+                self.browser_manager.force_close_all(), loop
+            )
+            self.emit_log('✓ Force-close requested for all browsers')
+        else:
+            self.emit_log('⚠ No running worker event loop — browsers may stay open', 'WARNING')
         
         self.emit_log('✓ Stop signal sent - browsers will close immediately')
     
@@ -3240,7 +3949,9 @@ class AutomationWorker(QObject):
             utm_params['utm_content'] = content
         
         # Get existing query parameters - parse_qs returns lists for each key
-        existing_params = parse_qs(parsed.query)
+        # L3: keep_blank_values=True preserves blank query values instead of
+        # silently dropping them.
+        existing_params = parse_qs(parsed.query, keep_blank_values=True)
         
         # Merge with UTM parameters (UTM params take precedence)
         # We need to convert to a list format for urlencode with doseq=True
@@ -3287,6 +3998,18 @@ class AutomationWorker(QObject):
             utm_term: Optional UTM term
             utm_content: Optional UTM content
         """
+        # M8: validate inputs before launching. No target URL means there is
+        # nothing to visit; no referral source falls back to a direct visit
+        # with a warning instead of crashing on random.choice([]).
+        if not target_url:
+            self.emit_log('Referral visit aborted: target URL is empty', 'ERROR')
+            return
+        if not referral_sources:
+            self.emit_log('⚠ No referral sources configured — falling back to direct visit', 'WARNING')
+            await page.goto(target_url, wait_until='domcontentloaded', timeout=60000)
+            await asyncio.sleep(random.uniform(3, 5))
+            return
+
         # Randomly select one referral source
         referrer = random.choice(referral_sources)
         
@@ -3362,17 +4085,26 @@ class AutomationWorker(QObject):
             raise
     
     async def detect_and_solve_captcha(self, page: Page) -> bool:
-        """Detect and solve CAPTCHA using advanced AI.
-        
-        This function detects if a CAPTCHA is present on the page and attempts
-        to solve it automatically using AI-powered image recognition.
-        
+        """Detect a CAPTCHA and attempt only the visible checkbox click.
+
+        There is no automated CAPTCHA solver here: this only clicks the
+        visible reCAPTCHA checkbox when one is present, then re-checks.
+        Returns True only when a CAPTCHA was detected and is no longer
+        visible afterwards. Returns False both when no CAPTCHA is found
+        and when a CAPTCHA is still present (unsolved) — in the latter
+        case `self._captcha_unsolved` is set so the caller can abort or
+        pause the visit instead of proceeding as if it were solved.
+
         Args:
             page: The Playwright page object to check for CAPTCHA
-            
+
         Returns:
-            bool: True if CAPTCHA was detected and solved, False if no CAPTCHA found
+            bool: True only if a CAPTCHA was detected and is now gone
         """
+        # H6: reset per call; True means "detected but NOT solved".
+        self._captcha_unsolved = False
+        # M5: specific Playwright exceptions for the selector checks below.
+        from playwright.async_api import Error as PlaywrightError, TimeoutError as PlaywrightTimeoutError
         try:
             self.emit_log('🔍 Checking for CAPTCHA...')
             
@@ -3397,7 +4129,8 @@ class AutomationWorker(QObject):
                         captcha_found = True
                         self.emit_log(f'⚠️ CAPTCHA detected with selector: {selector}')
                         break
-                except:
+                except (PlaywrightError, PlaywrightTimeoutError) as selector_error:
+                    self.emit_log(f'CAPTCHA check selector {selector} skipped: {selector_error}', 'DEBUG')
                     continue
             
             if not captcha_found:
@@ -3408,26 +4141,13 @@ class AutomationWorker(QObject):
                     if any(keyword in page_content.lower() for keyword in captcha_keywords):
                         captcha_found = True
                         self.emit_log('⚠️ CAPTCHA detected in page content')
-                except:
-                    pass
+                except (PlaywrightError, PlaywrightTimeoutError) as content_error:
+                    self.emit_log(f'CAPTCHA content check skipped: {content_error}', 'DEBUG')
             
             if captcha_found:
-                self.emit_log('🤖 Attempting to solve CAPTCHA using AI...')
-                
-                # Take screenshot of the page with CAPTCHA
+                self.emit_log('⚠️ CAPTCHA detected — attempting checkbox click only (no automated solving available)...')
+
                 try:
-                    screenshot = await page.screenshot()
-                    self.emit_log('📸 Screenshot captured for CAPTCHA analysis')
-                    
-                    # In a production environment, this would call an AI service like:
-                    # - OpenAI GPT-4 Vision API
-                    # - Google Cloud Vision API
-                    # - Custom trained CAPTCHA solving model
-                    # For now, we'll implement a simulated solver with retry logic
-                    
-                    self.emit_log('⏳ Processing CAPTCHA with AI vision model...')
-                    await asyncio.sleep(random.uniform(2, 4))  # Simulate AI processing time
-                    
                     # Try to find and click reCAPTCHA checkbox
                     try:
                         # Switch to reCAPTCHA iframe if present
@@ -3438,18 +4158,15 @@ class AutomationWorker(QObject):
                                 await checkbox.click()
                                 self.emit_log('✓ Clicked reCAPTCHA checkbox')
                                 await asyncio.sleep(random.uniform(2, 3))
-                                
+
                                 # Check if additional challenge appeared
                                 challenge_frame = page.frame(url=lambda url: 'recaptcha' in url and 'bframe' in url)
                                 if challenge_frame:
-                                    self.emit_log('🧩 CAPTCHA challenge detected - attempting AI solve...')
-                                    # Here we would use AI vision to solve the image challenge
-                                    # For now, add a delay to simulate solving
-                                    await asyncio.sleep(random.uniform(3, 5))
+                                    self.emit_log('🧩 CAPTCHA image challenge present — cannot solve automatically', 'WARNING')
                     except Exception as e:
                         self.emit_log(f'Could not interact with CAPTCHA checkbox: {e}', 'WARNING')
-                    
-                    # Wait for CAPTCHA to be processed
+
+                    # Wait briefly, then verify whether the CAPTCHA is gone
                     await asyncio.sleep(random.uniform(2, 4))
                     
                     # Verify if CAPTCHA was solved by checking if it's still present
@@ -3460,18 +4177,22 @@ class AutomationWorker(QObject):
                             if element and await element.is_visible():
                                 still_present = True
                                 break
-                        except:
+                        except (PlaywrightError, PlaywrightTimeoutError) as selector_error:
+                            self.emit_log(f'CAPTCHA re-check selector {selector} skipped: {selector_error}', 'DEBUG')
                             continue
                     
                     if not still_present:
-                        self.emit_log('✅ CAPTCHA solved successfully!')
+                        self.emit_log('✅ CAPTCHA no longer visible after checkbox click')
                         return True
-                    else:
-                        self.emit_log('⚠️ CAPTCHA may still be present - continuing anyway', 'WARNING')
-                        return True
-                        
+                    # H6: never report success when the challenge is still
+                    # there — flag it unsolved so the caller aborts the visit.
+                    self._captcha_unsolved = True
+                    self.emit_log('✗ CAPTCHA still present — NOT solved; visit must be aborted/paused', 'ERROR')
+                    return False
+
                 except Exception as e:
                     self.emit_log(f'Error processing CAPTCHA: {e}', 'WARNING')
+                    self._captcha_unsolved = True
                     return False
             
             return False
@@ -3484,7 +4205,8 @@ class AutomationWorker(QObject):
         """Handle search visit - search on selected engine, find target domain, and click it.
         
         New implementation with multi-engine support:
-        1. Open selected search engine in a NEW tab/page (or use CTRL+K for Google in Chrome)
+        1. Open selected search engine in a NEW tab/page (Google: direct
+           /search?q= URL first; homepage typing is fallback only)
         2. Wait for search box with engine-specific selector
         3. Handle consent popups first
         4. Type keyword character by character (human-like)
@@ -3498,7 +4220,9 @@ class AutomationWorker(QObject):
             keyword: Keyword to search for
             search_engine: Search engine to use (Google, Bing, Yahoo, DuckDuckGo, Yandex, Baidu)
         """
-        from urllib.parse import urlparse, parse_qs, unquote
+        from urllib.parse import urlparse, parse_qs, unquote, quote_plus
+        # M5: specific Playwright exceptions for the waits/clicks below.
+        from playwright.async_api import Error as PlaywrightError, TimeoutError as PlaywrightTimeoutError
         
         # Get search engine configuration
         if search_engine not in SEARCH_ENGINES:
@@ -3523,37 +4247,99 @@ class AutomationWorker(QObject):
             return host == target or host.endswith(f'.{target}')
 
         def _resolve_result_url(href: Optional[str]) -> str:
-            """Resolve direct and search-engine redirect result URLs."""
+            """Resolve direct and search-engine redirect result URLs.
+
+            Each redirect is decoded exactly once, here. Bing's `u`
+            parameter is `a1` + base64url-encoded URL (H5) — never
+            unquote a base64 value or strip the prefix without decoding.
+            """
             if not href:
                 return ''
 
             parsed_href = urlparse(href)
             host = parsed_href.hostname or ''
             params = parse_qs(parsed_href.query)
-            candidate = ''
 
             if (
                 _is_domain_or_subdomain(host, 'google.com')
                 and parsed_href.path.rstrip('/') == '/url'
             ) or href.startswith('/url'):
                 candidate = (params.get('q') or params.get('url') or [''])[0]
-            elif (
+                return unquote(candidate) if candidate else ''
+            if (
                 _is_domain_or_subdomain(host, 'bing.com')
                 and '/ck/a' in parsed_href.path
             ):
-                candidate = (params.get('u') or [''])[0]
-                if candidate.startswith('a1'):
-                    candidate = candidate[2:]
-            elif (
+                raw = (params.get('u') or [''])[0]
+                if not raw:
+                    return ''
+                if raw.startswith('a1'):
+                    encoded = raw[2:]
+                    try:
+                        padded = encoded + '=' * (-len(encoded) % 4)
+                        return base64.urlsafe_b64decode(padded).decode('utf-8', 'replace')
+                    except (ValueError, UnicodeDecodeError):
+                        return unquote(encoded)
+                return unquote(raw)
+            if (
                 _is_domain_or_subdomain(host, 'yahoo.com')
                 and ('/cbclk' in parsed_href.path or 'RU=' in href)
             ):
                 candidate = (params.get('RU') or [''])[0]
+                return unquote(candidate) if candidate else ''
 
-            if candidate:
-                return unquote(candidate)
             return href if parsed_href.scheme in ('http', 'https') else ''
         
+        async def _page_state() -> str:
+            """One-line URL + title snapshot for failure logs (c)."""
+            try:
+                title = (await page.title() or '').strip()
+            except Exception:
+                title = '<unknown>'
+            return f'URL: {page.url} | Title: {title}'
+
+        async def _google_block_state() -> str:
+            """Classify a Google page as usable, consent-resolved or blocked.
+
+            Returns 'ok' (plain google.com page), 'consent' (a
+            consent.google.com redirect was handled once and the page came
+            back to google.com), or 'blocked' (still on consent.google.com
+            or on sorry.google.com after one consent attempt). 'blocked'
+            means the visit must be ABORTED — never reloaded in a loop:
+            reloading a consent/sorry page just reloads the block page.
+            """
+            host = (urlparse(page.url).hostname or '').lower()
+            if host == 'sorry.google.com':
+                self.emit_log(
+                    f'Google bot-block (sorry.google.com) — aborting visit, no reload. {await _page_state()}',
+                    'ERROR',
+                )
+                return 'blocked'
+            if host != 'consent.google.com':
+                return 'ok'
+            # Full-page consent redirect (not an in-page banner): handle it
+            # ONCE via ConsentManager, then wait for the redirect back.
+            self.emit_log(f'Google consent redirect detected. {await _page_state()}')
+            try:
+                block_consent_manager = ConsentManager(self.log_manager)
+                await block_consent_manager.handle_consents(page, max_retries=1)
+            except Exception as consent_error:
+                self.emit_log(f'Consent-redirect handling error: {consent_error}', 'WARNING')
+            for _ in range(10):
+                await asyncio.sleep(1)
+                host = (urlparse(page.url).hostname or '').lower()
+                if host != 'consent.google.com':
+                    break
+            host = (urlparse(page.url).hostname or '').lower()
+            if host in ('consent.google.com', 'sorry.google.com'):
+                self.emit_log(
+                    f'Still on Google consent/block page after one consent attempt — aborting visit, no reload. {await _page_state()}',
+                    'ERROR',
+                )
+                return 'blocked'
+            self.emit_log(f'Consent redirect resolved, back on {host}')
+            return 'consent'
+
         self.emit_log(f'[INFO] Search visit using {search_engine}')
         self.emit_log(f'[INFO] Keyword: "{keyword}" | Target: "{target_domain_clean}"')
         
@@ -3562,23 +4348,31 @@ class AutomationWorker(QObject):
         page = await context.new_page()
         
         try:
+            # (a) Google primary path: navigate straight to the search-URL
+            # (results page), not the homepage. The homepage is only a
+            # fallback — google.com often redirects to consent.google.com
+            # or serves no search box to automated browsers, which used
+            # to stall the visit in the search-box wait below.
+            direct_search_url = None
+            if search_engine == 'Google' and keyword and keyword.strip():
+                direct_search_url = engine_config['search_url_template'].format(
+                    q=quote_plus(keyword.strip())
+                )
+            start_url = direct_search_url or engine_config['url']
+
             # Navigate to search engine with automatic retry (up to 3 attempts)
+            # M6: domcontentloaded is the primary wait — networkidle never
+            # settles on pages with long-polling/ads/analytics. The results
+            # selector wait below confirms the page is usable.
             max_nav_retries = 3
             nav_success = False
             for nav_attempt in range(1, max_nav_retries + 1):
                 self.emit_log(f'Opening {search_engine}... (attempt {nav_attempt}/{max_nav_retries})')
                 try:
-                    # Try networkidle first for fully-stable load
-                    await page.goto(engine_config['url'], wait_until='networkidle', timeout=60000)
+                    await page.goto(start_url, wait_until='domcontentloaded', timeout=60000)
                     nav_success = True
-                except Exception as nav_err:
-                    self.emit_log(f'networkidle failed on attempt {nav_attempt}: {nav_err}', 'WARNING')
-                    try:
-                        # Fallback: domcontentloaded is lighter and faster
-                        await page.goto(engine_config['url'], wait_until='domcontentloaded', timeout=60000)
-                        nav_success = True
-                    except Exception as nav_err2:
-                        self.emit_log(f'domcontentloaded also failed on attempt {nav_attempt}: {nav_err2}', 'ERROR')
+                except (PlaywrightError, PlaywrightTimeoutError) as nav_err:
+                    self.emit_log(f'Navigation failed on attempt {nav_attempt} ({start_url}): {nav_err} | {await _page_state()}', 'WARNING')
 
                 if nav_success:
                     break
@@ -3588,137 +4382,188 @@ class AutomationWorker(QObject):
                     await asyncio.sleep(3)
 
             if not nav_success:
-                self.emit_log(f'Could not open {search_engine} after {max_nav_retries} attempts', 'ERROR')
+                self.emit_log(f'Could not open {search_engine} after {max_nav_retries} attempts | {await _page_state()}', 'ERROR')
                 await page.close()
                 return None
 
             # Wait for the page to fully stabilise after navigation
             await asyncio.sleep(random.uniform(3, 5))
             self.emit_log(f'✓ {search_engine} loaded successfully')
-            
-            # Handle consent popups first
-            self.emit_log('Checking for consent dialogs...')
-            try:
-                # Try to find and click "Accept all" button on consent
-                accept_buttons = await page.query_selector_all('button')
-                for button in accept_buttons:
-                    try:
-                        text = await button.inner_text()
-                        if text and any(word in text.lower() for word in ['accept', 'agree', 'accept all', 'i agree', 'consent']):
-                            await button.click()
-                            self.emit_log('✓ Clicked consent button')
-                            # Wait longer after consent for page to stabilize
-                            await asyncio.sleep(random.uniform(3, 4))
-                            # Wait for any navigation that might occur after consent
-                            try:
-                                await page.wait_for_load_state('networkidle', timeout=10000)
-                            except:
-                                await asyncio.sleep(2)
-                            break
-                    except:
-                        continue
-            except Exception as e:
-                self.emit_log(f'No consent needed or error: {e}', 'INFO')
-            
-            # Wait for search box to appear - try multiple selectors with retries
-            self.emit_log('Waiting for search box...')
-            search_selector = None
-            max_retries = 3
-            
-            for retry in range(max_retries):
-                for selector in engine_config['search_box_selectors']:
-                    try:
-                        # Wait for selector and ensure it's visible
-                        await page.wait_for_selector(selector, state='visible', timeout=15000)
-                        # Double-check that element is actually interactable
-                        element = await page.query_selector(selector)
-                        if element:
-                            is_visible = await element.is_visible()
-                            if is_visible:
-                                search_selector = selector
-                                self.emit_log(f'✓ Found search box: {selector}')
-                                break
-                    except Exception as e:
-                        self.emit_log(f'Attempt {retry+1}: Selector {selector} not found: {e}', 'DEBUG')
-                        continue
-                
-                if search_selector:
-                    break
-                    
-                if retry < max_retries - 1:
-                    self.emit_log(f'Search box not found, waiting and retrying... (attempt {retry+1}/{max_retries})')
-                    await asyncio.sleep(3)
-            
-            if not search_selector:
-                self.emit_log(f'Could not find search box after {max_retries} attempts', 'ERROR')
-                self.emit_log(f'Current URL: {page.url}', 'ERROR')
-                # Don't close the page immediately - try to reload it once more
-                self.emit_log('Attempting one final page reload...')
-                try:
-                    await page.reload(wait_until='networkidle', timeout=30000)
-                    await asyncio.sleep(3)
-                    # Try one more time
-                    for selector in engine_config['search_box_selectors']:
-                        try:
-                            await page.wait_for_selector(selector, state='visible', timeout=10000)
-                            search_selector = selector
-                            self.emit_log(f'✓ Found search box after reload: {selector}')
-                            break
-                        except:
-                            continue
-                except Exception as reload_error:
-                    self.emit_log(f'Reload failed: {reload_error}', 'ERROR')
-                
-                # If still not found, close and return None
-                if not search_selector:
+
+            # (a) Google primary path, continued: the direct search URL
+            # above should already show results. Check the block state
+            # first (b), then look for results — if they are there the
+            # whole homepage-typing flow below is skipped.
+            direct_results_ready = False
+            reload_used = False
+            if search_engine == 'Google':
+                if await _google_block_state() == 'blocked':
                     await page.close()
                     return None
+                if direct_search_url:
+                    for selector in engine_config['results_selector']:
+                        try:
+                            await page.wait_for_selector(selector, state='visible', timeout=10000)
+                            direct_results_ready = True
+                            self.emit_log(f'✓ Google results loaded directly: {selector}')
+                            break
+                        except (PlaywrightError, PlaywrightTimeoutError):
+                            continue
+                    if not direct_results_ready:
+                        self.emit_log(
+                            f'Direct Google search URL did not render results — falling back to homepage typing. {await _page_state()}',
+                            'WARNING',
+                        )
             
-            # Type keyword like a human (character by character with random delay)
-            self.emit_log(f'Typing search keyword: "{keyword}"...')
-            await page.type(search_selector, keyword, delay=random.randint(80, 150))
-            
-            # Press Enter to search
-            self.emit_log('Pressing Enter to search...')
-            await asyncio.sleep(random.uniform(0.5, 1.0))
-            await page.press(search_selector, 'Enter')
-            
-            # Wait for navigation after pressing Enter
-            self.emit_log('Waiting for search results page to load...')
-            try:
-                # Wait for network to be idle after search submission
-                await page.wait_for_load_state('networkidle', timeout=30000)
-            except:
-                # Fallback to domcontentloaded if networkidle times out
+            if not direct_results_ready:
+                if direct_search_url:
+                    # Fall back to the homepage-typing path.
+                    try:
+                        await page.goto(engine_config['url'], wait_until='domcontentloaded', timeout=60000)
+                    except (PlaywrightError, PlaywrightTimeoutError) as fallback_nav_error:
+                        self.emit_log(f'Homepage fallback navigation failed: {fallback_nav_error} | {await _page_state()}', 'ERROR')
+                        await page.close()
+                        return None
+                    await asyncio.sleep(random.uniform(2, 3))
+                    if await _google_block_state() == 'blocked':
+                        await page.close()
+                        return None
+                # Handle consent popups first via the scoped ConsentManager
+                # handler (M3) — never click the first button whose text
+                # contains accept/agree; the manager uses visible, scoped
+                # selectors and verifies the dialog closed.
+                self.emit_log('Checking for consent dialogs...')
                 try:
-                    await page.wait_for_load_state('domcontentloaded', timeout=15000)
-                except:
-                    pass
+                    search_consent_manager = ConsentManager(self.log_manager)
+                    consent_handled = await search_consent_manager.handle_consents(page, max_retries=2)
+                    if consent_handled:
+                        self.emit_log('✓ Consent dialog handled')
+                        # Wait longer after consent for page to stabilize
+                        await asyncio.sleep(random.uniform(3, 4))
+                        # Wait for any navigation that might occur after consent
+                        try:
+                            await page.wait_for_load_state('domcontentloaded', timeout=10000)
+                        except (PlaywrightError, PlaywrightTimeoutError):
+                            await asyncio.sleep(2)
+                    else:
+                        self.emit_log('No consent dialog detected')
+                except (PlaywrightError, PlaywrightTimeoutError) as consent_error:
+                    self.emit_log(f'No consent needed or error: {consent_error}', 'INFO')
             
-            # Additional wait for page to stabilize
-            await asyncio.sleep(random.uniform(2, 3))
+                # Wait for search box to appear - try multiple selectors with retries
+                self.emit_log('Waiting for search box...')
+                search_selector = None
+                max_retries = 3
             
-            # Wait for search results to load properly - try multiple selectors
-            self.emit_log('Verifying search results are loaded...')
-            results_loaded = False
-            for selector in engine_config['results_selector']:
+                for retry in range(max_retries):
+                    for selector in engine_config['search_box_selectors']:
+                        try:
+                            # Wait for selector and ensure it's visible
+                            await page.wait_for_selector(selector, state='visible', timeout=15000)
+                            # Double-check that element is actually interactable
+                            element = await page.query_selector(selector)
+                            if element:
+                                is_visible = await element.is_visible()
+                                if is_visible:
+                                    search_selector = selector
+                                    self.emit_log(f'✓ Found search box: {selector}')
+                                    break
+                        except Exception as e:
+                            self.emit_log(f'Attempt {retry+1}: Selector {selector} not found: {e}', 'DEBUG')
+                            continue
+                
+                    if search_selector:
+                        break
+                    
+                    if retry < max_retries - 1:
+                        self.emit_log(f'Search box not found, waiting and retrying... (attempt {retry+1}/{max_retries}) | {await _page_state()}')
+                        await asyncio.sleep(3)
+            
+                if not search_selector:
+                    self.emit_log(f'Could not find search box after {max_retries} attempts', 'ERROR')
+                    self.emit_log(await _page_state(), 'ERROR')
+                    # (c) Hard cap: at most ONE reload per visit. A reload on
+                    # a consent/sorry page just reloads the block page, so
+                    # re-check the block state first and abort instead.
+                    if reload_used:
+                        self.emit_log('Reload already used once this visit — aborting, no further reload.', 'ERROR')
+                        await page.close()
+                        return None
+                    if search_engine == 'Google' and await _google_block_state() == 'blocked':
+                        await page.close()
+                        return None
+                    reload_used = True
+                    self.emit_log('Attempting one final page reload...')
+                    try:
+                        await page.reload(wait_until='domcontentloaded', timeout=30000)
+                        await asyncio.sleep(3)
+                        # Try one more time
+                        for selector in engine_config['search_box_selectors']:
+                            try:
+                                await page.wait_for_selector(selector, state='visible', timeout=10000)
+                                search_selector = selector
+                                self.emit_log(f'✓ Found search box after reload: {selector}')
+                                break
+                            except (PlaywrightError, PlaywrightTimeoutError) as selector_error:
+                                self.emit_log(f'Search box selector {selector} not found after reload: {selector_error}', 'DEBUG')
+                                continue
+                    except (PlaywrightError, PlaywrightTimeoutError) as reload_error:
+                        self.emit_log(f'Reload failed: {reload_error} | {await _page_state()}', 'ERROR')
+                
+                    # If still not found, close and return None
+                    if not search_selector:
+                        await page.close()
+                        return None
+            
+                # Type keyword like a human (character by character with random delay)
+                self.emit_log(f'Typing search keyword: "{keyword}"...')
+                await page.type(search_selector, keyword, delay=random.randint(80, 150))
+            
+                # Press Enter to search
+                self.emit_log('Pressing Enter to search...')
+                await asyncio.sleep(random.uniform(0.5, 1.0))
+                await page.press(search_selector, 'Enter')
+            
+                # Wait for navigation after pressing Enter
+                # M6: domcontentloaded is the primary wait; the results-selector
+                # wait below confirms results rendered (networkidle never
+                # settles on pages with long-polling/ads/analytics).
+                self.emit_log('Waiting for search results page to load...')
                 try:
-                    await page.wait_for_selector(selector, state='visible', timeout=15000)
-                    results_loaded = True
-                    self.emit_log(f'✓ Results loaded: {selector}')
-                    break
-                except:
-                    continue
+                    await page.wait_for_load_state('domcontentloaded', timeout=30000)
+                except (PlaywrightError, PlaywrightTimeoutError) as load_error:
+                    self.emit_log(f'Page load-state wait failed ({page.url}): {load_error}', 'WARNING')
             
-            if not results_loaded:
-                self.emit_log('Search results selector not found, continuing anyway', 'WARNING')
+                # Additional wait for page to stabilize
+                await asyncio.sleep(random.uniform(2, 3))
             
-            # Extra wait to ensure results are fully rendered
-            await asyncio.sleep(random.uniform(2, 3))
+                # Wait for search results to load properly - try multiple selectors
+                self.emit_log('Verifying search results are loaded...')
+                results_loaded = False
+                for selector in engine_config['results_selector']:
+                    try:
+                        await page.wait_for_selector(selector, state='visible', timeout=15000)
+                        results_loaded = True
+                        self.emit_log(f'✓ Results loaded: {selector}')
+                        break
+                    except (PlaywrightError, PlaywrightTimeoutError) as results_error:
+                        self.emit_log(f'Results selector {selector} not visible: {results_error}', 'DEBUG')
+                        continue
+            
+                if not results_loaded:
+                    self.emit_log('Search results selector not found, continuing anyway', 'WARNING')
+            
+                # Extra wait to ensure results are fully rendered
+                await asyncio.sleep(random.uniform(2, 3))
             
             # Check for CAPTCHA after search results load
-            captcha_detected = await self.detect_and_solve_captcha(page)
-            if captcha_detected:
+            captcha_solved = await self.detect_and_solve_captcha(page)
+            if self._captcha_unsolved:
+                # H6: CAPTCHA still present — do NOT proceed as if solved.
+                self.emit_log('✗ CAPTCHA unsolved — aborting search visit', 'ERROR')
+                await page.close()
+                return None
+            if captcha_solved:
                 # Wait a bit more after CAPTCHA solving
                 await asyncio.sleep(random.uniform(2, 3))
                 # Re-check for search results after CAPTCHA
@@ -3726,7 +4571,8 @@ class AutomationWorker(QObject):
                     try:
                         await page.wait_for_selector(selector, timeout=10000)
                         break
-                    except:
+                    except (PlaywrightError, PlaywrightTimeoutError) as results_error:
+                        self.emit_log(f'Results selector {selector} not visible after CAPTCHA: {results_error}', 'DEBUG')
                         continue
             
             # Scroll results page to simulate reading
@@ -3766,7 +4612,7 @@ class AutomationWorker(QObject):
                             # 3. We also require specific paths (/cbclk or RU=) which are unique to Yahoo redirects
                             # 4. False positives (non-Yahoo URLs detected as Yahoo) would just skip extraction, causing no harm
                             is_yahoo_redirect = _is_domain_or_subdomain(parsed_href.hostname, 'yahoo.com') and ('/cbclk' in parsed_href.path or '/RU=' in href or 'RU=' in href)
-                        except:
+                        except ValueError:
                             is_bing_redirect = False
                             is_yahoo_redirect = False
                         
@@ -3780,7 +4626,8 @@ class AutomationWorker(QObject):
                             result_links.append(link)
                             if len(result_links) >= 10:  # Limit to top 10 results
                                 break
-                except:
+                except (PlaywrightError, PlaywrightTimeoutError) as link_error:
+                    self.emit_log(f'Result link scan skipped: {link_error}', 'DEBUG')
                     continue
             
             self.emit_log(f'Found {len(result_links)} valid search results to scan')
@@ -3802,79 +4649,30 @@ class AutomationWorker(QObject):
                     if not real_url:
                         continue
                     
-                    # Special handling for Bing and Yahoo redirect URLs
-                    # Parse URL to check domain properly (avoid substring issues)
-                    # NOTE: CodeQL may flag this as incomplete URL sanitization, but this is safe because:
-                    # 1. This is only used to detect redirect URLs for extraction, not for security decisions
-                    # 2. We use proper urlparse() to check the netloc (domain) field
-                    # 3. We also require specific paths ('/ck/a' for Bing, '/cbclk' or 'RU=' for Yahoo)
-                    # 4. False positives would just skip extraction, causing no security impact
-                    try:
-                        parsed_href = urlparse(href)
-                        is_bing_redirect = _is_domain_or_subdomain(parsed_href.hostname, 'bing.com') and '/ck/a' in parsed_href.path
-                        is_yahoo_redirect = _is_domain_or_subdomain(parsed_href.hostname, 'yahoo.com') and ('/cbclk' in parsed_href.path or 'RU=' in href)
-                    except:
-                        is_bing_redirect = False
-                        is_yahoo_redirect = False
+                    # H5: Bing/Yahoo redirects were already decoded exactly
+                    # once by _resolve_result_url above — do not re-decode
+                    # here (the old code stripped 'a1' and unquoted a base64
+                    # value, corrupting the URL).
                     
-                    if is_bing_redirect:
-                        try:
-                            # Extract the real URL from Bing's redirect parameter
-                            parsed = urlparse(href)
-                            params = parse_qs(parsed.query)
-                            if 'u' in params:
-                                # Bing encodes the URL in the 'u' parameter with a prefix
-                                encoded_url = params['u'][0]
-                                # Remove the prefix (like 'a1' or 'a1aHR0c...')
-                                if encoded_url.startswith('a1'):
-                                    encoded_url = encoded_url[2:]  # Remove 'a1' prefix
-                                # URL decode
-                                real_url = unquote(encoded_url)
-                                self.emit_log(f'[DEBUG] Position {idx}: Bing redirect decoded to: {real_url[:80]}...', 'DEBUG')
-                        except Exception as e:
-                            self.emit_log(f'[DEBUG] Could not parse Bing redirect at position {idx}: {e}', 'DEBUG')
-                            # Fall back to checking the href itself
-                            real_url = href
-                    
-                    elif is_yahoo_redirect:
-                        try:
-                            # Extract the real URL from Yahoo's redirect parameter (RU=)
-                            parsed = urlparse(href)
-                            params = parse_qs(parsed.query)
-                            if 'RU' in params:
-                                # Yahoo's RU parameter contains the URL
-                                encoded_url = params['RU'][0]
-                                # URL decode
-                                real_url = unquote(encoded_url)
-                                self.emit_log(f'[DEBUG] Position {idx}: Yahoo redirect decoded to: {real_url[:80]}...', 'DEBUG')
-                        except Exception as e:
-                            self.emit_log(f'[DEBUG] Could not parse Yahoo redirect at position {idx}: {e}', 'DEBUG')
-                            # Fall back to checking the href itself
-                            real_url = href
-                    
-                    # FORCEFUL DOMAIN MATCHING - Multiple strategies
-                    # Strategy 1: Exact domain match in URL
+                    # H4: exact-host-or-subdomain matching only, via the
+                    # _is_domain_or_subdomain helper. Substring matching
+                    # (the old `in` checks and the Strategy 2 fallback) is
+                    # deleted: example.com must never match notexample.com
+                    # or example.com.evil.com.
                     if real_url and real_url.startswith('http'):
                         try:
                             parsed_real = urlparse(real_url)
-                            real_domain = parsed_real.netloc.lower()
-                            
+                            real_domain = (parsed_real.hostname or '').lower()
+                            target_host = target_domain_clean.lower()
+                            if target_host.startswith('www.'):
+                                target_host = target_host[4:]
+                            if real_domain.startswith('www.'):
+                                real_domain = real_domain[4:]
+
                             # Log the comparison for debugging
-                            self.emit_log(f'[DEBUG] Position {idx}: Comparing "{target_domain_clean.lower()}" with "{real_domain}"', 'DEBUG')
-                            
-                            # Check if target domain matches (with or without www)
-                            target_lower = target_domain_clean.lower()
-                            target_without_www = target_lower.replace('www.', '')
-                            real_without_www = real_domain.replace('www.', '')
-                            
-                            # Match if:
-                            # 1. Exact match
-                            # 2. Without www prefix match
-                            # 3. Target is substring of real domain (for subdomains)
-                            if (target_lower == real_domain or 
-                                target_without_www == real_without_www or
-                                target_without_www in real_without_www or
-                                real_without_www in target_without_www):
+                            self.emit_log(f'[DEBUG] Position {idx}: Comparing "{target_host}" with "{real_domain}"', 'DEBUG')
+
+                            if _is_domain_or_subdomain(real_domain, target_host):
                                 found_link = link
                                 found_url = real_url
                                 self.emit_log(f'✓✓ FORCEFULLY DETECTED target domain at position {idx}!')
@@ -3884,14 +4682,6 @@ class AutomationWorker(QObject):
                                 break
                         except Exception as parse_error:
                             self.emit_log(f'[DEBUG] URL parsing error at position {idx}: {parse_error}', 'DEBUG')
-                    
-                    # Strategy 2: Simple substring match (fallback)
-                    if not found_link and real_url and target_domain_clean.lower() in real_url.lower() and real_url.startswith('http'):
-                        found_link = link
-                        found_url = real_url
-                        self.emit_log(f'✓ Found target domain at position {idx} (substring match)')
-                        self.emit_log(f'  Link URL: {real_url[:100]}...')
-                        break
                         
                 except Exception as e:
                     self.emit_log(f'[DEBUG] Error checking link {idx}: {e}', 'DEBUG')
@@ -3919,7 +4709,8 @@ class AutomationWorker(QObject):
                         await found_link.click(modifiers=['Control'])
                         self.emit_log('✓ Ctrl+Click executed - opening in new tab')
                         await asyncio.sleep(random.uniform(2, 3))
-                    except:
+                    except (PlaywrightError, PlaywrightTimeoutError) as ctrl_click_error:
+                        self.emit_log(f'Ctrl+Click failed ({url_to_open[:80]}...): {ctrl_click_error}', 'WARNING')
                         # Method 2: Fallback - create new page and navigate directly
                         self.emit_log('Ctrl+Click failed, using direct new tab method...')
                         new_page = await context.new_page()
@@ -3945,12 +4736,12 @@ class AutomationWorker(QObject):
                     if len(all_pages) > 1:
                         # Get the last opened page (newly created tab)
                         new_page = all_pages[-1]
-                        
+
                         # Wait for the new page to load
                         try:
                             await new_page.wait_for_load_state('domcontentloaded', timeout=30000)
-                        except:
-                            pass
+                        except (PlaywrightError, PlaywrightTimeoutError) as load_error:
+                            self.emit_log(f'New tab load-state wait failed: {load_error}', 'DEBUG')
                         
                         await asyncio.sleep(random.uniform(2, 3))
                         
@@ -3971,8 +4762,8 @@ class AutomationWorker(QObject):
                         # If new tab didn't open, treat it as same-tab navigation
                         try:
                             await page.wait_for_load_state('domcontentloaded', timeout=30000)
-                        except:
-                            pass
+                        except (PlaywrightError, PlaywrightTimeoutError) as load_error:
+                            self.emit_log(f'Same-tab load-state wait failed: {load_error}', 'DEBUG')
                         
                         await asyncio.sleep(random.uniform(3, 5))
                         
@@ -4002,9 +4793,9 @@ class AutomationWorker(QObject):
                         try:
                             temp_consent_manager = ConsentManager(self.log_manager)
                             await temp_consent_manager.handle_consents(new_page, max_retries=2)
-                        except:
-                            pass
-                        
+                        except (PlaywrightError, PlaywrightTimeoutError) as consent_error:
+                            self.emit_log(f'Consent handling note: {consent_error}', 'DEBUG')
+
                         self.emit_log('✓ Fallback navigation successful in new tab')
                         await page.close()
                         return new_page
@@ -4028,8 +4819,8 @@ class AutomationWorker(QObject):
                     try:
                         temp_consent_manager = ConsentManager(self.log_manager)
                         await temp_consent_manager.handle_consents(new_page, max_retries=2)
-                    except Exception:
-                        pass
+                    except (PlaywrightError, PlaywrightTimeoutError) as consent_error:
+                        self.emit_log(f'Consent handling note: {consent_error}', 'DEBUG')
                     
                     self.emit_log('✓ Direct navigation successful in new tab (fallback)')
                     
@@ -4040,8 +4831,8 @@ class AutomationWorker(QObject):
                     self.emit_log(f'Failed to navigate directly: {nav_error}', 'ERROR')
                     try:
                         await new_page.close()
-                    except:
-                        pass
+                    except (PlaywrightError, PlaywrightTimeoutError) as close_error:
+                        self.emit_log(f'Fallback tab close failed: {close_error}', 'DEBUG')
                     await page.close()  # Close the search page if navigation fails
                     return None
             
@@ -4062,27 +4853,32 @@ class AutomationWorker(QObject):
                 try:
                     temp_consent_manager = ConsentManager(self.log_manager)
                     await temp_consent_manager.handle_consents(new_page, max_retries=2)
-                except:
-                    pass
-                
+                except (PlaywrightError, PlaywrightTimeoutError) as consent_error:
+                    self.emit_log(f'Consent handling note: {consent_error}', 'DEBUG')
+
                 self.emit_log('✓ Exception fallback successful - opened in new tab')
-                
+
                 # Close the original page
                 try:
                     await page.close()
-                except:
-                    pass
-                
+                except (PlaywrightError, PlaywrightTimeoutError) as close_error:
+                    self.emit_log(f'Search page close failed: {close_error}', 'DEBUG')
+
                 return new_page  # Return the new page object for further use
-            except:
+            except (PlaywrightError, PlaywrightTimeoutError) as fallback_error:
+                self.emit_log(f'Exception fallback failed: {fallback_error}', 'WARNING')
                 try:
                     await page.close()
-                except:
-                    pass
+                except (PlaywrightError, PlaywrightTimeoutError) as close_error:
+                    self.emit_log(f'Search page close failed: {close_error}', 'DEBUG')
                 return None
     
     async def handle_interaction(self, page: Page, max_pages: int, enable_extra_pages: bool):
         """Handle advanced page interaction - click posts, explore pages, follow links with human behavior."""
+        # H8/M5: URL helpers + specific Playwright exceptions for the
+        # link/mouse work below.
+        from urllib.parse import urljoin, urlparse
+        from playwright.async_api import Error as PlaywrightError, TimeoutError as PlaywrightTimeoutError
         self.emit_log('[INFO] Advanced human behavior interaction enabled')
         
         pages_visited = 1
@@ -4104,12 +4900,14 @@ class AutomationWorker(QObject):
                     viewport_size = page.viewport_size
                     if viewport_size:
                         for _ in range(random.randint(2, 5)):
-                            x = random.randint(100, viewport_size['width'] - 100)
-                            y = random.randint(100, viewport_size['height'] - 100)
+                            # M7: clamp to the viewport so small viewports
+                            # cannot raise ValueError from randint.
+                            x = random.randint(0, max(0, viewport_size['width'] - 1))
+                            y = random.randint(0, max(0, viewport_size['height'] - 1))
                             await page.mouse.move(x, y)
                             await asyncio.sleep(random.uniform(0.3, 1.0))
-                except:
-                    pass
+                except (PlaywrightError, PlaywrightTimeoutError) as mouse_error:
+                    self.emit_log(f'Mouse movement skipped: {mouse_error}', 'DEBUG')
                 
                 # Try to click a link if extra pages enabled
                 if enable_extra_pages and pages_visited < max_pages:
@@ -4135,28 +4933,36 @@ class AutomationWorker(QObject):
                                 links.extend(found_links)
                                 if len(links) >= 20:
                                     break
-                            except:
+                            except (PlaywrightError, PlaywrightTimeoutError) as selector_error:
+                                self.emit_log(f'Content selector {selector} skipped: {selector_error}', 'DEBUG')
                                 continue
                         
                         if links and len(links) > 0:
                             # Filter out navigation/social links more aggressively
                             valid_links = []
+                            page_host = (urlparse(page.url).hostname or '').lower()
                             for link in links[:30]:  # Check first 30 links
                                 try:
                                     href = await link.get_attribute('href')
                                     if href:
-                                        # Skip unwanted links
-                                        skip_patterns = LINK_SKIP_PATTERNS + [
-                                            'mailto:', 'tel:', 'javascript:',
-                                            '#', 'login', 'signup', 'register',
-                                            'cart', 'checkout', 'account'
-                                        ]
-                                        if not any(skip in href.lower() for skip in skip_patterns):
-                                            # Check if link has visible text (likely content link)
-                                            text = await link.inner_text()
-                                            if text and len(text.strip()) > 5:
-                                                valid_links.append(link)
-                                except:
+                                        # H8: explicit denylist on href, plus
+                                        # never click anything off-domain.
+                                        href_lower = href.lower()
+                                        if any(skip in href_lower for skip in LINK_SKIP_PATTERNS + list(self.RANDOM_CLICK_DENYLIST)):
+                                            continue
+                                        if href_lower.startswith(('mailto:', 'tel:', 'javascript:')):
+                                            continue
+                                        resolved = urlparse(urljoin(page.url, href))
+                                        if resolved.hostname and resolved.hostname.lower() != page_host:
+                                            continue
+                                        # Check if link has visible text (likely content link)
+                                        text = await link.inner_text()
+                                        if text and len(text.strip()) > 5:
+                                            if any(skip in text.lower() for skip in self.RANDOM_CLICK_DENYLIST):
+                                                continue
+                                            valid_links.append(link)
+                                except (PlaywrightError, PlaywrightTimeoutError) as link_error:
+                                    self.emit_log(f'Link check skipped: {link_error}', 'DEBUG')
                                     continue
                             
                             if valid_links:
@@ -4222,6 +5028,9 @@ class AutomationWorker(QObject):
             proxy_override: Optional proxy config dict to use directly (skips queue consumption)
         """
         try:
+            # H7/M6: specific Playwright exceptions for the per-tab gotos
+            # below; domcontentloaded is the primary wait, not networkidle.
+            from playwright.async_api import Error as PlaywrightError, TimeoutError as PlaywrightTimeoutError
             self.emit_log(f'━━━ Profile {profile_num} | HIGH CPC/CPM Mode | Platform: {platform} ━━━')
             
             # Create browser context
@@ -4258,13 +5067,22 @@ class AutomationWorker(QObject):
                 high_cpc_tabs = []
                 
                 # Open High CPC URL in 4 tabs
+                # H7: each tab goto is wrapped in its own try/except with
+                # domcontentloaded as the primary wait — one slow tab must
+                # not abort the whole profile. A failed tab stays in the
+                # list (so tab indexes stay valid) but its load is skipped;
+                # later per-tab steps on it are harmless no-ops.
                 self.emit_log(f'Opening High CPC URL in 4 tabs: {high_cpc_url[:50]}...')
                 for i in range(4):
                     page = await context.new_page()
                     high_cpc_tabs.append(page)
                     self.emit_log(f'Tab {i+1}: Loading High CPC URL...')
-                    await page.goto(high_cpc_url, wait_until='networkidle', timeout=60000)
-                    self.emit_log(f'Tab {i+1}: Fully loaded')
+                    try:
+                        await page.goto(high_cpc_url, wait_until='domcontentloaded', timeout=60000)
+                        self.emit_log(f'Tab {i+1}: Loaded (domcontentloaded)')
+                    except (PlaywrightError, PlaywrightTimeoutError) as tab_error:
+                        self.emit_log(f'Tab {i+1}: Failed to load High CPC URL, skipping tab: {tab_error}', 'WARNING')
+                        continue
                     await asyncio.sleep(1)
                 
                 self.emit_log('All 4 tabs fully loaded, starting cookie handling...')
@@ -4346,10 +5164,16 @@ class AutomationWorker(QObject):
                     self.emit_log(f'Tab 4 shopping interaction error: {e}', 'WARNING')
                 
                 # Open Target Domain in 5th tab
+                # M6/H7: domcontentloaded primary; a failed target load
+                # aborts the profile (there is no visit without it).
                 self.emit_log(f'Opening Target Domain in 5th tab: {target_domain[:50]}...')
                 target_page = await context.new_page()
-                await target_page.goto(target_domain, wait_until='networkidle', timeout=60000)
-                self.emit_log('Tab 5: Target Domain fully loaded')
+                try:
+                    await target_page.goto(target_domain, wait_until='domcontentloaded', timeout=60000)
+                except (PlaywrightError, PlaywrightTimeoutError) as target_error:
+                    self.emit_log(f'Tab 5: Target Domain failed to load, aborting profile: {target_error}', 'ERROR')
+                    return False
+                self.emit_log('Tab 5: Target Domain loaded (domcontentloaded)')
                 await asyncio.sleep(2)
                 
                 # Perform smooth scrolling and clicking on Target Domain
@@ -4392,14 +5216,14 @@ class AutomationWorker(QObject):
                     try:
                         await tab.close()
                         self.emit_log(f'Closed High CPC Tab {i+1}')
-                    except Exception:
-                        pass
-                
+                    except (PlaywrightError, PlaywrightTimeoutError) as tab_close_error:
+                        self.emit_log(f'High CPC Tab {i+1} close failed: {tab_close_error}', 'DEBUG')
+
                 try:
                     await target_page.close()
                     self.emit_log('Closed Target Domain tab')
-                except Exception:
-                    pass
+                except (PlaywrightError, PlaywrightTimeoutError) as target_close_error:
+                    self.emit_log(f'Target Domain tab close failed: {target_close_error}', 'DEBUG')
                 
                 self.emit_log(f'✓ HIGH CPC/CPM Mode Profile {profile_num} completed successfully')
                 return True
@@ -4474,14 +5298,17 @@ class AutomationWorker(QObject):
             # Step 7: Fill checkout form with random data
             self.emit_log('AI Shopping: Filling checkout form with random data...')
             await self._fill_checkout_form(page)
-            
-            self.emit_log('AI Shopping: Shopping flow completed successfully')
+
+            # M2: the flow stops here — place-order is never clicked.
+            self.emit_log('AI Shopping: Shopping flow completed successfully (stopped before place-order, no order submitted)')
             
         except Exception as e:
             self.emit_log(f'AI Shopping flow error: {e}', 'WARNING')
     
     async def _detect_and_select_product(self, page: Page) -> bool:
         """Intelligently detect and select a product from the page."""
+        # M5: specific Playwright exceptions for the selector scans below.
+        from playwright.async_api import Error as PlaywrightError, TimeoutError as PlaywrightTimeoutError
         try:
             self.emit_log('AI Shopping: Detecting products on page...')
             
@@ -4515,7 +5342,8 @@ class AutomationWorker(QObject):
                                 href = await elem.get_attribute('href')
                                 if href and len(href) > 5:  # Basic validation
                                     visible_products.append(elem)
-                        except:
+                        except (PlaywrightError, PlaywrightTimeoutError) as visibility_error:
+                            self.emit_log(f'AI Shopping: product visibility check skipped ({selector}): {visibility_error}', 'DEBUG')
                             continue
                     
                     if visible_products:
@@ -4526,7 +5354,8 @@ class AutomationWorker(QObject):
                         self.emit_log(f'AI Shopping: Clicked product (selector: {selector[:40]}...)')
                         return True
                         
-                except Exception:
+                except (PlaywrightError, PlaywrightTimeoutError) as selector_error:
+                    self.emit_log(f'AI Shopping: product selector {selector[:40]}... skipped: {selector_error}', 'WARNING')
                     continue
             
             # If no product links found, try generic clickable items
@@ -4548,7 +5377,8 @@ class AutomationWorker(QObject):
                                 await elem.click()
                                 self.emit_log(f'AI Shopping: Clicked item (alternative selector)')
                                 return True
-                except Exception:
+                except (PlaywrightError, PlaywrightTimeoutError) as selector_error:
+                    self.emit_log(f'AI Shopping: alternative selector {selector[:40]}... skipped: {selector_error}', 'WARNING')
                     continue
                     
             return False
@@ -4559,6 +5389,8 @@ class AutomationWorker(QObject):
     
     async def _detect_and_select_size(self, page: Page) -> bool:
         """Detect and select a size option if available."""
+        # M5: specific Playwright exceptions for the selector scans below.
+        from playwright.async_api import Error as PlaywrightError, TimeoutError as PlaywrightTimeoutError
         try:
             self.emit_log('AI Shopping: Checking for size options...')
             
@@ -4609,7 +5441,8 @@ class AutomationWorker(QObject):
                             self.emit_log('AI Shopping: Clicked size option')
                             return True
                             
-                except Exception:
+                except (PlaywrightError, PlaywrightTimeoutError) as selector_error:
+                    self.emit_log(f'AI Shopping: size selector {selector[:40]}... skipped: {selector_error}', 'WARNING')
                     continue
             
             self.emit_log('AI Shopping: No size options found (may not be required)')
@@ -4621,6 +5454,8 @@ class AutomationWorker(QObject):
     
     async def _detect_and_select_color(self, page: Page) -> bool:
         """Detect and select a color option if available."""
+        # M5: specific Playwright exceptions for the selector scans below.
+        from playwright.async_api import Error as PlaywrightError, TimeoutError as PlaywrightTimeoutError
         try:
             self.emit_log('AI Shopping: Checking for color options...')
             
@@ -4675,7 +5510,8 @@ class AutomationWorker(QObject):
                             self.emit_log('AI Shopping: Clicked color option')
                             return True
                             
-                except Exception:
+                except (PlaywrightError, PlaywrightTimeoutError) as selector_error:
+                    self.emit_log(f'AI Shopping: color selector {selector[:40]}... skipped: {selector_error}', 'WARNING')
                     continue
             
             self.emit_log('AI Shopping: No color options found (may not be required)')
@@ -4687,6 +5523,8 @@ class AutomationWorker(QObject):
     
     async def _detect_and_add_to_cart(self, page: Page) -> bool:
         """Detect and click Add to Cart/Bag/Shop Now button."""
+        # M5: specific Playwright exceptions for the selector scans below.
+        from playwright.async_api import Error as PlaywrightError, TimeoutError as PlaywrightTimeoutError
         try:
             self.emit_log('AI Shopping: Looking for Add to Cart button...')
             
@@ -4724,7 +5562,8 @@ class AutomationWorker(QObject):
                             self.emit_log(f'AI Shopping: Clicked Add to Cart button')
                             return True
                             
-                except Exception:
+                except (PlaywrightError, PlaywrightTimeoutError) as selector_error:
+                    self.emit_log(f'AI Shopping: add-to-cart selector {selector[:40]}... skipped: {selector_error}', 'WARNING')
                     continue
             
             self.emit_log('AI Shopping: No Add to Cart button found')
@@ -4736,6 +5575,8 @@ class AutomationWorker(QObject):
     
     async def _detect_and_open_cart(self, page: Page) -> bool:
         """Detect and open the shopping cart."""
+        # M5: specific Playwright exceptions for the selector scans below.
+        from playwright.async_api import Error as PlaywrightError, TimeoutError as PlaywrightTimeoutError
         try:
             self.emit_log('AI Shopping: Looking for Cart link...')
             
@@ -4771,7 +5612,8 @@ class AutomationWorker(QObject):
                         self.emit_log('AI Shopping: Navigated to cart')
                         return True
                         
-                except Exception:
+                except (PlaywrightError, PlaywrightTimeoutError) as selector_error:
+                    self.emit_log(f'AI Shopping: cart selector {selector[:40]}... skipped: {selector_error}', 'WARNING')
                     continue
             
             self.emit_log('AI Shopping: No Cart link found')
@@ -4783,6 +5625,8 @@ class AutomationWorker(QObject):
     
     async def _detect_and_open_checkout(self, page: Page) -> bool:
         """Detect and click Checkout button."""
+        # M5: specific Playwright exceptions for the selector scans below.
+        from playwright.async_api import Error as PlaywrightError, TimeoutError as PlaywrightTimeoutError
         try:
             self.emit_log('AI Shopping: Looking for Checkout button...')
             
@@ -4813,7 +5657,8 @@ class AutomationWorker(QObject):
                         self.emit_log('AI Shopping: Proceeded to checkout')
                         return True
                         
-                except Exception:
+                except (PlaywrightError, PlaywrightTimeoutError) as selector_error:
+                    self.emit_log(f'AI Shopping: checkout selector {selector[:40]}... skipped: {selector_error}', 'WARNING')
                     continue
             
             self.emit_log('AI Shopping: No Checkout button found')
@@ -4824,14 +5669,28 @@ class AutomationWorker(QObject):
             return False
     
     async def _fill_checkout_form(self, page: Page):
-        """Fill checkout form with random data."""
+        """Fill checkout form with random data.
+
+        M2: city/state/ZIP are drawn as one consistent tuple (never mixed
+        across cities), and the flow STOPS here by design — no submit /
+        place-order button is ever clicked.
+        """
+        # M5: specific Playwright exceptions for the field scans below.
+        from playwright.async_api import Error as PlaywrightError, TimeoutError as PlaywrightTimeoutError
         try:
             # Random data generation
             names = ['John Smith', 'Jane Doe', 'Bob Johnson', 'Alice Williams', 'Charlie Brown']
             addresses = ['123 Main St', '456 Oak Ave', '789 Pine Rd', '321 Elm Street', '654 Maple Drive']
-            cities = ['New York', 'Los Angeles', 'Chicago', 'Houston', 'Phoenix']
-            states = ['NY', 'CA', 'IL', 'TX', 'AZ']
-            postal_codes = ['10001', '90001', '60601', '77001', '85001']
+            # M2: consistent (city, state, ZIP) tuples — never mix e.g.
+            # New York with CA / 60601.
+            locations = [
+                ('New York', 'NY', '10001'),
+                ('Los Angeles', 'CA', '90001'),
+                ('Chicago', 'IL', '60601'),
+                ('Houston', 'TX', '77001'),
+                ('Phoenix', 'AZ', '85001'),
+            ]
+            city, state, postal_code = random.choice(locations)
             countries = ['United States', 'USA', 'US']
             phones = ['555-0101', '555-0102', '555-0103', '555-0104', '555-0105']
             
@@ -4856,16 +5715,18 @@ class AutomationWorker(QObject):
                                 await HumanBehavior.random_delay(500, 1000)
                                 
                                 # Select appropriate random data
+                                # (city/state/ZIP come from the single
+                                # consistent tuple chosen above).
                                 if field_type == 'name':
                                     data = random.choice(names)
                                 elif field_type == 'address':
                                     data = random.choice(addresses)
                                 elif field_type == 'city':
-                                    data = random.choice(cities)
+                                    data = city
                                 elif field_type == 'state':
-                                    data = random.choice(states)
+                                    data = state
                                 elif field_type == 'postal':
-                                    data = random.choice(postal_codes)
+                                    data = postal_code
                                 elif field_type == 'country':
                                     data = random.choice(countries)
                                 elif field_type == 'phone':
@@ -4877,50 +5738,87 @@ class AutomationWorker(QObject):
                                 self.emit_log(f'Filled {field_type} field with: {data}')
                                 await asyncio.sleep(0.5)
                                 break
-                    except Exception:
+                    except (PlaywrightError, PlaywrightTimeoutError) as field_error:
+                        self.emit_log(f'AI Shopping: form field {selector} skipped: {field_error}', 'WARNING')
                         continue
-            
+
+            # M2 EXPLICIT GUARD: the checkout flow ends here. No submit,
+            # place-order, or pay button is ever clicked — an order can
+            # never be placed by this flow.
+            self.emit_log(
+                'AI Shopping: STOPPED before place-order — form filled only, '
+                'no order submitted',
+                'WARNING',
+            )
+
         except Exception as e:
             self.emit_log(f'Form filling error: {e}', 'WARNING')
     
     async def _perform_random_clicks(self, page: Page, num_clicks: int):
-        """Perform random clicks on clickable elements."""
+        """Perform random clicks on in-page/content anchors only.
+
+        H8: only same-domain or fragment (in-page) anchors are clicked.
+        Buttons, [role=button] and [onclick] elements are excluded, and
+        any href/text matching RANDOM_CLICK_DENYLIST (logout, delete,
+        checkout, payment, account, cart, signout, remove, unsubscribe,
+        ...) is skipped. Nothing here may navigate off-domain.
+        """
+        # M5: specific Playwright exceptions for the scans/clicks below.
+        from urllib.parse import urljoin, urlparse
+        from playwright.async_api import Error as PlaywrightError, TimeoutError as PlaywrightTimeoutError
         try:
-            # Find clickable elements
-            clickable_selectors = ['a', 'button', '[role="button"]', '[onclick]']
+            page_host = (urlparse(page.url).hostname or '').lower()
             all_clickable = []
-            
-            for selector in clickable_selectors:
-                try:
-                    elements = await page.query_selector_all(selector)
-                    for elem in elements:
-                        if await elem.is_visible():
-                            all_clickable.append(elem)
-                except Exception:
-                    continue
-            
+
+            try:
+                elements = await page.query_selector_all('a[href]')
+                for elem in elements:
+                    try:
+                        if not await elem.is_visible():
+                            continue
+                        href = await elem.get_attribute('href')
+                        if not href:
+                            continue
+                        href_lower = href.lower()
+                        if any(skip in href_lower for skip in self.RANDOM_CLICK_DENYLIST):
+                            continue
+                        if href_lower.startswith(('mailto:', 'tel:', 'javascript:')):
+                            continue
+                        resolved = urlparse(urljoin(page.url, href))
+                        if resolved.hostname and resolved.hostname.lower() != page_host:
+                            continue  # Never navigate off-domain
+                        text = await elem.inner_text()
+                        if text and any(skip in text.lower() for skip in self.RANDOM_CLICK_DENYLIST):
+                            continue
+                        all_clickable.append(elem)
+                    except (PlaywrightError, PlaywrightTimeoutError) as elem_error:
+                        self.emit_log(f'Random-click candidate skipped: {elem_error}', 'DEBUG')
+                        continue
+            except (PlaywrightError, PlaywrightTimeoutError) as scan_error:
+                self.emit_log(f'Random-click scan failed ({page.url}): {scan_error}', 'WARNING')
+
             if not all_clickable:
                 self.emit_log('No clickable elements found')
                 return
-            
+
             # Perform random clicks
             for i in range(min(num_clicks, len(all_clickable))):
                 try:
                     element = random.choice(all_clickable)
-                    
+
                     # Check if element is still attached and visible
                     if await element.is_visible():
                         await HumanBehavior.random_delay(1000, 2000)
                         await element.click(timeout=3000)
                         self.emit_log(f'Performed random click {i+1}/{num_clicks}')
                         await asyncio.sleep(random.uniform(1, 2))
-                        
+
                         # Remove clicked element from list
                         all_clickable.remove(element)
-                except Exception as e:
-                    self.emit_log(f'Click attempt {i+1} skipped: {str(e)[:50]}', 'WARNING')
+                except (PlaywrightError, PlaywrightTimeoutError) as click_error:
+                    self.emit_log(f'Click attempt {i+1} skipped: {str(click_error)[:50]}', 'WARNING')
                     continue
-                    
+
         except Exception as e:
             self.emit_log(f'Random clicks error: {e}', 'WARNING')
     
@@ -4967,7 +5865,7 @@ class AutomationWorker(QObject):
                 await consent_manager.handle_consents(page)
             
             # Time-based human scrolling behavior with highlighting and continuous consent monitoring
-            self.emit_log(f'[Visit {visit_num}] Starting browsing for {min_time_spend//60} minutes with scrolling...')
+            self.emit_log(f'[Visit {visit_num}] Starting browsing for {min_time_spend}-{max_time_spend}s with scrolling...')
             consent_mgr = consent_manager if enable_consent else None
             await HumanBehavior.time_based_browsing(page, min_time_spend, max_time_spend, enable_highlight, 
                                                    consent_mgr, self.log_manager)
@@ -5005,6 +5903,8 @@ class AutomationWorker(QObject):
                                      selected_browser_engines=None,
                                      num_concurrent: Optional[int] = None):
         """Execute a single browser profile with one page."""
+        # M5: specific Playwright exceptions for the page-close below.
+        from playwright.async_api import Error as PlaywrightError, TimeoutError as PlaywrightTimeoutError
         try:
             # Check if HIGH CPC/CPM Mode is enabled
             if high_cpc_enabled and high_cpc_url and high_cpc_target:
@@ -5024,10 +5924,10 @@ class AutomationWorker(QObject):
             # Determine time to spend based on random_time_enabled
             if random_time_enabled:
                 time_to_spend = random.randint(min_time_spend, max_time_spend)
-                self.emit_log(f'━━━ Profile {profile_num} | Platform: {platform} | Time: {time_to_spend//60} min (random) ━━━')
+                self.emit_log(f'━━━ Profile {profile_num} | Platform: {platform} | Time: {time_to_spend}s ({time_to_spend//60} min, random {min_time_spend}-{max_time_spend}s) ━━━')
             else:
                 time_to_spend = stay_time
-                self.emit_log(f'━━━ Profile {profile_num} | Platform: {platform} | Time: {time_to_spend//60} min (fixed) ━━━')
+                self.emit_log(f'━━━ Profile {profile_num} | Platform: {platform} | Time: {time_to_spend}s ({time_to_spend//60} min, fixed) ━━━')
             
             # Create new context for this profile (session isolation)
             # Rotate through selected engines; default to Chromium when none selected.
@@ -5106,11 +6006,18 @@ class AutomationWorker(QObject):
                 # Select URL for this profile (cycle through URL list)
                 target_url = url_list[(profile_num - 1) % len(url_list)]
                 
+                # M9: pass the original min/max range through instead of a
+                # single draw for both (the visit picks its own duration
+                # inside the range); fixed mode keeps stay_time for both.
+                if random_time_enabled:
+                    visit_min_time, visit_max_time = min_time_spend, max_time_spend
+                else:
+                    visit_min_time, visit_max_time = stay_time, stay_time
                 # Execute the profile visit
                 result = await self.execute_single_visit(
                     page, profile_num, target_url, visit_type,
                     search_keyword, target_domain, search_engine, referral_sources,
-                    time_to_spend, time_to_spend, enable_consent,  # Use same time for both min/max
+                    visit_min_time, visit_max_time, enable_consent,
                     enable_interaction, enable_extra_pages, max_pages,
                     consent_manager, enable_highlight,
                     utm_campaign, utm_medium, utm_term, utm_content,
@@ -5122,8 +6029,8 @@ class AutomationWorker(QObject):
                 # Close page
                 try:
                     await page.close()
-                except Exception:
-                    pass  # Ignore any errors during cleanup
+                except (PlaywrightError, PlaywrightTimeoutError) as page_close_error:
+                    self.emit_log(f'Profile page close failed: {page_close_error}', 'DEBUG')
                 
                 self.emit_log(f'✓ Profile {profile_num} completed')
                 return result
@@ -5156,6 +6063,8 @@ class AutomationWorker(QObject):
                                         consent_manager, enable_highlight=False,
                                         utm_campaign='', utm_medium='social', utm_term='', utm_content=''):
         """Execute a single browser with multiple tabs."""
+        # M5: specific Playwright exceptions for the page-close below.
+        from playwright.async_api import Error as PlaywrightError, TimeoutError as PlaywrightTimeoutError
         try:
             # Select random platform for this browser
             platform = random.choice(platforms)
@@ -5175,6 +6084,9 @@ class AutomationWorker(QObject):
             if not context:
                 self.emit_log(f'Failed to create browser context for browser {browser_num}', 'ERROR')
                 return False
+            # H9: register multi-tab contexts so stop() can close them.
+            self.active_browsers.append(context)
+            self.active_contexts.append(context)
             await self.apply_window_grid_layout_to_context(
                 context,
                 browser_num,
@@ -5253,20 +6165,33 @@ class AutomationWorker(QObject):
                 results = await asyncio.gather(*tasks, return_exceptions=True)
                 
                 # Count successes
+                # L2: report the per-tab count (which tabs failed), not just
+                # a boolean — the return type stays bool for callers.
                 success_count = sum(1 for r in results if r is True)
+                failed_tabs = [i + 1 for i, r in enumerate(results) if r is not True]
                 self.emit_log(f'[Browser {browser_num}] Completed: {success_count}/{num_tabs} tabs successful')
+                if failed_tabs:
+                    self.emit_log(f'[Browser {browser_num}] Failed tabs: {failed_tabs}', 'WARNING')
                 
                 # Close all pages
                 for page in pages:
                     try:
                         await page.close()
-                    except Exception:
-                        pass  # Ignore any errors during cleanup
+                    except (PlaywrightError, PlaywrightTimeoutError) as page_close_error:
+                        self.emit_log(f'Tab page close failed: {page_close_error}', 'DEBUG')
                 
                 return success_count > 0
                 
             finally:
                 # Always close context after all tabs complete
+                try:
+                    self.active_browsers.remove(context)
+                except ValueError:
+                    pass
+                try:
+                    self.active_contexts.remove(context)
+                except ValueError:
+                    pass
                 await context.close()
                 
         except Exception as e:
@@ -5352,8 +6277,19 @@ class AutomationWorker(QObject):
 
         retry_proxy   = None
         proxy_retries = 0
+        # C3: consecutive failures drive exponential backoff (2s doubling,
+        # capped at 30s); the slot stops after MAX_CONSECUTIVE_FAILURES.
+        consecutive_failures = 0
+        MAX_CONSECUTIVE_FAILURES = 5
 
         while self.running:
+            if consecutive_failures >= MAX_CONSECUTIVE_FAILURES:
+                self.emit_log(
+                    f'[Browser {browser_index}] ⛔ Stopping slot after '
+                    f'{MAX_CONSECUTIVE_FAILURES} consecutive failures',
+                    'ERROR',
+                )
+                break
             current_proxy  = None
             is_browser_open = False
 
@@ -5426,9 +6362,11 @@ class AutomationWorker(QObject):
                         f'[Browser {browser_index}] ✓ Profile completed successfully '
                         f'(Total: {completed_ref[0]})'
                     )
+                    consecutive_failures = 0
                     retry_proxy   = None
                     proxy_retries = 0
                 else:
+                    consecutive_failures += 1
                     if current_proxy and proxy_manager.proxy_enabled and proxy_retries < 3:
                         self.emit_log(
                             f'[Browser {browser_index}] ✗ Profile failed — retrying with same proxy',
@@ -5446,6 +6384,7 @@ class AutomationWorker(QObject):
 
             except Exception as e:
                 self.emit_log(f'[Browser {browser_index}] ❌ Exception: {e}', 'ERROR')
+                consecutive_failures += 1
 
                 is_proxy_err = 'proxy' in str(e).lower() or 'net::ERR' in str(e)
                 if is_proxy_err:
@@ -5491,6 +6430,18 @@ class AutomationWorker(QObject):
                             f'[Browser {browser_index}] ⟳ Immediately restarting browser...'
                         )
 
+            # C3: exponential backoff after consecutive failures (2s, 4s,
+            # 8s, 16s, capped at 30s) so a fast-failing profile cannot spin
+            # up browsers in a tight loop.
+            if self.running and consecutive_failures > 0:
+                backoff = min(30, 2 * (2 ** (consecutive_failures - 1)))
+                self.emit_log(
+                    f'[Browser {browser_index}] ⏳ Backing off {backoff}s after '
+                    f'{consecutive_failures} consecutive failure(s)',
+                    'WARNING',
+                )
+                await asyncio.sleep(backoff)
+
         self.emit_log(f'[Browser {browser_index}] ■ Browser slot stopped')
 
     async def run_automation(self):
@@ -5524,6 +6475,9 @@ class AutomationWorker(QObject):
         - When any browser closes (manual/proxy failure/any reason), immediately restarts
         - Ensures N browsers are always visible in taskbar, not just in logs
         """
+        # M5: specific Playwright exceptions for the context close in the
+        # nested run_rpa_concurrent finally below (closure-visible).
+        from playwright.async_api import Error as PlaywrightError, TimeoutError as PlaywrightTimeoutError
         try:
             self.emit_log('━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━')
             self.emit_log('RPA MODE: Executing RPA script with visible browsers')
@@ -5533,6 +6487,12 @@ class AutomationWorker(QObject):
             num_concurrent = self.config.get('number_of_browsers', self.config.get('concurrent', 1))
             platforms = self.config.get('platforms', ['windows'])
             enable_consent = self.config.get('enable_consent', True)
+
+            # C2: an empty platforms list crashes every slot on
+            # random.choice(platforms) — abort once, with a clear error.
+            if not platforms:
+                self.emit_log('✗ Cannot start RPA mode: platforms list is empty — select at least one platform', 'ERROR')
+                return
             
             # Create consent manager if enabled
             consent_manager = ConsentManager(self.log_manager) if enable_consent else None
@@ -5588,9 +6548,20 @@ class AutomationWorker(QObject):
                 nonlocal concurrent_counter, active_browser_count
                 retry_proxy = None   # Proxy to retry on crash (None = get fresh from queue)
                 proxy_retries = 0    # Retry counter to avoid infinite loops on same proxy
+                # C3: consecutive failures drive exponential backoff (2s
+                # doubling, capped at 30s); the slot stops after 5.
+                consecutive_failures = 0
+                MAX_CONSECUTIVE_FAILURES = 5
 
                 # Continuous loop - runs indefinitely until stopped or no more proxies
                 while self.running:
+                    if consecutive_failures >= MAX_CONSECUTIVE_FAILURES:
+                        self.emit_log(
+                            f'[Browser {concurrent_num}] ⛔ Stopping slot after '
+                            f'{MAX_CONSECUTIVE_FAILURES} consecutive failures',
+                            'ERROR',
+                        )
+                        break
                     context = None
                     is_browser_open = False
                     used_proxy = None
@@ -5628,11 +6599,16 @@ class AutomationWorker(QObject):
                         )
                         
                         if not context:
-                            self.emit_log(f'[Browser {concurrent_num}] ⚠ Failed to create context, retrying in 2s...', 'WARNING')
+                            # C3: back off (2s doubling, capped at 30s)
+                            # instead of a fixed 2s retry; the slot stops
+                            # after MAX_CONSECUTIVE_FAILURES failures.
+                            consecutive_failures += 1
+                            backoff = min(30, 2 * (2 ** (consecutive_failures - 1)))
+                            self.emit_log(f'[Browser {concurrent_num}] ⚠ Failed to create context, retrying in {backoff}s (failure {consecutive_failures}/{MAX_CONSECUTIVE_FAILURES})...', 'WARNING')
                             # Context creation failed — clear retry so next attempt gets a fresh proxy
                             retry_proxy = None
                             proxy_retries = 0
-                            await asyncio.sleep(2)
+                            await asyncio.sleep(backoff)
                             continue
                         
                         # Store which proxy is in use so we can retry with it on crash
@@ -5669,8 +6645,10 @@ class AutomationWorker(QObject):
                         
                         if success:
                             self.emit_log(f'[Browser {concurrent_num}] ✓ RPA script completed successfully')
+                            consecutive_failures = 0
                         else:
                             self.emit_log(f'[Browser {concurrent_num}] ✗ RPA script had errors', 'WARNING')
+                            consecutive_failures += 1
                         
                         # Script finished (success or clean error) — use fresh proxy next time
                         retry_proxy = None
@@ -5678,7 +6656,8 @@ class AutomationWorker(QObject):
                         
                     except Exception as e:
                         self.emit_log(f'[Browser {concurrent_num}] ❌ Error: {e}', 'ERROR')
-                        
+                        consecutive_failures += 1
+
                         # Decide retry strategy
                         is_proxy_err = 'proxy' in str(e).lower() or 'net::ERR' in str(e)
                         if is_proxy_err:
@@ -5709,8 +6688,8 @@ class AutomationWorker(QObject):
                                 pass
                             try:
                                 await context.close()
-                            except:
-                                pass  # Context might already be closed
+                            except (PlaywrightError, PlaywrightTimeoutError) as context_close_error:
+                                self.emit_log(f'[Browser {concurrent_num}] Context close failed (may already be closed): {context_close_error}', 'DEBUG')
                         
                         # Decide whether to restart immediately
                         should_restart = self.running
@@ -5721,7 +6700,20 @@ class AutomationWorker(QObject):
                         if should_restart:
                             self.emit_log(f'[Browser {concurrent_num}] ⟳ Immediately launching replacement browser...')
                             # Immediate restart — no delay maintains the configured concurrent count
-                
+
+                    # C3: exponential backoff after consecutive failures so
+                    # a fast-failing slot cannot spin up browsers in a loop.
+                    # (The context-creation failure path above backs off
+                    # inline because it uses `continue`.)
+                    if self.running and consecutive_failures > 0:
+                        backoff = min(30, 2 * (2 ** (consecutive_failures - 1)))
+                        self.emit_log(
+                            f'[Browser {concurrent_num}] ⏳ Backing off {backoff}s after '
+                            f'{consecutive_failures} consecutive failure(s)',
+                            'WARNING',
+                        )
+                        await asyncio.sleep(backoff)
+
                 self.emit_log(f'[Browser {concurrent_num}] ■ Browser slot stopped')
             
             try:
@@ -5780,6 +6772,19 @@ class AutomationWorker(QObject):
             high_cpc_target    = self.config.get('high_cpc_target', '')
 
             selected_browser_engines = self.config.get('selected_browser_engines', ['Chromium'])
+
+            # C2: validate the lists every profile indexes into — an empty
+            # one crashes every profile (ZeroDivisionError/IndexError) in a
+            # tight restart loop. Abort once, with a clear error, instead.
+            if not url_list:
+                self.emit_log('✗ Cannot start automation: url_list is empty — add at least one target URL', 'ERROR')
+                return
+            if not platforms:
+                self.emit_log('✗ Cannot start automation: platforms list is empty — select at least one platform', 'ERROR')
+                return
+            if not selected_browser_engines:
+                self.emit_log('✗ Cannot start automation: selected_browser_engines is empty — select at least one browser engine', 'ERROR')
+                return
 
             self.emit_log(f'Configuration: {len(url_list)} URLs, {num_concurrent} concurrent browsers')
             platforms_str = ', '.join(platforms)
@@ -5887,7 +6892,16 @@ class AutomationWorker(QObject):
     
     def run(self):
         """Entry point for thread execution."""
-        asyncio.run(self.run_automation())
+        # H9: keep a handle on the worker event loop so stop() (called from
+        # the GUI thread) can schedule the async force-close on it.
+        loop = asyncio.new_event_loop()
+        asyncio.set_event_loop(loop)
+        self._event_loop = loop
+        try:
+            loop.run_until_complete(self.run_automation())
+        finally:
+            self._event_loop = None
+            loop.close()
 
 
 # ============================================================================
@@ -6020,6 +7034,37 @@ def normalize_action_type(action_type: str) -> str:
     return type_aliases.get(action_type, action_type)
 
 
+_FALLBACK_APP_VERSION = '5.2.1'
+
+
+def load_app_version() -> str:
+    """Return the app version from version.json (single source of truth).
+
+    Falls back to the pinned version when the file is missing or unreadable
+    (e.g. a broken packaged build), so the GUI never shows a stale version.
+    """
+    try:
+        data = json.loads(resource_path('version.json').read_text(encoding='utf-8'))
+        version = str(data.get('version', '')).strip()
+        return version or _FALLBACK_APP_VERSION
+    except Exception:
+        return _FALLBACK_APP_VERSION
+
+
+def _coerce_number(value: Any, default: Any, minimum: Any, maximum: Any,
+                    cast=int) -> Any:
+    """Coerce a script value to a number, clamped to the GUI spin-box range.
+
+    Non-numeric values fall back to ``default`` instead of raising, so a
+    malformed JSON script cannot crash the normalizer.
+    """
+    try:
+        number = cast(value)
+    except (TypeError, ValueError):
+        return default
+    return max(minimum, min(maximum, number))
+
+
 def normalize_step_config(step_type: str, config: Dict[str, Any]) -> Dict[str, Any]:
     """
     Normalize step configuration to internal format.
@@ -6029,75 +7074,239 @@ def normalize_step_config(step_type: str, config: Dict[str, Any]) -> Dict[str, A
     
     # Handle navigate/gotoUrl action
     if step_type == 'navigate':
-        normalized['url'] = config.get('url', config.get('URL', ''))
-        normalized['timeout'] = config.get('timeout', config.get('timeOut', 30000))
+        url = config.get('url', config.get('URL', ''))
+        normalized['url'] = url if isinstance(url, str) else ''
+        normalized['timeout'] = _coerce_number(
+            config.get('timeout', config.get('timeOut', 30000)), 30000, 1000, 120000
+        )
     
     # Handle wait/waitTime action
     elif step_type == 'wait':
         # Support different timeout naming
-        timeout = config.get('timeout', config.get('timeOut', config.get('duration', 1000)))
+        timeout = _coerce_number(config.get('timeout', config.get('timeOut', config.get('duration', 1000))), 1000, 100, 60000)
         
         # Check if it's a range-based wait
-        timeout_type = config.get('timeoutType', config.get('type', 'fixedValue'))
+        # Read the visual builder's 'mode' first ('Fixed'/'Random'); fall back
+        # to the legacy timeoutType/type keys so older scripts still load.
+        mode_raw = config.get('mode', config.get('timeoutType', config.get('type', 'fixedValue')))
+        mode = 'Fixed' if str(mode_raw) in ('Fixed', 'fixedValue') else 'Random'
         
-        if timeout_type == 'fixedValue' or timeout_type == 'Fixed':
+        if mode == 'Fixed':
             normalized['duration'] = timeout
             normalized['min_duration'] = timeout
             normalized['max_duration'] = timeout
         else:
-            # Random range
+            # Random range — preserve the visual builder's min/max durations.
             normalized['duration'] = timeout
-            normalized['min_duration'] = config.get('timeoutMin', config.get('min_duration', timeout))
-            normalized['max_duration'] = config.get('timeoutMax', config.get('max_duration', timeout))
+            normalized['min_duration'] = _coerce_number(
+                config.get('timeoutMin', config.get('min_duration', config.get('minDuration', timeout))),
+                timeout, 100, 60000,
+            )
+            normalized['max_duration'] = _coerce_number(
+                config.get('timeoutMax', config.get('max_duration', config.get('maxDuration', timeout))),
+                timeout, 100, 60000,
+            )
+            if normalized['max_duration'] < normalized['min_duration']:
+                normalized['max_duration'] = normalized['min_duration']
         
-        normalized['mode'] = 'Fixed' if timeout_type == 'fixedValue' else 'Random'
+        normalized['mode'] = mode
     
     # Handle scroll/scrollPage action
     elif step_type == 'scroll':
         # Determine scroll position
         position = config.get('position', 'Intermediate')
-        scroll_type_value = config.get('scrollType', config.get('type', 'position'))
+        if not isinstance(position, str):
+            position = 'Intermediate'
+        # Read the visual builder's scroll_type first; fall back to the
+        # legacy scrollType/type keys (previously a picked 'Auto' was lost).
+        scroll_type_value = config.get(
+            'scroll_type', config.get('scrollType', config.get('type', 'smooth'))
+        )
+        if not isinstance(scroll_type_value, str):
+            scroll_type_value = 'smooth'
+        scroll_type = scroll_type_value.strip().capitalize()
+        if scroll_type not in ('Smooth', 'Auto'):
+            scroll_type = 'Smooth'
         
-        if position == 'bottom':
+        if position.lower() == 'bottom':
             normalized['depth'] = 100
             normalized['position'] = 'Bottom'
-        elif position == 'top':
+        elif position.lower() == 'top':
             normalized['depth'] = 0
             normalized['position'] = 'Top'
         else:
-            normalized['depth'] = config.get('depth', config.get('distance', 50))
+            normalized['depth'] = _coerce_number(
+                config.get('depth', config.get('distance', 50)), 50, 0, 100
+            )
             normalized['position'] = position.capitalize() if position else 'Intermediate'
         
-        # Handle scroll type (animation type, not step type)
-        scroll_type = config.get('type', 'smooth')
-        normalized['scroll_type'] = scroll_type.capitalize() if scroll_type else 'Smooth'
+        # Scroll type (animation type, not step type) — uses scroll_type_value
+        # resolved above so a user-picked 'Auto' survives loading.
+        normalized['scroll_type'] = scroll_type
         
         # Speed settings
-        normalized['min_speed'] = config.get('min_speed', 100)
-        normalized['max_speed'] = config.get('max_speed', 500)
+        normalized['min_speed'] = _coerce_number(config.get('min_speed', 100), 100, 50, 2000)
+        normalized['max_speed'] = _coerce_number(config.get('max_speed', 500), 500, 50, 2000)
     
     # Handle click action
     elif step_type == 'click':
-        normalized['selector'] = config.get('selector', '')
-        normalized['confidence'] = config.get('confidence', 0.8)
+        selector = config.get('selector', '')
+        if not isinstance(selector, str) or not selector.strip():
+            raise ValueError("click step requires a non-empty 'selector'")
+        normalized['selector'] = selector
+        normalized['confidence'] = _coerce_number(
+            config.get('confidence', 0.8), 0.8, 0.0, 1.0, cast=float
+        )
     
     # Handle input action
     elif step_type == 'input':
-        normalized['selector'] = config.get('selector', '')
-        normalized['text'] = config.get('text', config.get('value', ''))
-        normalized['typing_delay'] = config.get('typing_delay', config.get('typingDelay', 100))
+        selector = config.get('selector', '')
+        if not isinstance(selector, str) or not selector.strip():
+            raise ValueError("input step requires a non-empty 'selector'")
+        normalized['selector'] = selector
+        text = config.get('text', config.get('value', ''))
+        normalized['text'] = text if isinstance(text, str) else str(text)
+        normalized['typing_delay'] = _coerce_number(
+            config.get('typing_delay', config.get('typingDelay', 100)), 100, 0, 5000
+        )
     
+    # Handle if action — structured condition fields; nested
+    # then_steps/else_steps are normalized recursively by _normalize_step.
+    elif step_type == 'if':
+        normalized['condition_type'] = config.get(
+            'condition_type', config.get('conditionType', '')
+        )
+        normalized['condition_value'] = config.get(
+            'condition_value', config.get('conditionValue', '')
+        )
+        normalized['condition_selector'] = config.get(
+            'condition_selector', config.get('conditionSelector', '')
+        )
+
+    # Handle forLoopTimes action ('count' is an alias for 'iterations').
+    elif step_type == 'forLoopTimes':
+        normalized['iterations'] = _coerce_number(
+            config.get('iterations', config.get('count', 5)), 5, 0, 1000
+        )
+
+    # Handle forLoopElements action — nested steps are normalized
+    # recursively by _normalize_step.
+    elif step_type == 'forLoopElements':
+        selector = config.get('selector', '')
+        if not isinstance(selector, str) or not selector.strip():
+            raise ValueError("forLoopElements step requires a non-empty 'selector'")
+        normalized['selector'] = selector
+        normalized['max_items'] = _coerce_number(
+            config.get('max_items', config.get('maxItems', 50)), 50, 0, 1000
+        )
+
+    # Handle while action — structured condition fields plus the
+    # max-iterations guard and per-loop timeout; nested steps are
+    # normalized recursively by _normalize_step.
+    elif step_type == 'while':
+        normalized['condition_type'] = config.get(
+            'condition_type', config.get('conditionType', '')
+        )
+        normalized['condition_value'] = config.get(
+            'condition_value', config.get('conditionValue', '')
+        )
+        normalized['condition_selector'] = config.get(
+            'condition_selector', config.get('conditionSelector', '')
+        )
+        normalized['max_iterations'] = _coerce_number(
+            config.get('max_iterations', config.get('maxIterations', 10)),
+            10, 0, 1000,
+        )
+        normalized['timeout'] = _coerce_number(
+            config.get('timeout', 60000), 60000, 1000, 600000
+        )
+
     # For other actions or unmapped properties, copy all config as-is
     else:
         normalized = config.copy()
-    
+
     # Preserve any additional properties not specifically mapped
-    # IMPORTANT: Don't preserve 'type' as it may conflict with step type
+    # IMPORTANT: Don't preserve 'type' as it may conflict with step type.
+    # 'count' is folded into 'iterations' for forLoopTimes, so it is not
+    # preserved separately there.
+    excluded_keys = ['remark', 'description', 'type']
+    if step_type == 'forLoopTimes':
+        excluded_keys.append('count')
     for key, value in config.items():
-        if key not in normalized and key not in ['remark', 'description', 'type']:
+        if key not in normalized and key not in excluded_keys:
             normalized[key] = value
-    
+
     return normalized
+
+
+def _normalize_step(step_data: Any, label: str, _depth: int = 0) -> Optional[Dict[str, Any]]:
+    """Normalize ONE RPA step (flat or config-nested).
+
+    Returns the normalized step, or None for a malformed step (skipped
+    instead of crashing, per P3-4). Nested step lists ('steps' on loops,
+    'then_steps'/'else_steps' on 'if') are normalized recursively with
+    the same rules, so a nested click written as
+    ``{'type': 'click', 'config': {'selector': ...}}`` reaches the
+    executor flattened like a top-level step. Depth is capped so a
+    malformed deeply-nested document cannot recurse forever.
+    Raises ValueError (with the step label attached) for e.g. an empty
+    selector on click/input/forLoopElements.
+    """
+    # Skip malformed steps instead of crashing on .get() (P3-4).
+    if not isinstance(step_data, dict):
+        return None
+    original_type = step_data.get('type', '')
+    if not isinstance(original_type, str):
+        return None
+
+    if _depth > ScriptExecutor.MAX_NESTING_DEPTH:
+        raise ValueError(
+            f'{label}: nested steps too deep '
+            f'(max {ScriptExecutor.MAX_NESTING_DEPTH})'
+        )
+
+    # Normalize the type
+    step_type = normalize_action_type(original_type)
+
+    # Get config (might be nested or flat)
+    if 'config' in step_data:
+        config = step_data.get('config', {})
+    else:
+        # Config is flat (properties at step level)
+        config = {k: v for k, v in step_data.items() if k != 'type'}
+    if not isinstance(config, dict):
+        return None
+
+    # Normalize the config (raises ValueError for e.g. an empty selector).
+    try:
+        normalized_config = normalize_step_config(step_type, config)
+    except ValueError as exc:
+        raise ValueError(f'{label}: {exc}') from exc
+
+    # Recursively normalize nested step lists.
+    for nested_key in ('steps', 'then_steps', 'else_steps'):
+        nested = normalized_config.get(nested_key)
+        if nested is None:
+            continue
+        if not isinstance(nested, list):
+            # Malformed shape: validation rejects it on the load/save
+            # paths; drop it here so the run path cannot crash on it.
+            del normalized_config[nested_key]
+            continue
+        normalized_nested = []
+        for nested_index, nested_step in enumerate(nested, 1):
+            child = _normalize_step(
+                nested_step, f'{label}.{nested_key}[{nested_index}]',
+                _depth + 1,
+            )
+            if child is not None:
+                normalized_nested.append(child)
+        normalized_config[nested_key] = normalized_nested
+
+    return {
+        'type': step_type,
+        **normalized_config
+    }
 
 
 def normalize_rpa_script(data: Any) -> Dict[str, Any]:
@@ -6121,33 +7330,18 @@ def normalize_rpa_script(data: Any) -> Dict[str, Any]:
     else:
         # Invalid format
         return {'name': 'Invalid Script', 'steps': []}
+
+    # 'steps' itself must be a list (dict/None/str here is a wrong shape,
+    # not a script) — return the Invalid Script sentinel instead of raising.
+    if not isinstance(steps_data, list):
+        return {'name': 'Invalid Script', 'steps': []}
     
-    # Normalize each step
+    # Normalize each step (recursing into nested step lists).
     normalized_steps = []
-    for step_data in steps_data:
-        # Get the original type
-        original_type = step_data.get('type', '')
-        
-        # Normalize the type
-        step_type = normalize_action_type(original_type)
-        
-        # Get config (might be nested or flat)
-        if 'config' in step_data:
-            config = step_data.get('config', {})
-        else:
-            # Config is flat (properties at step level)
-            config = {k: v for k, v in step_data.items() if k != 'type'}
-        
-        # Normalize the config
-        normalized_config = normalize_step_config(step_type, config)
-        
-        # Create normalized step
-        normalized_step = {
-            'type': step_type,
-            **normalized_config
-        }
-        
-        normalized_steps.append(normalized_step)
+    for index, step_data in enumerate(steps_data, 1):
+        normalized_step = _normalize_step(step_data, f'RPA step {index}')
+        if normalized_step is not None:
+            normalized_steps.append(normalized_step)
     
     # Return in expected format
     return {
@@ -6204,7 +7398,14 @@ def normalize_playwright_cookies(raw_cookies: Any) -> tuple[List[Dict[str, Any]]
 
         for bool_key in ('httpOnly', 'secure'):
             bool_value = cookie.get(bool_key)
-            if bool_value is not None:
+            if bool_value is None:
+                continue
+            if isinstance(bool_value, str):
+                # bool("false") is True — parse the string properly.
+                normalized_cookie[bool_key] = (
+                    bool_value.strip().lower() not in ('', 'false', '0', 'no', 'off')
+                )
+            else:
                 normalized_cookie[bool_key] = bool(bool_value)
 
         same_site = cookie.get('sameSite')
@@ -6212,6 +7413,12 @@ def normalize_playwright_cookies(raw_cookies: Any) -> tuple[List[Dict[str, Any]]
             same_site_clean = same_site_map.get(same_site.strip().lower(), '')
             if same_site_clean in valid_same_site:
                 normalized_cookie['sameSite'] = same_site_clean
+
+        # Playwright drops sameSite='None' cookies that are not Secure —
+        # reject them here instead of silently losing the session cookie.
+        if normalized_cookie.get('sameSite') == 'None' and not normalized_cookie.get('secure', False):
+            skipped += 1
+            continue
 
         normalized.append(normalized_cookie)
 
@@ -6241,9 +7448,6 @@ class AppGUI(QMainWindow):
         self.log_manager = LogManager()
         self.automation_thread = None
         self.automation_worker = None
-        # Initialize confidence_input with default value (since sponsored tab is removed)
-        self.confidence_input = QDoubleSpinBox()
-        self.confidence_input.setValue(0.7)
         # Create a reusable proxy manager for counting
         self._proxy_count_manager = ProxyManager()
         # Initialize storage for imported useragents and cookies
@@ -6263,15 +7467,44 @@ class AppGUI(QMainWindow):
     def handle_browser_setup(self, success: bool, message: str) -> None:
         """Update the GUI when background browser provisioning completes."""
         if success:
+            self.retry_browser_setup_btn.setVisible(False)
             self.start_btn.setEnabled(True)
             self.start_btn.setToolTip("")
             self.statusBar().showMessage(message, 5000)
         else:
+            # Never leave Start disabled with only a tooltip — offer an
+            # in-app retry (P3-13) instead of telling the user to restart.
+            self.retry_browser_setup_btn.setVisible(True)
             self.statusBar().showMessage(
-                f"{message} Close and retry after checking your internet connection.",
+                f"{message} Use 'Retry browser setup' to try again.",
                 15000,
             )
             self.start_btn.setToolTip(message)
+
+    def retry_browser_setup(self) -> None:
+        """Re-run browser provisioning without restarting the app."""
+        existing_thread = getattr(self, '_browser_thread', None)
+        if existing_thread is not None and existing_thread.isRunning():
+            self.statusBar().showMessage('Browser setup is already running…', 5000)
+            return
+        self.retry_browser_setup_btn.setVisible(False)
+        self.start_btn.setEnabled(False)
+        self.start_btn.setToolTip(
+            'Browser components must finish installing before automation can start.'
+        )
+        self.statusBar().showMessage('Retrying browser setup…')
+        browser_thread = QThread(self)
+        browser_worker = _BrowserSetupWorker()
+        browser_worker.moveToThread(browser_thread)
+        browser_thread.started.connect(browser_worker.run)
+        browser_worker.status.connect(self.handle_browser_status)
+        browser_worker.finished.connect(self.handle_browser_setup)
+        browser_worker.finished.connect(browser_thread.quit)
+        browser_worker.finished.connect(browser_worker.deleteLater)
+        browser_thread.finished.connect(browser_thread.deleteLater)
+        self._browser_thread = browser_thread
+        self._browser_worker = browser_worker
+        browser_thread.start()
 
     @Slot(str)
     def handle_browser_status(self, message: str) -> None:
@@ -6279,7 +7512,7 @@ class AppGUI(QMainWindow):
     
     def init_ui(self):
         """Initialize the user interface."""
-        self.setWindowTitle('HUMANEX BOT v5.0')
+        self.setWindowTitle(f'HUMANEX BOT v{load_app_version()}')
         self.setWindowIcon(QIcon(str(resource_path('assets', 'humanex_bot_v5.ico'))))
         screen = QApplication.primaryScreen()
         available = screen.availableGeometry() if screen else None
@@ -6300,7 +7533,7 @@ class AppGUI(QMainWindow):
         # Apply modern color scheme
         self.setStyleSheet("""
             QMainWindow {
-                background-color: #f5f5f5;
+                background-color: #f7f8fa;
             }
             QGroupBox {
                 font-weight: bold;
@@ -6333,7 +7566,7 @@ class AppGUI(QMainWindow):
                 color: #000000;
             }
             QLineEdit:focus, QTextEdit:focus, QSpinBox:focus, QDoubleSpinBox:focus, QComboBox:focus {
-                border: 2px solid #3498db;
+                border: 2px solid #0f766e;
             }
             QComboBox::drop-down {
                 subcontrol-origin: padding;
@@ -6354,7 +7587,7 @@ class AppGUI(QMainWindow):
             QComboBox QAbstractItemView {
                 background-color: white;
                 color: #000000;
-                selection-background-color: #3498db;
+                selection-background-color: #0f766e;
                 selection-color: white;
                 border: 1px solid #d0d0d0;
                 outline: 0;
@@ -6364,12 +7597,12 @@ class AppGUI(QMainWindow):
                 padding: 5px;
             }
             QComboBox QAbstractItemView::item:selected {
-                background-color: #3498db;
+                background-color: #0f766e;
                 color: white;
             }
             QComboBox QAbstractItemView::item:hover {
-                background-color: #5dade2;
-                color: white;
+                background-color: #99f6e4;
+                color: #1a1d21;
             }
             QSpinBox::up-button, QDoubleSpinBox::up-button {
                 subcontrol-origin: border;
@@ -6431,6 +7664,17 @@ class AppGUI(QMainWindow):
         main_layout.addWidget(self.content_panel)
         main_layout.setStretch(0, 0)
         main_layout.setStretch(1, 1)
+
+        # In-app retry for browser provisioning (P3-13). Hidden until the
+        # background browser setup fails, so Start is never left disabled
+        # with only a tooltip and no way forward.
+        self.retry_browser_setup_btn = QPushButton('🔄 Retry browser setup')
+        self.retry_browser_setup_btn.setVisible(False)
+        self.retry_browser_setup_btn.setStyleSheet(
+            'background-color: #0f766e; color: white; padding: 6px 12px; font-weight: bold;'
+        )
+        self.retry_browser_setup_btn.clicked.connect(self.retry_browser_setup)
+        self.statusBar().addPermanentWidget(self.retry_browser_setup_btn)
     
     def create_sidebar(self) -> QWidget:
         """Create the original HumanexBot sidebar navigation."""
@@ -6451,11 +7695,11 @@ class AppGUI(QMainWindow):
             }
             QPushButton:hover {
                 background-color: #34495e;
-                border-left: 4px solid #3498db;
+                border-left: 4px solid #2dd4bf;
             }
             QPushButton:checked {
                 background-color: #34495e;
-                border-left: 4px solid #3498db;
+                border-left: 4px solid #2dd4bf;
                 font-weight: bold;
             }
             QLabel {
@@ -6524,12 +7768,12 @@ class AppGUI(QMainWindow):
         footer_layout.setContentsMargins(15, 15, 15, 15)
         footer_layout.setSpacing(5)
         
-        version_label = QLabel('v5.0 • 2026')
+        version_label = QLabel(f'v{load_app_version()} • 2026')
         version_label.setAlignment(Qt.AlignCenter)
         version_label.setStyleSheet('color: #7f8c8d; font-size: 11px;')
         footer_layout.addWidget(version_label)
         
-        credit_label = QLabel('Made with <a href="https://humanexbot.com" style="color: #3498db; text-decoration: none;">HumanexBot</a>')
+        credit_label = QLabel('Made with <a href="https://humanexbot.com" style="color: #2dd4bf; text-decoration: none;">HumanexBot</a>')
         credit_label.setAlignment(Qt.AlignCenter)
         credit_label.setStyleSheet('color: #7f8c8d; font-size: 10px;')
         credit_label.setOpenExternalLinks(True)
@@ -7302,6 +8546,9 @@ class AppGUI(QMainWindow):
         else:
             # Re-enable HIGH CPC/CPM Visit mode when RPA is disabled
             self.visit_high_cpc_radio.setEnabled(True)
+            # Restore the user's previous HIGH CPC choice (P3-11).
+            if hasattr(self, '_high_cpc_previous_state'):
+                self.visit_high_cpc_radio.setChecked(self._high_cpc_previous_state)
         
         # Disable/enable URL input
         self.url_input.setEnabled(not disable_features)
@@ -7364,39 +8611,20 @@ class AppGUI(QMainWindow):
         # Hide URL group for HIGH CPC visits since we use HIGH CPC settings instead
         if checked:
             self.url_group.setVisible(False)
-            self.emit_log('ℹ️ Target URLs mode disabled - using HIGH CPC/CPM Mode target domain')
+            # AppGUI has no emit_log (that lives on AutomationWorker) — log
+            # via LogManager and show it in the log display (P3-14).
+            self.append_log(self.log_manager.log(
+                'ℹ️ Target URLs mode disabled - using HIGH CPC/CPM Mode target domain'
+            ))
         else:
             # Show URL group when not HIGH CPC visit (unless it's search visit)
             if not self.visit_search_radio.isChecked():
                 self.url_group.setVisible(True)
         
     
-    def toggle_high_cpc_inputs(self, enabled: bool):
-        """Toggle HIGH CPC/CPM mode input fields.
-        
-        When HIGH CPC/CPM mode is enabled, Target URLs mode should be disabled
-        since we're already providing a targeted domain in the HIGH CPC settings.
-        """
-        # Enable/disable HIGH CPC input fields
-        self.high_cpc_url_input.setEnabled(enabled)
-        self.high_cpc_target_input.setEnabled(enabled)
-        self.high_cpc_stay_time_input.setEnabled(enabled)
-        
-        # When HIGH CPC mode is enabled, disable Target URLs section
-        # since we're providing the target domain in HIGH CPC settings
-        if enabled:
-            self.url_group.setEnabled(False)
-            self.url_input.setEnabled(False)
-            self.url_list_widget.setEnabled(False)
-            self.emit_log('ℹ️ Target URLs mode disabled - using HIGH CPC/CPM Mode target domain')
-        else:
-            # Re-enable Target URLs section when HIGH CPC mode is disabled
-            self.url_group.setEnabled(True)
-            self.url_input.setEnabled(True)
-            self.url_list_widget.setEnabled(True)
-            
-            
-    
+    # NOTE: toggle_high_cpc_inputs was removed (P3-14/P3-20) — it had no
+    # caller anywhere in the file and called self.emit_log, which does not
+    # exist on AppGUI (emit_log lives on AutomationWorker).
     def create_proxy_tab(self) -> QWidget:
         """Create proxy settings tab."""
         # Create scroll area wrapper
@@ -7453,7 +8681,7 @@ class AppGUI(QMainWindow):
             QComboBox QAbstractItemView {
                 color: #000000;
                 background-color: #ffffff;
-                selection-background-color: #3498db;
+                selection-background-color: #0f766e;
                 selection-color: #ffffff;
             }
         """)
@@ -7551,7 +8779,11 @@ class AppGUI(QMainWindow):
         )
         if file_path:
             try:
-                with open(file_path, 'r') as f:
+                # Refuse oversized files instead of reading an unbounded
+                # file into the editor (P3-22).
+                if os.path.getsize(file_path) > 5 * 1024 * 1024:
+                    raise ValueError('Proxy file is larger than 5 MB.')
+                with open(file_path, 'r', encoding='utf-8') as f:
                     proxies = f.read()
                     current_text = self.proxy_list_input.toPlainText()
                     if current_text.strip():
@@ -7559,7 +8791,7 @@ class AppGUI(QMainWindow):
                     else:
                         self.proxy_list_input.setPlainText(proxies)
                 self.update_proxy_count()
-                self.log_manager.log('INFO', f'Imported proxies from {file_path}')
+                self.log_manager.log(f'Imported proxies from {file_path}')
             except Exception as e:
                 QMessageBox.warning(self, 'Error', f'Failed to import proxies: {str(e)}')
     
@@ -7755,7 +8987,7 @@ class AppGUI(QMainWindow):
             QComboBox QAbstractItemView {
                 background-color: white;
                 color: black;
-                selection-background-color: #3498db;
+                selection-background-color: #0f766e;
                 selection-color: white;
                 border: 1px solid #ccc;
             }
@@ -7818,7 +9050,7 @@ class AppGUI(QMainWindow):
                 font-size: 12px;
             }
         """)
-        self.script_editor.textChanged.connect(self.sync_json_to_visual)
+        self.script_editor.textChanged.connect(self._on_script_text_changed)
         json_layout.addWidget(self.script_editor)
         
         script_tabs.addTab(json_widget, 'JSON Editor')
@@ -8033,6 +9265,8 @@ class AppGUI(QMainWindow):
         
         self.log_display = QTextEdit()
         self.log_display.setReadOnly(True)
+        # Bound log memory on long runs (P3-17).
+        self.log_display.setMaximumBlockCount(5000)
         self.log_display.setAcceptRichText(True)
         self.log_display.setUndoRedoEnabled(False)
         self.log_display.setLineWrapMode(QTextEdit.NoWrap)
@@ -8043,7 +9277,7 @@ class AppGUI(QMainWindow):
             ' border: 1px solid #d0d0d0;'
             ' border-radius: 6px;'
             ' padding: 10px;'
-            ' selection-background-color: #3498db;'
+            ' selection-background-color: #0f766e;'
             ' selection-color: #ffffff;'
             ' font-family: "Consolas", "Cascadia Mono", "Courier New", monospace;'
             ' font-size: 12px;'
@@ -8086,7 +9320,7 @@ class AppGUI(QMainWindow):
                 logo_label.setAlignment(Qt.AlignCenter)
         except Exception as e:
             # Fallback to text-based logo if the supplied asset is unavailable.
-            logo_text = QLabel('HUMANEX BOT v5.0')
+            logo_text = QLabel(f'HUMANEX BOT v{load_app_version()}')
             logo_text.setFont(QFont('Arial', 16, QFont.Bold))
             logo_text.setAlignment(Qt.AlignCenter)
             logo_text.setStyleSheet('color: #2c3e50; padding: 10px;')
@@ -8109,6 +9343,15 @@ class AppGUI(QMainWindow):
     def start_automation(self):
         """Start the automation process."""
         try:
+            # Never start a second run while one is active (P3-7): a second
+            # invocation used to overwrite automation_thread/worker and
+            # orphan the first run's thread and browsers.
+            if self.automation_worker is not None and getattr(self.automation_worker, 'running', False):
+                self.log_manager.log('Automation is already running — ignoring duplicate start request.', 'WARNING')
+                return
+            if self.automation_thread is not None and self.automation_thread.isRunning():
+                self.log_manager.log('Automation thread is still running — ignoring duplicate start request.', 'WARNING')
+                return
             # Security checks
             if SECURITY_AVAILABLE and self.security_manager:
                 # Rate limiting check
@@ -8140,6 +9383,69 @@ class AppGUI(QMainWindow):
                 else:
                     # User chose not to enable RPA mode, continue with normal mode
                     pass
+
+            # One shared base config for both modes (P3-8): RPA runs used to
+            # omit keys normal mode sets (selected_browser_engines,
+            # random_ad_clicking_enabled, ad_selectors, content_ratio,
+            # visit_type, ...), which the worker indexes directly. Each
+            # branch below only adds/overrides its mode-specific keys.
+            base_config = {
+                'number_of_browsers': self.get_selected_browser_count(),
+                'zoom_out_enabled': self.zoom_out_enabled.isChecked(),
+                'zoom_out_percent': self.zoom_level_combo.currentData(),
+                'auto_grid_layout': AUTO_GRID_LAYOUT_DEFAULT,
+                'enable_smart_tiling': ENABLE_SMART_TILING_DEFAULT,
+                'compact_window_width': COMPACT_WINDOW_WIDTH_DEFAULT,
+                'compact_window_height': COMPACT_WINDOW_HEIGHT_DEFAULT,
+                'window_spacing': WINDOW_SPACING_DEFAULT,
+                'auto_zoom': AUTO_ZOOM_DEFAULT,
+                'proxy_enabled': self.proxy_enabled_check.isChecked(),
+                'proxy_type': self.proxy_type_combo.currentText(),
+                'proxy_list': self.proxy_list_input.toPlainText(),
+                'headless': False,  # Always visible
+                'device_mode': self.device_mode_combo.currentData(),
+                'device_orientation': self.device_orientation_combo.currentData(),
+                'platforms': [self.device_mode_combo.currentData()],
+                'imported_useragents': self.imported_useragents,
+                'imported_cookies': self.imported_cookies,
+                'content_ratio': self.content_ratio_input.value(),
+                'visit_type': 'direct',
+                'url_list': [],
+                'random_time_enabled': self.random_time_enabled.isChecked(),
+                'stay_time': self.stay_time_input.value(),
+                'min_time_spend': self.min_time_input.value(),
+                'max_time_spend': self.max_time_input.value(),
+                'random_ad_clicking_enabled': self.enable_random_ad_clicking.isChecked(),
+                'random_click_ratio': self.random_click_ratio_slider.value(),
+                'ad_selectors': self._get_ad_selector_data_from_widget(),
+                'selected_browser_engines': [
+                    e for e, chk in [
+                        ('Chromium', self.engine_chromium_check),
+                        ('Firefox', self.engine_firefox_check),
+                    ] if chk.isChecked()
+                ] or ['Chromium'],  # Fall back to Chromium when nothing selected
+                'referral_sources': [],
+                'utm_campaign': '',
+                'utm_medium': 'social',
+                'utm_term': '',
+                'utm_content': '',
+                'search_keyword': '',
+                'target_domain': '',
+                'search_engine': 'Google',
+                'enable_interaction': self.enable_interaction.isChecked(),
+                'enable_extra_pages': self.enable_extra_pages.isChecked(),
+                'max_pages': self.max_pages_input.value(),
+                'scroll_depth': self.scroll_depth_input.value(),
+                'enable_mouse_movement': self.enable_mouse_movement.isChecked(),
+                'enable_idle_pauses': self.enable_idle_pauses.isChecked(),
+                'enable_consent': self.enable_consent.isChecked(),
+                'enable_popups': self.enable_popups.isChecked(),
+                'enable_text_highlight': self.enable_text_highlight.isChecked(),
+                'high_cpc_enabled': False,
+                'high_cpc_url': '',
+                'high_cpc_target': '',
+                'high_cpc_stay_time': 0,
+            }
             
             if rpa_mode_enabled:
                 # RPA Mode: Only RPA script and proxy are used
@@ -8171,28 +9477,12 @@ class AppGUI(QMainWindow):
                     QMessageBox.warning(self, 'Invalid JSON', f'RPA script has invalid JSON syntax: {str(e)}')
                     return
                 
-                # Collect configuration for RPA mode (only proxy settings)
+                # RPA mode inherits every shared key from base_config and
+                # only adds its script (P3-8).
                 config = {
+                    **base_config,
                     'rpa_mode': True,
                     'rpa_script': rpa_script,
-                    'number_of_browsers': self.get_selected_browser_count(),  # Number of browser windows
-                    'zoom_out_enabled': self.zoom_out_enabled.isChecked(),
-                    'zoom_out_percent': self.zoom_level_combo.currentData(),
-                    'auto_grid_layout': AUTO_GRID_LAYOUT_DEFAULT,
-                    'enable_smart_tiling': ENABLE_SMART_TILING_DEFAULT,
-                    'compact_window_width': COMPACT_WINDOW_WIDTH_DEFAULT,
-                    'compact_window_height': COMPACT_WINDOW_HEIGHT_DEFAULT,
-                    'window_spacing': WINDOW_SPACING_DEFAULT,
-                    'auto_zoom': AUTO_ZOOM_DEFAULT,
-                    'proxy_enabled': self.proxy_enabled_check.isChecked(),
-                    'proxy_type': self.proxy_type_combo.currentText(),
-                    'proxy_list': self.proxy_list_input.toPlainText(),
-                    'headless': False,  # Always visible
-                    'device_mode': self.device_mode_combo.currentData(),
-                    'device_orientation': self.device_orientation_combo.currentData(),
-                    'platforms': [self.device_mode_combo.currentData()],
-                    'imported_useragents': self.imported_useragents,
-                    'imported_cookies': self.imported_cookies,
                 }
                 
                 self.log_manager.log('━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━')
@@ -8324,33 +9614,13 @@ class AppGUI(QMainWindow):
                         self.log_manager.log('ℹ️ No campaign name provided. Basic referral traffic will be used without UTM tracking.', 'INFO')
 
                 
-                selected_platforms = [self.device_mode_combo.currentData()]
                 
-                # Collect configuration
+                # Normal mode inherits every shared key from base_config and
+                # only overrides the visit-specific ones (P3-8).
                 config = {
+                    **base_config,
                     'rpa_mode': False,
                     'url_list': url_list,
-                    'random_time_enabled': self.random_time_enabled.isChecked(),
-                    'stay_time': self.stay_time_input.value(),
-                    'min_time_spend': self.min_time_input.value(),
-                    'max_time_spend': self.max_time_input.value(),
-                    'number_of_browsers': self.get_selected_browser_count(),
-                    'zoom_out_enabled': self.zoom_out_enabled.isChecked(),
-                    'zoom_out_percent': self.zoom_level_combo.currentData(),
-                    'auto_grid_layout': AUTO_GRID_LAYOUT_DEFAULT,
-                    'enable_smart_tiling': ENABLE_SMART_TILING_DEFAULT,
-                    'compact_window_width': COMPACT_WINDOW_WIDTH_DEFAULT,
-                    'compact_window_height': COMPACT_WINDOW_HEIGHT_DEFAULT,
-                    'window_spacing': WINDOW_SPACING_DEFAULT,
-                    'auto_zoom': AUTO_ZOOM_DEFAULT,
-                    'content_ratio': self.content_ratio_input.value(),
-                    'platforms': selected_platforms,
-                    'device_mode': self.device_mode_combo.currentData(),
-                    'device_orientation': self.device_orientation_combo.currentData(),
-                    'headless': False,  # Always False - browser must be visible
-                    'proxy_enabled': self.proxy_enabled_check.isChecked(),
-                    'proxy_type': self.proxy_type_combo.currentText(),
-                    'proxy_list': self.proxy_list_input.toPlainText(),
                     # Proxy rotation removed - each browser uses fixed proxy
                     'visit_type': visit_type,
                     'search_keyword': self.search_keyword_input.text().strip() if visit_type == 'search' else '',
@@ -8361,32 +9631,11 @@ class AppGUI(QMainWindow):
                     'utm_medium': utm_medium,
                     'utm_term': utm_term,
                     'utm_content': utm_content,
-                    'enable_interaction': self.enable_interaction.isChecked(),
-                    'enable_extra_pages': self.enable_extra_pages.isChecked(),
-                    'max_pages': self.max_pages_input.value(),
-                    'scroll_depth': self.scroll_depth_input.value(),
-                    'enable_mouse_movement': self.enable_mouse_movement.isChecked(),
-                    'enable_idle_pauses': self.enable_idle_pauses.isChecked(),
-                    'enable_consent': self.enable_consent.isChecked(),
-                    'enable_popups': self.enable_popups.isChecked(),
-                    'enable_text_highlight': self.enable_text_highlight.isChecked(),
-                    'imported_useragents': self.imported_useragents,
-                    'imported_cookies': self.imported_cookies,
                     # HIGH CPC/CPM Mode configuration
                     'high_cpc_enabled': high_cpc_enabled,
                     'high_cpc_url': self.high_cpc_url_input.text().strip(),
                     'high_cpc_target': self.high_cpc_target_input.text().strip(),
                     'high_cpc_stay_time': self.high_cpc_stay_time_input.value(),
-                    # Random ad click configuration
-                    'random_ad_clicking_enabled': self.enable_random_ad_clicking.isChecked(),
-                    'random_click_ratio': self.random_click_ratio_slider.value(),
-                    'ad_selectors': self._get_ad_selector_data_from_widget(),
-                    'selected_browser_engines': [
-                        e for e, chk in [
-                            ('Chromium', self.engine_chromium_check),
-                            ('Firefox', self.engine_firefox_check),
-                        ] if chk.isChecked()
-                    ] or ['Chromium'],  # Fall back to Chromium when nothing selected
                 }
             
             # Update UI
@@ -8437,32 +9686,67 @@ class AppGUI(QMainWindow):
         if self.automation_worker:
             self.automation_worker.stop()
             self.append_log('Stop requested...')
-    
+            # If the worker never finishes, automation_finished never fires
+            # and Start would stay disabled forever — arm a fallback (P3-7).
+            from PySide6.QtCore import QTimer
+            QTimer.singleShot(5000, self._on_stop_timeout)
+
+    def _on_stop_timeout(self):
+        """UI fallback: re-enable Start if a stop never completed."""
+        if self.automation_worker is not None and getattr(self.automation_worker, 'running', False):
+            self.log_manager.log(
+                'Stop timed out after 5 seconds — the worker did not finish. '
+                'Start has been re-enabled; the run may still be stopping in the background.',
+                'WARNING',
+            )
+            self.start_btn.setEnabled(True)
+            self.stop_btn.setEnabled(False)
+            self.status_label.setText('📊 Status: Stop timed out — see logs')
+            self.status_label.setStyleSheet('padding: 10px; background-color: #b7791f; color: white; border-radius: 5px; font-weight: bold;')
+
     def automation_finished(self):
         """Handle automation completion."""
         self.start_btn.setEnabled(True)
         self.stop_btn.setEnabled(False)
         self.status_label.setText('📊 Status: Ready')
         self.status_label.setStyleSheet('padding: 10px; background-color: #e0e0e0; border-radius: 5px; font-weight: bold;')
-        
+
         if self.automation_thread:
             self.automation_thread.quit()
-            self.automation_thread.wait()
+            # Never block the GUI thread forever (P3-2): give the worker
+            # 5 s to exit, then terminate as a last resort.
+            if not self.automation_thread.wait(5000):
+                self.log_manager.log(
+                    'Automation thread did not stop within 5 seconds — terminating it.',
+                    'WARNING',
+                )
+                self.automation_thread.terminate()
+                self.automation_thread.wait(2000)
             self.automation_thread = None
-        
+
         self.automation_worker = None
     
     def append_log(self, log_entry: str):
         """Append log to display with color coding."""
+        # Readable on the white log background (P3-3): INFO was near-white
+        # #e8f5e9 and WARNING #ffd93d was near-unreadable.
         level_colors = {
-            'ERROR': '#ff6b6b',
-            'WARNING': '#ffd93d',
-            'DEBUG': '#78a9ff',
-            'INFO': '#e8f5e9',
+            'ERROR': '#c62828',
+            'WARNING': '#b7791f',
+            'DEBUG': '#1565c0',
+            'INFO': '#2e7d32',
         }
+        # Match the level marker only at the start of the entry (after the
+        # '[timestamp] ' prefix) — not a '[INFO]' substring inside user
+        # content later in the message (P3-22).
         level = 'INFO'
+        rest = log_entry
+        if rest.startswith('['):
+            closing = rest.find(']')
+            if closing != -1:
+                rest = rest[closing + 1:].lstrip()
         for candidate in level_colors:
-            if f'[{candidate}]' in log_entry:
+            if rest.startswith(f'[{candidate}]'):
                 level = candidate
                 break
 
@@ -8494,6 +9778,10 @@ class AppGUI(QMainWindow):
             # Validate JSON and the basic script shape before writing it.
             raw_data = json.loads(script_text)
             validate_rpa_script_data(raw_data)
+
+            # Normalize before writing so save/load round-trip is consistent
+            # (load_script normalizes on read; a raw save would drift).
+            script_text = json.dumps(normalize_rpa_script(raw_data), indent=2)
             
             file_path, _ = QFileDialog.getSaveFileName(
                 self, 'Save Script', '', 'JSON Files (*.json)'
@@ -8641,7 +9929,12 @@ class AppGUI(QMainWindow):
             mode_combo = QComboBox()
             mode_combo.addItems(['Fixed', 'Random'])
             mode_combo.setCurrentText(config.get('mode', 'Fixed'))
-            mode_combo.currentTextChanged.connect(lambda text: self.update_step_config(step, 'mode', text))
+            # Rebuild the panel when the mode changes so Max Duration
+            # appears as soon as Random is selected (P3-12).
+            mode_combo.currentTextChanged.connect(
+                lambda text: (self.update_step_config(step, 'mode', text),
+                              self.show_step_config(step))
+            )
             self.step_config_layout.addRow('Timeout Waiting:', mode_combo)
             
             duration_input = QSpinBox()
@@ -8705,16 +9998,35 @@ class AppGUI(QMainWindow):
             self.step_config_layout.addRow('Text:', text_input)
         
         elif step_type == 'if':
-            # Statement If configuration
-            condition_input = QLineEdit(config.get('condition', ''))
-            condition_input.setPlaceholderText('e.g., page.locator(".element").is_visible()')
-            condition_input.textChanged.connect(lambda text: self.update_step_config(step, 'condition', text))
-            self.step_config_layout.addRow('Condition:', condition_input)
-            
-            selector_input = QLineEdit(config.get('selector', ''))
-            selector_input.setPlaceholderText('Optional: CSS selector to check')
-            selector_input.textChanged.connect(lambda text: self.update_step_config(step, 'selector', text))
-            self.step_config_layout.addRow('Selector:', selector_input)
+            # Statement If configuration — structured condition (see
+            # ScriptExecutor._evaluate_condition). The old free-text
+            # 'condition' field held Playwright code, which is never
+            # evaluated; a legacy value is still honoured as an
+            # element-exists check on the selector it names.
+            condition_type_combo = QComboBox()
+            condition_type_combo.addItems(['element_exists', 'text_contains', 'url_contains', 'title_contains'])
+            condition_type_combo.setCurrentText(config.get('condition_type', 'element_exists'))
+            condition_type_combo.currentTextChanged.connect(lambda text: self.update_step_config(step, 'condition_type', text))
+            self.step_config_layout.addRow('Condition Type:', condition_type_combo)
+
+            condition_value_input = QLineEdit(config.get('condition_value', ''))
+            condition_value_input.setPlaceholderText('Text / URL fragment to look for')
+            condition_value_input.textChanged.connect(lambda text: self.update_step_config(step, 'condition_value', text))
+            self.step_config_layout.addRow('Condition Value:', condition_value_input)
+
+            condition_selector_input = QLineEdit(config.get('condition_selector', ''))
+            condition_selector_input.setPlaceholderText('CSS selector (element_exists / text_contains)')
+            condition_selector_input.textChanged.connect(lambda text: self.update_step_config(step, 'condition_selector', text))
+            self.step_config_layout.addRow('Condition Selector:', condition_selector_input)
+
+            if config.get('condition'):
+                legacy_note = QLabel(f"Legacy condition {config.get('condition')!r} is still honoured as an element-exists check; the fields above take precedence when set.")
+                legacy_note.setWordWrap(True)
+                self.step_config_layout.addRow('Note:', legacy_note)
+
+            nested_note = QLabel('Then/else steps (then_steps / else_steps) are edited in the JSON editor.')
+            nested_note.setWordWrap(True)
+            self.step_config_layout.addRow('Nested Steps:', nested_note)
         
         elif step_type == 'forLoopElements':
             # For Loop Elements configuration
@@ -8728,6 +10040,10 @@ class AppGUI(QMainWindow):
             max_items_input.setValue(config.get('max_items', 10))
             max_items_input.valueChanged.connect(lambda val: self.update_step_config(step, 'max_items', val))
             self.step_config_layout.addRow('Max Items:', max_items_input)
+
+            nested_note = QLabel('Nested steps (steps) run once per matched element — edit them in the JSON editor. A click/input step with no selector acts on the current element. Capped at 50 elements per run.')
+            nested_note.setWordWrap(True)
+            self.step_config_layout.addRow('Nested Steps:', nested_note)
         
         elif step_type == 'forLoopTimes':
             # For Loop Times configuration
@@ -8736,19 +10052,87 @@ class AppGUI(QMainWindow):
             iterations_input.setValue(config.get('iterations', 5))
             iterations_input.valueChanged.connect(lambda val: self.update_step_config(step, 'iterations', val))
             self.step_config_layout.addRow('Iterations:', iterations_input)
+
+            nested_note = QLabel('Nested steps (steps) repeat once per iteration — edit them in the JSON editor. Capped at 100 iterations per run.')
+            nested_note.setWordWrap(True)
+            self.step_config_layout.addRow('Nested Steps:', nested_note)
         
         elif step_type == 'while':
-            # While Loop configuration
-            condition_input = QLineEdit(config.get('condition', ''))
-            condition_input.setPlaceholderText('e.g., element.is_visible()')
-            condition_input.textChanged.connect(lambda text: self.update_step_config(step, 'condition', text))
-            self.step_config_layout.addRow('Condition:', condition_input)
-            
+            # While Loop configuration — structured condition (see
+            # ScriptExecutor._evaluate_condition); the old free-text
+            # 'condition' field held Playwright code, which is never
+            # evaluated.
+            condition_type_combo = QComboBox()
+            condition_type_combo.addItems(['element_exists', 'text_contains', 'url_contains', 'title_contains'])
+            condition_type_combo.setCurrentText(config.get('condition_type', 'element_exists'))
+            condition_type_combo.currentTextChanged.connect(lambda text: self.update_step_config(step, 'condition_type', text))
+            self.step_config_layout.addRow('Condition Type:', condition_type_combo)
+
+            condition_value_input = QLineEdit(config.get('condition_value', ''))
+            condition_value_input.setPlaceholderText('Text / URL fragment to look for')
+            condition_value_input.textChanged.connect(lambda text: self.update_step_config(step, 'condition_value', text))
+            self.step_config_layout.addRow('Condition Value:', condition_value_input)
+
+            condition_selector_input = QLineEdit(config.get('condition_selector', ''))
+            condition_selector_input.setPlaceholderText('CSS selector (element_exists / text_contains)')
+            condition_selector_input.textChanged.connect(lambda text: self.update_step_config(step, 'condition_selector', text))
+            self.step_config_layout.addRow('Condition Selector:', condition_selector_input)
+
             max_iterations_input = QSpinBox()
             max_iterations_input.setRange(1, 1000)
             max_iterations_input.setValue(config.get('max_iterations', 10))
             max_iterations_input.valueChanged.connect(lambda val: self.update_step_config(step, 'max_iterations', val))
             self.step_config_layout.addRow('Max Iterations:', max_iterations_input)
+
+            timeout_input = QSpinBox()
+            timeout_input.setRange(1000, 600000)
+            timeout_input.setValue(config.get('timeout', 60000))
+            timeout_input.valueChanged.connect(lambda val: self.update_step_config(step, 'timeout', val))
+            self.step_config_layout.addRow('Timeout (ms):', timeout_input)
+
+            if config.get('condition'):
+                legacy_note = QLabel(f"Legacy condition {config.get('condition')!r} is still honoured as an element-exists check; the fields above take precedence when set.")
+                legacy_note.setWordWrap(True)
+                self.step_config_layout.addRow('Note:', legacy_note)
+
+            nested_note = QLabel('Nested steps (steps) repeat while the condition holds — edit them in the JSON editor. Capped at 100 iterations and the timeout above per run.')
+            nested_note.setWordWrap(True)
+            self.step_config_layout.addRow('Nested Steps:', nested_note)
+
+        elif step_type == 'newPage':
+            info = QLabel('Opens a new blank tab in the browser. No settings needed.')
+            info.setWordWrap(True)
+            self.step_config_layout.addRow('New Tab:', info)
+
+        elif step_type == 'closePage':
+            info = QLabel('Closes the current page. No settings needed.')
+            info.setWordWrap(True)
+            self.step_config_layout.addRow('Close Page:', info)
+
+        elif step_type == 'refresh':
+            info = QLabel('Reloads the current page. No settings needed.')
+            info.setWordWrap(True)
+            self.step_config_layout.addRow('Refresh:', info)
+
+        elif step_type == 'closeTab':
+            info = QLabel('Closes the current tab. No settings needed.')
+            info.setWordWrap(True)
+            self.step_config_layout.addRow('Close Tab:', info)
+
+        elif step_type == 'break':
+            info = QLabel('Exits the innermost loop. No settings needed.')
+            info.setWordWrap(True)
+            self.step_config_layout.addRow('Exit Loop:', info)
+
+        elif step_type == 'quitBrowser':
+            info = QLabel('Closes the browser and ends the RPA run. No settings needed.')
+            info.setWordWrap(True)
+            self.step_config_layout.addRow('Quit Browser:', info)
+
+        else:
+            info = QLabel('No settings available for this step type.')
+            info.setWordWrap(True)
+            self.step_config_layout.addRow('Info:', info)
     
     def update_step_config(self, step: Dict[str, Any], key: str, value: Any):
         """Update step configuration."""
@@ -8793,6 +10177,21 @@ class AppGUI(QMainWindow):
         finally:
             self.syncing = False
     
+    def _on_script_text_changed(self):
+        """Debounce JSON-editor syncing (P3-10).
+
+        Rebuilding the visual builder on every keystroke loses selection
+        and config-panel state, so wait 400 ms after the last keystroke.
+        """
+        from PySide6.QtCore import QTimer
+        timer = getattr(self, '_json_sync_timer', None)
+        if timer is None:
+            timer = QTimer(self)
+            timer.setSingleShot(True)
+            timer.timeout.connect(self.sync_json_to_visual)
+            self._json_sync_timer = timer
+        timer.start(400)
+
     def sync_json_to_visual(self):
         """Sync JSON editor to visual builder with normalization support."""
         if self.syncing:
@@ -8812,18 +10211,39 @@ class AppGUI(QMainWindow):
             normalized_script = normalize_rpa_script(raw_data)
             steps = normalized_script.get('steps', [])
             
-            # Clear and rebuild workflow
+            # Clear and rebuild workflow, reusing the existing id for any
+            # step whose type + config did not change (P3-10) so selection
+            # and config-panel state survive a sync.
+            previous_ids_by_key: Dict[str, List[str]] = {}
+            for old_step in self.workflow_steps:
+                old_key = json.dumps(
+                    {'type': old_step.get('type'), 'config': old_step.get('config', {})},
+                    sort_keys=True, default=str,
+                )
+                previous_ids_by_key.setdefault(old_key, []).append(old_step.get('id', ''))
+            selected_id = None
+            current_item = self.workflow_list.currentItem()
+            if current_item is not None:
+                selected_id = current_item.data(Qt.UserRole)
             self.workflow_list.clear()
             self.workflow_steps = []
             
             for step_data in steps:
                 step_type = step_data.get('type', '')
                 
-                # Create step with UUID
+                # Reuse the previous id for an unchanged step; mint a fresh
+                # UUID only for genuinely new steps.
+                step_config = {k: v for k, v in step_data.items() if k != 'type'}
+                step_key = json.dumps(
+                    {'type': step_type, 'config': step_config},
+                    sort_keys=True, default=str,
+                )
+                reused_ids = previous_ids_by_key.get(step_key)
+                step_id = reused_ids.pop(0) if reused_ids else str(uuid.uuid4())
                 step = {
-                    'id': str(uuid.uuid4()),
+                    'id': step_id,
                     'type': step_type,
-                    'config': {k: v for k, v in step_data.items() if k != 'type'}
+                    'config': step_config
                 }
                 
                 self.workflow_steps.append(step)
@@ -8834,6 +10254,12 @@ class AppGUI(QMainWindow):
                 list_item = QListWidgetItem(display_text)
                 list_item.setData(Qt.UserRole, step['id'])
                 self.workflow_list.addItem(list_item)
+
+            if selected_id is not None:
+                for row in range(self.workflow_list.count()):
+                    if self.workflow_list.item(row).data(Qt.UserRole) == selected_id:
+                        self.workflow_list.setCurrentRow(row)
+                        break
             
             # Update JSON editor with normalized format (only if it changed)
             normalized_text = json.dumps(normalized_script, indent=2)
@@ -8907,7 +10333,14 @@ class AppGUI(QMainWindow):
             'wait': {'duration': 2000, 'mode': 'Fixed'},
             'scroll': {'depth': 50, 'scroll_type': 'Smooth', 'min_speed': 100, 'max_speed': 500},
             'click': {'selector': ''},
-            'input': {'selector': '', 'text': ''}
+            'input': {'selector': '', 'text': ''},
+            # Condition/loop steps: nested step lists (then_steps /
+            # else_steps / steps) are edited in the JSON editor; the
+            # panels below edit the condition / count fields.
+            'if': {'condition_type': 'element_exists', 'condition_value': '', 'condition_selector': '', 'then_steps': [], 'else_steps': []},
+            'forLoopElements': {'selector': '', 'max_items': 10, 'steps': []},
+            'forLoopTimes': {'iterations': 5, 'steps': []},
+            'while': {'condition_type': 'element_exists', 'condition_value': '', 'condition_selector': '', 'max_iterations': 10, 'timeout': 60000, 'steps': []}
         }
         return defaults.get(step_type, {})
     
@@ -9024,6 +10457,17 @@ class AppGUI(QMainWindow):
             if not file_path:
                 return
 
+            # PLAINTEXT BY DESIGN: this is a user-requested export, so the
+            # file is plain JSON (unlike the encrypted on-disk cache).
+            # Session cookies in it can hijack the imported sessions —
+            # store it securely and delete it when done.
+            self.log_manager.log(
+                'Exported cookies file is plaintext JSON — anyone who can '
+                'read it can hijack these sessions. Store it securely and '
+                'delete it when done.',
+                'WARNING'
+            )
+
             with open(file_path, 'w', encoding='utf-8') as f:
                 json.dump(self.imported_cookies, f, indent=2, ensure_ascii=False)
 
@@ -9042,39 +10486,151 @@ class AppGUI(QMainWindow):
             self.cookies_file_label.setStyleSheet('color: #666; font-style: italic;')
 
     def _cache_imported_cookies(self):
-        """Cache cookies on disk for automatic restore."""
+        """Cache cookies on disk (encrypted) for automatic restore.
+
+        The cache file holds an encrypted blob (security_manager:
+        magic b'HXB1' + version byte + Fernet token, keyed by HWID +
+        per-install PBKDF2 salt), written with owner-only permissions
+        (0o600 on POSIX). If encryption is unavailable (security
+        manager missing or cryptography package missing) nothing is
+        written — a plaintext cache is never created — and False is
+        returned; the cookies stay in memory for this session only.
+        An empty cookie list deletes the cache file. Returns True
+        when the cache was written (or deleted) as requested.
+        """
         try:
             if self.imported_cookies:
-                with open(_COOKIES_CACHE_FILE, 'w', encoding='utf-8') as f:
-                    json.dump(self.imported_cookies, f, indent=2, ensure_ascii=False)
+                payload = json.dumps(
+                    self.imported_cookies, ensure_ascii=False
+                ).encode('utf-8')
+                encrypted = None
+                security_manager = getattr(self, 'security_manager', None)
+                if security_manager is not None:
+                    encrypted = security_manager.encrypt_bytes(payload)
+                if encrypted is None:
+                    self.log_manager.log(
+                        'Cookie cache not written: encryption unavailable '
+                        '(security manager or cryptography package missing); '
+                        'cookies will not persist across restarts',
+                        'WARNING'
+                    )
+                    return False
+                with _COOKIES_CACHE_FILE.open('wb') as f:
+                    f.write(encrypted)
+                try:
+                    os.chmod(_COOKIES_CACHE_FILE, 0o600)
+                except (OSError, NotImplementedError):
+                    pass
+                return True
             elif _COOKIES_CACHE_FILE.exists():
                 _COOKIES_CACHE_FILE.unlink()
+                return True
+            return True
         except Exception as e:
             self.log_manager.log(f'Cookie cache update warning: {str(e)}', 'WARNING')
+            return False
 
     def _load_cached_cookies(self):
-        """Load cached cookies from disk if available."""
+        """Load cached cookies from disk if available.
+
+        The cache file holds an encrypted blob (security_manager:
+        magic b'HXB1' + version byte + Fernet token). A cache written
+        by an older version as plaintext JSON is migrated once: it is
+        read, loaded, and immediately re-written encrypted (see
+        _cache_imported_cookies), so no plaintext copy remains on
+        disk. A corrupted, truncated, or undecryptable cache is
+        logged as a warning, deleted, and treated as empty — startup
+        never crashes on it. If decryption is impossible right now
+        (security manager or cryptography package unavailable) the
+        file is left in place so a later run can still read it.
+        """
         if not _COOKIES_CACHE_FILE.exists():
             return
 
         try:
-            with open(_COOKIES_CACHE_FILE, 'r', encoding='utf-8') as f:
-                raw_cookies = json.load(f)
-
-            cookies, skipped = normalize_playwright_cookies(raw_cookies)
-            if cookies:
-                self.imported_cookies = cookies
-                self._set_cookies_file_label(f'{len(cookies)} cookies loaded (cache)', loaded=True)
-                skipped_msg = f' ({skipped} invalid skipped)' if skipped else ''
-                self.log_manager.log(f'✓ Loaded {len(cookies)} cached cookies{skipped_msg}')
-            else:
-                self._set_cookies_file_label('No file selected', loaded=False)
-                self.imported_cookies = []
-                _COOKIES_CACHE_FILE.unlink(missing_ok=True)
+            with _COOKIES_CACHE_FILE.open('rb') as f:
+                raw = f.read()
         except Exception as e:
             self.imported_cookies = []
             self._set_cookies_file_label('No file selected', loaded=False)
             self.log_manager.log(f'Cached cookies load warning: {str(e)}', 'WARNING')
+            return
+
+        if not raw:
+            self.imported_cookies = []
+            self._set_cookies_file_label('No file selected', loaded=False)
+            self.log_manager.log(
+                'Cached cookies load warning: cache file is empty; ignoring',
+                'WARNING'
+            )
+            _COOKIES_CACHE_FILE.unlink(missing_ok=True)
+            return
+
+        legacy_plaintext = False
+        if is_encrypted_blob(raw):
+            if self.security_manager is not None and CRYPTO_AVAILABLE:
+                plaintext = self.security_manager.decrypt_bytes(raw)
+                if plaintext is None:
+                    # Truncated, corrupted, or encrypted on another
+                    # install (key is HWID + per-install salt):
+                    # unrecoverable, so drop it.
+                    self.imported_cookies = []
+                    self._set_cookies_file_label('No file selected', loaded=False)
+                    self.log_manager.log(
+                        'Cached cookies load warning: encrypted cache could '
+                        'not be decrypted (corrupt or from another install); '
+                        'ignoring',
+                        'WARNING'
+                    )
+                    _COOKIES_CACHE_FILE.unlink(missing_ok=True)
+                    return
+            else:
+                # Cannot decrypt right now; leave the file in place so
+                # a later run with the security manager / cryptography
+                # available can still read it.
+                self.imported_cookies = []
+                self._set_cookies_file_label('No file selected', loaded=False)
+                self.log_manager.log(
+                    'Cached cookies load warning: encrypted cache cannot be '
+                    'decrypted (security manager or cryptography package '
+                    'unavailable); leaving it in place',
+                    'WARNING'
+                )
+                return
+        else:
+            # Legacy plaintext JSON cache (pre-encryption): parse it,
+            # then migrate it below by re-writing it encrypted.
+            legacy_plaintext = True
+            plaintext = raw
+
+        try:
+            raw_cookies = json.loads(plaintext)
+            cookies, skipped = normalize_playwright_cookies(raw_cookies)
+        except Exception as e:
+            self.imported_cookies = []
+            self._set_cookies_file_label('No file selected', loaded=False)
+            self.log_manager.log(f'Cached cookies load warning: {str(e)}', 'WARNING')
+            _COOKIES_CACHE_FILE.unlink(missing_ok=True)
+            return
+
+        if cookies:
+            self.imported_cookies = cookies
+            self._set_cookies_file_label(f'{len(cookies)} cookies loaded (cache)', loaded=True)
+            skipped_msg = f' ({skipped} invalid skipped)' if skipped else ''
+            self.log_manager.log(f'✓ Loaded {len(cookies)} cached cookies{skipped_msg}')
+            if legacy_plaintext:
+                # Migrate once: overwrite the plaintext file with the
+                # encrypted cache. _cache_imported_cookies() already
+                # logs a warning and leaves the file untouched if
+                # encryption is unavailable.
+                if self._cache_imported_cookies():
+                    self.log_manager.log(
+                        'Migrated legacy plaintext cookie cache to encrypted format'
+                    )
+        else:
+            self.imported_cookies = []
+            self._set_cookies_file_label('No file selected', loaded=False)
+            _COOKIES_CACHE_FILE.unlink(missing_ok=True)
     
     # ========================================================================
     # AD SELECTORS HELPERS
@@ -9196,6 +10752,19 @@ class AppGUI(QMainWindow):
             
             if reply == QMessageBox.Yes:
                 self.stop_automation()
+                # Only exit once the worker thread has actually finished
+                # (P3-1): exiting immediately orphaned Playwright/Chromium
+                # processes. If it does not stop in time, stay open.
+                if self.automation_thread is not None:
+                    self.automation_thread.quit()
+                    if not self.automation_thread.wait(5000):
+                        self.statusBar().showMessage(
+                            'Automation did not stop within 5 seconds — close '
+                            'cancelled. Press Stop and try again.',
+                            10000,
+                        )
+                        event.ignore()
+                        return
                 event.accept()
             else:
                 event.ignore()
@@ -9231,31 +10800,37 @@ def main():
         icon_path=resource_path('assets', 'humanex_bot_v5.ico'),
         license_config_path=app_data_path("license_config.json"),
     )
-    log_startup_status(True, True)
     if activation.exec() != QDialog.DialogCode.Accepted:
         logging.info("startup_result=activation_not_authorized")
         instance_lock.release()
         return
     logging.info("startup_result=activation_authorized")
+    # Log startup success only once activation actually succeeded (P3-22):
+    # previously this ran before the dialog result, so a rejected
+    # activation was still logged as a successful startup.
+    log_startup_status(True, True)
     
     # Set application style
     app.setStyle('Fusion')
     
-    # Set up explicit light palette to prevent dark system theme from causing
-    # black/blank rendering on systems with OS-level dark mode enabled
+    # One consistent premium LIGHT palette (P3-6). The old palette was dark
+    # (Window #050805, white text) while every stylesheet uses light
+    # backgrounds, so plain labels rendered white-on-light and unreadable.
+    # Light window #f7f8fa, dark text #1a1d21, single teal accent #0f766e —
+    # the same accent the main-window stylesheet now uses.
     palette = QPalette()
-    palette.setColor(QPalette.ColorRole.Window, QColor(5, 8, 5))
-    palette.setColor(QPalette.ColorRole.WindowText, QColor(255, 255, 255))
-    palette.setColor(QPalette.ColorRole.Base, QColor(12, 18, 13))
-    palette.setColor(QPalette.ColorRole.AlternateBase, QColor(17, 22, 17))
-    palette.setColor(QPalette.ColorRole.ToolTipBase, QColor(12, 18, 13))
-    palette.setColor(QPalette.ColorRole.ToolTipText, QColor(255, 255, 255))
-    palette.setColor(QPalette.ColorRole.Text, QColor(255, 255, 255))
-    palette.setColor(QPalette.ColorRole.Button, QColor(17, 22, 17))
-    palette.setColor(QPalette.ColorRole.ButtonText, QColor(255, 255, 255))
-    palette.setColor(QPalette.ColorRole.BrightText, QColor(255, 0, 0))
-    palette.setColor(QPalette.ColorRole.Link, QColor(53, 255, 85))
-    palette.setColor(QPalette.ColorRole.Highlight, QColor(28, 180, 55))
+    palette.setColor(QPalette.ColorRole.Window, QColor(247, 248, 250))
+    palette.setColor(QPalette.ColorRole.WindowText, QColor(26, 29, 33))
+    palette.setColor(QPalette.ColorRole.Base, QColor(255, 255, 255))
+    palette.setColor(QPalette.ColorRole.AlternateBase, QColor(238, 240, 242))
+    palette.setColor(QPalette.ColorRole.ToolTipBase, QColor(255, 255, 255))
+    palette.setColor(QPalette.ColorRole.ToolTipText, QColor(26, 29, 33))
+    palette.setColor(QPalette.ColorRole.Text, QColor(26, 29, 33))
+    palette.setColor(QPalette.ColorRole.Button, QColor(255, 255, 255))
+    palette.setColor(QPalette.ColorRole.ButtonText, QColor(26, 29, 33))
+    palette.setColor(QPalette.ColorRole.BrightText, QColor(185, 28, 28))
+    palette.setColor(QPalette.ColorRole.Link, QColor(15, 118, 110))
+    palette.setColor(QPalette.ColorRole.Highlight, QColor(15, 118, 110))
     palette.setColor(QPalette.ColorRole.HighlightedText, QColor(255, 255, 255))
     app.setPalette(palette)
     
