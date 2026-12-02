@@ -2172,6 +2172,11 @@ class ScriptExecutor:
         # Set when the script was stopped by the user (R3): the caller
         # checks this so a stop is not counted as a failure.
         self.was_stopped = False
+        # Last error swallowed by execute_script (R19 A): the caller
+        # checks it so a user-closed browser (TargetClosedError) is
+        # recognised instead of counting as a script failure. None
+        # when the last run finished without an exception.
+        self.last_error = None
         # Element / index of the current forLoopElements iteration, or
         # None / -1 outside such a loop. A click/input step with no
         # selector acts on loop_element while it is set.
@@ -2400,6 +2405,7 @@ class ScriptExecutor:
             self.context = context
             self.failed_step_count = 0
             self.was_stopped = False
+            self.last_error = None
             steps = script.get('steps', [])
 
             # Execute steps with loop control. _execute_steps returns a
@@ -2430,6 +2436,10 @@ class ScriptExecutor:
             return True
 
         except Exception as e:
+            # R19 A: remember the swallowed error so the RPA slot loop
+            # can tell a user-closed browser (TargetClosedError) from a
+            # real script failure.
+            self.last_error = e
             self.log_manager.log(f'Script execution error: {e}', 'ERROR')
             return False
 
@@ -3245,6 +3255,12 @@ class ProxyGeolocation:
     # In-flight lookups, keyed by host: concurrent profiles awaiting the
     # same host share one request instead of firing duplicates.
     _inflight: Dict[str, Any] = {}
+    # Round 21 (S5): clock-skew diagnostic state (class-level, once per
+    # run): the offset between the local clock and the network time
+    # (seconds; None = not measured yet), and whether the warning has
+    # already been logged.
+    _clock_skew_seconds: Optional[float] = None
+    _clock_skew_warned: bool = False
 
     def __init__(self):
         pass
@@ -3428,6 +3444,33 @@ class ProxyGeolocation:
                             timeout=aiohttp.ClientTimeout(total=5)
                         ) as response:
                             if response.status == 200:
+                                # Round 21 (S5): clock-skew diagnostic —
+                                # whoer.net flags "system time deviates"
+                                # when the Windows clock is off vs the
+                                # proxy zone. Zero new requests: reuse
+                                # this response's Date header. Measured
+                                # once per run (class-level flag); logged
+                                # once when |skew| > 60 s.
+                                try:
+                                    _date_hdr = response.headers.get('Date')
+                                    if _date_hdr and ProxyGeolocation._clock_skew_seconds is None:
+                                        from email.utils import parsedate_to_datetime
+                                        from datetime import timezone as _dt_timezone
+                                        _server_time = parsedate_to_datetime(_date_hdr)
+                                        if _server_time is not None:
+                                            if _server_time.tzinfo is None:
+                                                _server_time = _server_time.replace(tzinfo=_dt_timezone.utc)
+                                            ProxyGeolocation._clock_skew_seconds = time.time() - _server_time.timestamp()
+                                            if abs(ProxyGeolocation._clock_skew_seconds) > 60 and not ProxyGeolocation._clock_skew_warned:
+                                                ProxyGeolocation._clock_skew_warned = True
+                                                logging.warning(
+                                                    f"⚠ System clock is off by {int(ProxyGeolocation._clock_skew_seconds)}s vs the network time "
+                                                    "(sync Windows time: Settings → Time & language → Sync now; "
+                                                    "whoer.net flags this as system-time deviation)"
+                                                )
+                                except Exception:
+                                    # Never break the geo lookup on a diagnostic.
+                                    pass
                                 data = await response.json()
                                 if data.get('status') == 'success':
                                     location_info = {
@@ -3436,6 +3479,12 @@ class ProxyGeolocation:
                                         'countryCode': data.get('countryCode', ''),  # 2-letter country code; '' = unknown, never guess
                                         'city': data.get('city', 'Unknown'),
                                         'timezone': data.get('timezone'),
+                                        # Round 21 (S4): ip-api's UTC
+                                        # offset in seconds — the geo
+                                        # validation compares it against
+                                        # the timezone's own offset.
+                                        # May be None; never guess.
+                                        'offset': data.get('offset'),
                                         # Same ip-api.com response, same
                                         # request — lat/lon fill the
                                         # browser geolocation (G1). May be
@@ -3467,6 +3516,7 @@ class ProxyGeolocation:
             'countryCode': '',
             'city': 'Unknown',
             'timezone': None,
+            'offset': None,
             'lat': None,
             'lon': None
         }
@@ -3739,6 +3789,41 @@ def _fingerprint_guard_js(fingerprint: Dict[str, Any]) -> str:
                     }}
                 }} catch (e) {{ /* fall through to the original */ }}
                 return _origToDataURL.apply(this, arguments);
+            }};
+        }}
+    }} catch (e) {{}}
+    // F1b - Canvas toBlob noise (Round 21): a checker using toBlob
+    // got the REAL canvas while toDataURL was noised — inconsistent.
+    // Same offscreen-noise path as toDataURL; toBlob is async
+    // (callback), so the original is called on the noised offscreen
+    // canvas with the caller's arguments.
+    try {{
+        if (window.HTMLCanvasElement && HTMLCanvasElement.prototype.toBlob) {{
+            var _origToBlob = HTMLCanvasElement.prototype.toBlob;
+            HTMLCanvasElement.prototype.toBlob = function () {{
+                try {{
+                    var w = this.width, h = this.height;
+                    if (w && h) {{
+                        var off = document.createElement('canvas');
+                        off.width = w; off.height = h;
+                        var octx = off.getContext('2d');
+                        if (octx) {{
+                            octx.drawImage(this, 0, 0);
+                            var img = octx.getImageData(0, 0, w, h);
+                            var d = img.data;
+                            for (var i = 0; i < d.length; i += 4) {{
+                                if (_fpRand(i) < 0.02) {{
+                                    d[i] = _clampByte(d[i] + _fpNoise(i));
+                                    d[i + 1] = _clampByte(d[i + 1] + _fpNoise(i + 1));
+                                    d[i + 2] = _clampByte(d[i + 2] + _fpNoise(i + 2));
+                                }}
+                            }}
+                            octx.putImageData(img, 0, 0);
+                            return _origToBlob.apply(off, arguments);
+                        }}
+                    }}
+                }} catch (e) {{ /* fall through to the original */ }}
+                return _origToBlob.apply(this, arguments);
             }};
         }}
     }} catch (e) {{}}
@@ -4019,7 +4104,20 @@ class BrowserManager:
         self.imported_useragents = []  # Store imported useragents
         self.imported_cookies = []  # Store imported cookies
         self.geo_failed_servers = set()  # Proxy servers whose geolocation aborted (R8: rotate, don't retry)
-    
+
+    def remove_context(self, context) -> None:
+        """Drop one context from the live-window list (Round 20, S5).
+
+        ``active_contexts`` is the list the first-wave count check
+        reads, so a closed context must come off it — otherwise a
+        window that died inside the first 5 s is still counted.
+        Never raises (missing entries are already gone).
+        """
+        try:
+            self.active_contexts.remove(context)
+        except ValueError:
+            pass
+
     async def initialize(self):
         """Initialize Playwright only (no browser launch with persistent contexts)."""
         try:
@@ -4164,6 +4262,69 @@ class BrowserManager:
                         self.log_manager.log(f'✓ Proxy selected: {server}')
                         self.log_manager.log(f'✓ Proxy Location: {proxy_location["country"]} ({proxy_location.get("countryCode", "?")}), IP: {proxy_location["ip"]}')
                         self.log_manager.log(f'✓ Proxy Timezone: {proxy_location["timezone"]}')
+                        # Round 21 (S4): geo-consistency validation —
+                        # the ip-api answer itself can be wrong (a NYC
+                        # IP reporting Europe/Berlin). Reject ONLY
+                        # plainly impossible combinations, never exact
+                        # zones: the timezone's continent must be
+                        # plausible for the country, and the timezone's
+                        # current UTC offset must equal ip-api's offset.
+                        # On failure use the existing geo-failure path
+                        # (log loudly, mark the proxy failed, abort and
+                        # rotate) — never apply a wrong zone.
+                        _geo_ok = True
+                        _geo_why = ''
+                        _geo_tz = proxy_location.get('timezone')
+                        _geo_cc = proxy_location.get('countryCode') or ''
+                        _geo_offset = proxy_location.get('offset')
+                        _geo_continents = {
+                            'US': {'America', 'Pacific'},  # Pacific/Honolulu
+                            'CA': {'America'},
+                            'GB': {'Europe'},
+                            'DE': {'Europe'},
+                            'FR': {'Europe'},
+                            'IT': {'Europe'},
+                            'ES': {'Europe'},
+                            'NL': {'Europe'},
+                            'SE': {'Europe'},
+                            'NO': {'Europe'},
+                            'DK': {'Europe'},
+                            'FI': {'Europe'},
+                            'PL': {'Europe'},
+                            'RU': {'Europe', 'Asia'},  # spans both
+                            'JP': {'Asia'},
+                            'CN': {'Asia'},
+                            'IN': {'Asia'},
+                            'SG': {'Asia'},
+                            'AU': {'Australia'},
+                            'NZ': {'Pacific'},
+                            'BR': {'America'},
+                            'MX': {'America'},
+                            'AR': {'America'},
+                        }.get(_geo_cc)
+                        if _geo_tz and _geo_continents:
+                            if not any(_geo_tz == c or _geo_tz.startswith(c + '/') for c in _geo_continents):
+                                _geo_ok = False
+                                _geo_why = f"timezone '{_geo_tz}' is not in {sorted(_geo_continents)} for country {_geo_cc}"
+                        if _geo_ok and _geo_tz and _geo_offset is not None:
+                            try:
+                                from datetime import timezone as _dt_timezone
+                                from zoneinfo import ZoneInfo
+                                _now_utc = datetime.now(_dt_timezone.utc)
+                                _tz_offset = _now_utc.astimezone(ZoneInfo(_geo_tz)).utcoffset()
+                                if _tz_offset is not None and _tz_offset.total_seconds() != float(_geo_offset):
+                                    _geo_ok = False
+                                    _geo_why = f"timezone '{_geo_tz}' offset {int(_tz_offset.total_seconds())}s != ip-api offset {int(float(_geo_offset))}s"
+                            except Exception:
+                                # Unknown zone name or bad offset: do not
+                                # fail a profile on an unparseable answer.
+                                pass
+                        if not _geo_ok:
+                            self.log_manager.log(f'✗ Proxy geolocation inconsistent ({_geo_why}) — profile aborted, proxy rotated', 'ERROR')
+                            self.geo_failed_servers.add(proxy_config.get('server', ''))
+                            return None
+                        _geo_offset_note = f" (offset {_geo_offset}s)" if _geo_offset is not None else ""
+                        self.log_manager.log(f'✓ Proxy geo consistent: {_geo_tz} / {_geo_cc}{_geo_offset_note}')
                     else:
                         self.log_manager.log('✗ Proxy geolocation failed: no timezone for this proxy — profile aborted (system timezone would leak)', 'ERROR')
                         self.geo_failed_servers.add(proxy_config.get('server', ''))
@@ -4398,6 +4559,16 @@ class BrowserManager:
                     'device_scale_factor': profile.device_scale_factor,
                     'screen': screen,
                 }
+                if window_bounds and viewport_width and viewport_height:
+                    # Round 20 (S4): Firefox takes no --window-size;
+                    # its CLI accepts -width/-height for the initial
+                    # window instead. Best-effort: if the flags do not
+                    # size the window on Windows, device shapes stay
+                    # Chromium/Orbita-only (see the PR body).
+                    context_options['args'] = [
+                        '-width', str(viewport_width),
+                        '-height', str(viewport_height),
+                    ]
                 if fingerprint.get('timezone'):
                     context_options['timezone_id'] = fingerprint['timezone']
                 # else: omit timezone_id — Playwright uses the system
@@ -4563,6 +4734,46 @@ class BrowserManager:
                     else ('Linux armv8l', 'Android')
                 )
             _platform_js, _ua_data_platform_js = _platform_pair
+            # Round 21 (S2): client-hints brands must agree with the UA
+            # actually used. Chromium reports userAgentData.brands /
+            # fullVersionList from the LAUNCHED binary (130/151) while
+            # the UA header claims the picked UA's major (156–158) — a
+            # whoer.net mismatch. Override the JS-visible brands from
+            # the picked UA (Chromium engines only; Firefox has no
+            # brands). JS-level only: the HTTP Sec-CH-UA headers still
+            # come from the binary — the R18 pin upgrade is the real fix
+            # for those. Skipped when no Chrome major can be read.
+            _brands_js = ''
+            _brands_hint_js = ''
+            _chrome_major = _chrome_major_from_user_agent(user_agent)
+            if engine_lower != 'firefox' and _chrome_major is not None:
+                _chrome_full_match = re.search(r'Chrome/([\d.]+)', user_agent or '')
+                _chrome_full_version = _chrome_full_match.group(1) if _chrome_full_match else f'{_chrome_major}.0.0.0'
+                _brands_json = json.dumps([
+                    {'brand': 'Chromium', 'version': str(_chrome_major)},
+                    {'brand': 'Google Chrome', 'version': str(_chrome_major)},
+                    {'brand': 'Not-A.Brand', 'version': '99'},
+                ])
+                _full_list_json = json.dumps([
+                    {'brand': 'Chromium', 'version': _chrome_full_version},
+                    {'brand': 'Google Chrome', 'version': _chrome_full_version},
+                    {'brand': 'Not-A.Brand', 'version': '99.0.0.0'},
+                ])
+                _brands_js = (
+                    "\n                        Object.defineProperty(navigator.userAgentData, 'brands', {\n"
+                    f"                            get: () => {_brands_json}\n"
+                    "                        });\n"
+                    f"                        var _fpBrands = {_brands_json};\n"
+                    f"                        var _fpFullVersionList = {_full_list_json};\n"
+                )
+                _brands_hint_js = (
+                    "\n                                if (hints && hints.indexOf('brands') !== -1) {\n"
+                    "                                    data.brands = _fpBrands;\n"
+                    "                                }\n"
+                    "                                if (hints && hints.indexOf('fullVersionList') !== -1) {\n"
+                    "                                    data.fullVersionList = _fpFullVersionList;\n"
+                    "                                }"
+                )
             await context.add_init_script(
                 WEBRTC_GUARD_JS
                 + f"""
@@ -4580,12 +4791,12 @@ class BrowserManager:
                         Object.defineProperty(navigator.userAgentData, 'platform', {{
                             get: () => '{_ua_data_platform_js}'
                         }});
-                        var _origGetHighEntropyValues = navigator.userAgentData.getHighEntropyValues.bind(navigator.userAgentData);
+                        {_brands_js}var _origGetHighEntropyValues = navigator.userAgentData.getHighEntropyValues.bind(navigator.userAgentData);
                         navigator.userAgentData.getHighEntropyValues = function (hints) {{
                             return _origGetHighEntropyValues(hints).then(function (data) {{
                                 if (hints && hints.indexOf('platform') !== -1) {{
                                     data.platform = '{_ua_data_platform_js}';
-                                }}
+                                }}{_brands_hint_js}
                                 return data;
                             }});
                         }};
@@ -4678,6 +4889,11 @@ class BrowserManager:
                     await context.close()
                 except (PlaywrightError, PlaywrightTimeoutError) as close_error:
                     self.log_manager.log(f'⚠ Half-created context close failed: {close_error}', 'DEBUG')
+                # Round 20 (S5): the context was already appended to
+                # active_contexts at launch — a half-created context
+                # closed here must come off the list, or the first-wave
+                # count check keeps counting a dead window.
+                self.remove_context(context)
             if temp_dir:
                 shutil.rmtree(temp_dir, ignore_errors=True)
             self.log_manager.log(f'Context creation error: {e}', 'ERROR')
@@ -4959,6 +5175,7 @@ class AutomationWorker(QObject):
         self.active_tasks = []     # Track all active async tasks for immediate cancellation
         self.active_browsers = []  # Track open browser contexts (one per window) for stop cleanup
         self.active_contexts = []  # Alias for active_browsers; both reference the same context objects
+        self._slot_contexts: Dict[int, Tuple[Any, str]] = {}  # Round 20 (S2): slot_num -> (live context, device) for re-tiling
         self.active_pages = []     # Track open pages for stop cleanup
         self._zoom_listener_context_ids = set()
         self._zoom_page_tasks = {}
@@ -4972,6 +5189,12 @@ class AutomationWorker(QObject):
         self._search_open_failed = False  # set when a search engine never opens (about:blank bug)
         self._search_via_search = False  # S1: set when the target was reached from search results
         self._slot_exit_reason: Dict[int, str] = {}  # B2: slot_num -> 'failures' | 'proxies' | 'stopped'
+        # R19 A: last profile error per slot, so the slot loop can tell
+        # a user-closed browser (TargetClosedError) from a real failure.
+        # execute_single_profile resets it to None at the start of every
+        # profile and stores the exception it swallows; per-slot keys
+        # avoid cross-slot races between concurrent slots.
+        self._last_profile_error_by_slot: Dict[int, Optional[Exception]] = {}
     
     def emit_log(self, message: str, level: str = 'INFO'):
         """Emit log to GUI."""
@@ -5024,8 +5247,21 @@ class AutomationWorker(QObject):
         request_context = None
         try:
             request_context = await self.browser_manager.playwright.request.new_context(proxy=proxy_config)
-            response = await request_context.get('https://example.com', timeout=8000)
-            return response.status < 400, '' if response.status < 400 else f'HTTP {response.status}'
+            # R19 D: retry once on a timeout-class failure only — a slow
+            # proxy should not be dropped on one 8 s attempt. Other
+            # failures (connection refused, auth, DNS) fail fast.
+            last_error = ''
+            for attempt in (1, 2):
+                try:
+                    response = await request_context.get('https://example.com', timeout=8000)
+                    return response.status < 400, '' if response.status < 400 else f'HTTP {response.status}'
+                except Exception as exc:
+                    last_error = str(exc)
+                    _msg = last_error.lower()
+                    if attempt == 1 and ('timeout' in _msg or 'timed out' in _msg):
+                        continue
+                    return False, last_error
+            return False, last_error
         except Exception as exc:
             return False, str(exc)
         finally:
@@ -5036,22 +5272,29 @@ class AutomationWorker(QObject):
                     pass
 
     async def _detect_proxy_scheme(self, proxy_config: Dict[str, str]) -> Optional[str]:
-        """Auto-detect the scheme of a scheme-less proxy (HTTP, then SOCKS5).
+        """Auto-detect the scheme of a scheme-less proxy (HTTP, then HTTPS, then SOCKS5).
 
         Tries each candidate scheme with the same probe _validate_proxies
         uses (Playwright API request + GET https://example.com, 8 s per
-        attempt, auth included). The first scheme that answers wins: the
-        proxy's server is rewritten to 'scheme://host:port' and the
-        'detected_scheme' marker is removed. Returns the detected scheme,
-        or None when neither scheme answered (the proxy is dead — the
-        caller drops it; never silently assign a type to make it work).
+        attempt, auth included; one retry on timeout). The first scheme
+        that answers wins: the proxy's server is rewritten to
+        'scheme://host:port' and the 'detected_scheme' marker is
+        removed. Returns the detected scheme, or None when none of the
+        three schemes answered (the proxy is dead — the caller drops
+        it; never silently assign a type to make it work).
 
         Explicit-scheme proxies are never passed here — the user stated
-        the type, so it is respected as written. 'https://' is NOT tried
-        for scheme-less lines: in Playwright it means TLS to the proxy
-        itself, and probing it would mis-detect plain HTTP proxies as
-        dead. An HTTP proxy already handles https sites via CONNECT,
-        which the GET https://example.com probe proves.
+        the type, so it is respected as written. HTTPS is tried AFTER
+        HTTP, so it cannot mis-detect a plain HTTP proxy: an HTTP proxy
+        answers the http trial first and https is never reached. (The
+        old docstring claimed the opposite — that probing https would
+        mis-detect HTTP proxies as dead. That is wrong as written:
+        only a proxy that fails http is ever tried as https, and a
+        genuine TLS proxy is exactly what the https trial finds.) An
+        HTTP proxy already handles https sites via CONNECT, which the
+        GET https://example.com probe proves — https detection only
+        finds proxies that genuinely speak TLS on the proxy port; it
+        cannot turn an HTTP proxy into an HTTPS proxy.
         """
         server = proxy_config.get('server', '')
         if server.startswith('['):
@@ -5061,7 +5304,7 @@ class AutomationWorker(QObject):
         else:
             host, _, port = server.rpartition(':')
         auth = {key: proxy_config[key] for key in ('username', 'password') if key in proxy_config}
-        for scheme in ('http', 'socks5'):
+        for scheme in ('http', 'https', 'socks5'):
             trial = {'server': f"{scheme}://{host}:{port}", **auth}
             ok, _detail = await self._probe_proxy(trial)
             if ok:
@@ -5096,21 +5339,22 @@ class AutomationWorker(QObject):
             return False
 
         # Auto-detect the type of scheme-less proxies (HTTP first, then
-        # SOCKS5) — every pasted line runs without a manual type choice.
-        # Explicit-scheme proxies are used as written and never probed.
+        # HTTPS, then SOCKS5) — every pasted line runs without a manual
+        # type choice. Explicit-scheme proxies are used as written and
+        # never probed here (their mislabel fallback is in _check below).
         unknown = [p for p in proxies if p.get('detected_scheme') == 'unknown']
         if unknown:
             await asyncio.gather(*[self._detect_proxy_scheme(p) for p in unknown])
-        # A proxy whose type could not be detected (neither HTTP nor
-        # SOCKS5 answered) is dead — drop it here with a clear log. The
-        # regular check below needs a scheme to test with, so it cannot
-        # handle scheme-less configs.
+        # A proxy whose type could not be detected (none of HTTP, HTTPS
+        # or SOCKS5 answered) is dead — drop it here with a clear log.
+        # The regular check below needs a scheme to test with, so it
+        # cannot handle scheme-less configs.
         detected_dead = []
         for proxy_config in [p for p in proxies if p.get('detected_scheme') == 'unknown']:
             masked = proxy_manager.mask_proxy_for_logging(proxy_config)
             self.emit_log(
                 f'✗ Proxy FAILED: {masked} — could not detect proxy type '
-                '(neither HTTP nor SOCKS5 answered). '
+                '(none of HTTP, HTTPS or SOCKS5 answered). '
                 'Check the proxy (is anything listening on it?).',
                 'ERROR',
             )
@@ -5123,6 +5367,32 @@ class AutomationWorker(QObject):
 
         async def _check(proxy_config):
             ok, detail = await self._probe_proxy(proxy_config)
+            if ok:
+                return proxy_config, ok, detail
+            # R19 D: an explicit scheme that does not answer may be a
+            # mislabel (e.g. written as http:// but actually a TLS
+            # proxy). Try the other two schemes before dropping it and
+            # log the correction; the corrected scheme is written back
+            # into the config, so the run uses it.
+            server = proxy_config.get('server', '')
+            written_scheme, sep, rest = server.partition('://')
+            if not sep:
+                return proxy_config, ok, detail
+            auth = {key: proxy_config[key] for key in ('username', 'password') if key in proxy_config}
+            for scheme in ('http', 'https', 'socks5'):
+                if scheme == written_scheme:
+                    continue
+                trial = {'server': f"{scheme}://{rest}", **auth}
+                trial_ok, _trial_detail = await self._probe_proxy(trial)
+                if trial_ok:
+                    proxy_config['server'] = trial['server']
+                    masked = proxy_manager.mask_proxy_for_logging(proxy_config)
+                    self.emit_log(
+                        f'ℹ️ Proxy {masked} written as {written_scheme.upper()}, '
+                        f'actually answers as {scheme.upper()} — using {scheme.upper()}',
+                        'WARNING',
+                    )
+                    return proxy_config, True, ''
             return proxy_config, ok, detail
 
         results = await asyncio.gather(*[_check(item) for item in proxies])
@@ -5200,6 +5470,16 @@ class AutomationWorker(QObject):
                 break
             await asyncio.sleep(0.5)
         opened = len(self.browser_manager.active_contexts)
+        if opened != requested and self.running:
+            # Round 20 (S6): staggered launches with slow proxy
+            # geolocation (up to ~10 s per slot) can legitimately still
+            # be starting at 5 s — re-check once after a further 5 s
+            # instead of false-alarming on the one-shot count.
+            for _ in range(10):
+                if not self.running:
+                    break
+                await asyncio.sleep(0.5)
+            opened = len(self.browser_manager.active_contexts)
         if opened == requested:
             self.emit_log(f'📊 Browsers open: {opened}/{requested} (requested {requested})')
         else:
@@ -5209,10 +5489,18 @@ class AutomationWorker(QObject):
                 'WARNING',
             )
 
+        # Round 20 (S6): periodic live-count audit, piggybacked on the
+        # wait loop (no new thread/timer) — logs only, never respawns.
+        last_audit = time.monotonic()
         while tasks and self.running:
             done, _pending = await asyncio.wait(
-                set(tasks), return_when=asyncio.FIRST_COMPLETED
+                set(tasks), return_when=asyncio.FIRST_COMPLETED, timeout=30
             )
+            if time.monotonic() - last_audit >= 30:
+                last_audit = time.monotonic()
+                self.emit_log(
+                    f'📊 Browsers open: {len(self.browser_manager.active_contexts)}/{requested}'
+                )
             for task in done:
                 slot_num = tasks.pop(task)
                 try:
@@ -5265,9 +5553,20 @@ class AutomationWorker(QObject):
                         f'running with fewer than {requested} browsers.',
                         'ERROR',
                     )
-                # 'proxies' / 'stopped': no respawn.
+                    # Round 20 (S2): the survivors keep their old cells
+                    # unless re-tiled — close the hole they leave behind.
+                    await self.retile_live_windows()
+                elif reason == 'proxies':
+                    # Round 20 (S2): proxy exhaustion also leaves a hole
+                    # (the run is effectively over, but the windows left
+                    # on screen should still follow the live count).
+                    await self.retile_live_windows()
+                # 'stopped': no respawn, no re-tile (the run is ending).
         if tasks:
             await asyncio.gather(*tasks, return_exceptions=True)
+        # Round 20 (S2): the run is over — drop the re-tile map so no
+        # stale (closed) context is ever re-tiled by a later run.
+        self._slot_contexts.clear()
 
     def _get_concurrent_worker_count(self) -> int:
         """Resolve configured concurrent worker count safely."""
@@ -5321,19 +5620,23 @@ class AutomationWorker(QObject):
         )
         width = max(MIN_COMPACT_WINDOW_DIMENSION, int(width * fit))
         height = max(MIN_COMPACT_WINDOW_DIMENSION, int(height * fit))
+        # Round 20 (S3): two-dimensional cascade — the old `% 8` wrap
+        # put workers 9+ exactly on top of workers 1+ (same x AND y).
         try:
-            slot = max(0, int(worker_index) - 1) % 8
+            slot_index = max(0, int(worker_index) - 1)
         except (TypeError, ValueError):
-            slot = 0
-        x = min(margin + 40 * slot, max(margin, screen_width - width - margin))
-        y = min(margin + 40 * slot, max(margin, screen_height - height - margin))
+            slot_index = 0
+        slot_x = slot_index % 8
+        slot_y = slot_index // 8
+        x = min(margin + 40 * slot_x, max(margin, screen_width - width - margin))
+        y = min(margin + 40 * slot_y, max(margin, screen_height - height - margin))
         return {
             'x': x,
             'y': y,
             'width': width,
             'height': height,
-            'row': 0,
-            'col': slot,
+            'row': slot_y,
+            'col': slot_x,
             'rows': 1,
             'cols': 1,
         }
@@ -5566,6 +5869,7 @@ class AutomationWorker(QObject):
         worker_count: Optional[int] = None,
         context_name: str = '',
         device: Optional[str] = None,
+        force_position: bool = False,
     ):
         """Resize and position browser window to its per-device bounds.
 
@@ -5594,8 +5898,9 @@ class AutomationWorker(QObject):
 
         # OS window: in grid mode every engine gets the CDP resize. With
         # Grid View OFF, Chromium/Orbita were already sized by the launch
-        # args — only Firefox still needs this step.
-        if not self._is_smart_tiling_enabled():
+        # args — only Firefox still needs this step. A re-tile
+        # (force_position) moves the window in both modes.
+        if not self._is_smart_tiling_enabled() and not force_position:
             if (getattr(context, '_humanex_engine', '') or '') != 'firefox':
                 if context_name:
                     self.emit_log(
@@ -5654,6 +5959,41 @@ class AutomationWorker(QObject):
                     f'{bounds["width"]}x{bounds["height"]} '
                     f'({device or "desktop"})'
                 )
+
+    async def retile_live_windows(self) -> None:
+        """Re-tile surviving windows after a slot exits permanently (Round 20, S2).
+
+        Recomputes the layout for the LIVE slots only (compacted to
+        cells 0..M-1, each window keeping its own device's aspect) and
+        moves each live window into its new cell. Called only on
+        permanent slot exit — never on a transient respawn (the
+        replacement re-uses its slot number and lands back in the same
+        cell). Moving live windows mid-run is safe for automation (RPA
+        clicks use element selectors, not screen coordinates) but
+        visually jumpy — the user explicitly approved it (Round 20).
+        Grid View OFF: re-asserts the cascade for the survivors.
+        One corner case: a slot that is mid-relaunch when the re-tile
+        runs is not in the live map yet, so it later lands in its
+        original cell — the next permanent exit re-compacts.
+        """
+        live_slots = sorted(self._slot_contexts.keys())
+        if not live_slots:
+            return
+        live_count = len(live_slots)
+        for compact_index, slot_num in enumerate(live_slots, start=1):
+            context, device = self._slot_contexts[slot_num]
+            try:
+                await self.apply_window_grid_layout_to_context(
+                    context,
+                    compact_index,
+                    live_count,
+                    f'Browser {slot_num}',
+                    device=device,
+                    force_position=True,
+                )
+            except Exception as retile_error:
+                self.emit_log(f'🧩 Re-tile skipped for Browser {slot_num}: {retile_error}', 'DEBUG')
+        self.emit_log(f'🧩 Re-tiled {live_count} live window(s) after a slot exited')
 
     def _should_apply_zoom(self) -> bool:
         """Zoom always applies: the "Zoom out level" combo IS the control.
@@ -6374,12 +6714,13 @@ class AutomationWorker(QObject):
             return 'consent'
 
         async def _generic_block_state() -> bool:
-            """True when a non-Google engine shows a block/CAPTCHA page.
+            """True when the engine shows a block/CAPTCHA page.
 
-            Google has its own handler (_google_block_state); other
-            engines (Baidu CAPTCHA, Yandex checks, Cloudflare) show a
-            block page instead of a search box. Title-based markers only
-            (plus two strong body phrases) so a results page for a
+            Applies to every engine INCLUDING Google (R19 H3): Google's
+            "unusual traffic" interstitial is the same kind of block
+            page — _google_block_state only knows consent.google.com
+            and sorry.google.com, so it never catches it. Title-based
+            markers (plus strong body phrases) so a results page for a
             keyword like 'robot' never trips it.
             """
             try:
@@ -6397,7 +6738,8 @@ class AutomationWorker(QObject):
             except Exception:
                 body = ''
             return ('verify you are human' in body
-                    or 'are you a robot' in body)
+                    or 'are you a robot' in body
+                    or 'unusual traffic' in body)
 
         self.emit_log(f'[INFO] Search visit using {search_engine}')
         self.emit_log(f'[INFO] Keyword: "{keyword}" | Target: "{target_domain_clean}"')
@@ -6487,11 +6829,23 @@ class AutomationWorker(QObject):
                 # itself is unusable — mark it failed so the slot moves
                 # to the next proxy instead of reopening a browser on
                 # about:blank and retrying the same dead path forever.
-                if nav_timeout_count >= max_nav_retries and _search_proxy:
+                # R19 H1: mark the proxy failed whenever ALL 3 nav
+                # attempts fail with a proxy in use, regardless of the
+                # error mix — not only when all three were timeouts.
+                # A TargetClosedError/disconnect across 3 attempts
+                # leaves the proxy unmarked under the old condition,
+                # and the slot then retries the SAME proxy 3x, each
+                # time a new browser sitting on about:blank.
+                if _search_proxy:
                     self._mark_visit_proxy_failed(context)
+                    _nav_reason = (
+                        f'{max_nav_retries} consecutive navigation timeouts'
+                        if nav_timeout_count >= max_nav_retries
+                        else 'mixed navigation errors across all attempts'
+                    )
                     self.emit_log(
                         f'✗ {search_engine} did not load via proxy {_nav_proxy_label} — '
-                        f'{max_nav_retries} consecutive navigation timeouts. Check the proxy; '
+                        f'{_nav_reason}. Check the proxy; '
                         'marking it failed so the next visit uses another proxy.',
                         'ERROR',
                     )
@@ -6517,6 +6871,27 @@ class AutomationWorker(QObject):
             direct_results_ready = False
             reload_used = False
             if search_engine == 'Google' and await _google_block_state() == 'blocked':
+                # R19 H2: flag the failure (and rotate the proxy) so
+                # the caller never mislabels it "target not found".
+                self._search_open_failed = True
+                if _search_proxy:
+                    self._mark_visit_proxy_failed(context)
+                await page.close()
+                return None
+            # R19 H3 (early): catch a block/CAPTCHA interstitial —
+            # Google's "unusual traffic" page above all — right after
+            # the direct URL loads, before the results wait + homepage
+            # fallback burn up to ~270 s on it. Yahoo/Bing keep
+            # working through the same check; only a page that looks
+            # blocked is aborted.
+            if await _generic_block_state():
+                self.emit_log(
+                    f'{search_engine} is showing a block/CAPTCHA page — aborting visit, no retry. {await _page_state()}',
+                    'ERROR',
+                )
+                self._search_open_failed = True
+                if _search_proxy:
+                    self._mark_visit_proxy_failed(context)
                 await page.close()
                 return None
             if direct_search_url:
@@ -6540,13 +6915,24 @@ class AutomationWorker(QObject):
                     try:
                         await page.goto(engine_config['url'], wait_until='domcontentloaded', timeout=60000)
                     except (PlaywrightError, PlaywrightTimeoutError) as fallback_nav_error:
-                        if self._is_proxy_error(fallback_nav_error):
+                        # R19 H2: the homepage fallback died too — flag
+                        # it and rotate the proxy (not only on a proxy
+                        # error: any failed fallback nav means this
+                        # proxy + engine combination is not opening).
+                        self._search_open_failed = True
+                        if _search_proxy:
                             self._mark_visit_proxy_failed(context)
                         self.emit_log(f'Homepage fallback navigation failed: {fallback_nav_error} | {await _page_state()}', 'ERROR')
                         await page.close()
                         return None
                     await asyncio.sleep(random.uniform(2, 3))
                     if await _google_block_state() == 'blocked':
+                        # R19 H2: flag the failure (and rotate the
+                        # proxy) so the caller never mislabels it
+                        # "target not found".
+                        self._search_open_failed = True
+                        if _search_proxy:
+                            self._mark_visit_proxy_failed(context)
                         await page.close()
                         return None
                 # Handle consent popups first via the scoped ConsentManager
@@ -6572,14 +6958,26 @@ class AutomationWorker(QObject):
                     self.emit_log(f'No consent needed or error: {consent_error}', 'INFO')
             
                 # Wait for search box to appear - try multiple selectors with retries
-                # S2: a block/CAPTCHA page (Baidu, Yandex, Cloudflare) never
-                # shows a search box — abort with a clear log instead of
-                # burning the search-box retries + the one reload.
-                if search_engine != 'Google' and await _generic_block_state():
+                # S2: a block/CAPTCHA page (Google "unusual traffic",
+                # Baidu, Yandex, Cloudflare) never shows a search box —
+                # abort with a clear log instead of burning the
+                # search-box retries + the one reload.
+                # R19 H3: the generic block check now applies to Google
+                # too — its "unusual traffic" interstitial was
+                # explicitly skipped here, so it burned the search-box
+                # retries + the one reload (up to ~270 s) before failing
+                # unmarked. Yahoo/Bing behaviour is unchanged: they
+                # already took this path.
+                if await _generic_block_state():
                     self.emit_log(
                         f'{search_engine} is showing a block/CAPTCHA page — aborting visit, no retry. {await _page_state()}',
                         'ERROR',
                     )
+                    # R19 H2: flag the failure (and rotate the proxy)
+                    # so the caller never mislabels it "target not found".
+                    self._search_open_failed = True
+                    if _search_proxy:
+                        self._mark_visit_proxy_failed(context)
                     await page.close()
                     return None
 
@@ -6619,9 +7017,21 @@ class AutomationWorker(QObject):
                     # re-check the block state first and abort instead.
                     if reload_used:
                         self.emit_log('Reload already used once this visit — aborting, no further reload.', 'ERROR')
+                        # R19 H2: flag the failure (and rotate the
+                        # proxy) so the caller never mislabels it
+                        # "target not found".
+                        self._search_open_failed = True
+                        if _search_proxy:
+                            self._mark_visit_proxy_failed(context)
                         await page.close()
                         return None
                     if search_engine == 'Google' and await _google_block_state() == 'blocked':
+                        # R19 H2: flag the failure (and rotate the
+                        # proxy) so the caller never mislabels it
+                        # "target not found".
+                        self._search_open_failed = True
+                        if _search_proxy:
+                            self._mark_visit_proxy_failed(context)
                         await page.close()
                         return None
                     reload_used = True
@@ -6644,6 +7054,12 @@ class AutomationWorker(QObject):
                 
                     # If still not found, close and return None
                     if not search_selector:
+                        # R19 H2: flag the failure (and rotate the
+                        # proxy) so the caller never mislabels it
+                        # "target not found".
+                        self._search_open_failed = True
+                        if _search_proxy:
+                            self._mark_visit_proxy_failed(context)
                         await page.close()
                         return None
             
@@ -6717,6 +7133,13 @@ class AutomationWorker(QObject):
             if self._captcha_unsolved:
                 # H6: CAPTCHA still present — do NOT proceed as if solved.
                 self.emit_log('✗ CAPTCHA unsolved — aborting search visit', 'ERROR')
+                # R19 H2 (all-failure-exits form): flag the failure and
+                # rotate the proxy — a fresh proxy may not hit the
+                # CAPTCHA, and the caller must not mislabel this
+                # "target not found".
+                self._search_open_failed = True
+                if _search_proxy:
+                    self._mark_visit_proxy_failed(context)
                 await page.close()
                 return None
             if captcha_solved:
@@ -7242,6 +7665,7 @@ class AutomationWorker(QObject):
             self.emit_log(f'[Browser {profile_num}] Browser opened successfully')
             self.active_browsers.append(context)
             self.active_contexts.append(context)
+            self._slot_contexts[profile_num] = (context, platform)  # Round 20 (S2): live slot for re-tiling
             await self.apply_window_grid_layout_to_context(
                 context,
                 profile_num,
@@ -7468,6 +7892,8 @@ class AutomationWorker(QObject):
                     self.active_contexts.remove(context)
                 except ValueError:
                     pass
+                self.browser_manager.remove_context(context)  # Round 20 (S5)
+                self._slot_contexts.pop(profile_num, None)  # Round 20 (S2)
                 await context.close()
                 
         except Exception as e:
@@ -8164,6 +8590,10 @@ class AutomationWorker(QObject):
         # M5: specific Playwright exceptions for the page-close below.
         from playwright.async_api import Error as PlaywrightError, TimeoutError as PlaywrightTimeoutError
         try:
+            # R19 A: reset the per-slot last-error record; the except
+            # below stores the failure so the slot loop can tell a
+            # user-closed browser (TargetClosedError) from a real failure.
+            self._last_profile_error_by_slot[profile_num] = None
             # Rotate through selected engines; default to Chromium when
             # none selected. Computed up front so the High CPC branch
             # below uses the same rotated engine as normal mode.
@@ -8220,6 +8650,7 @@ class AutomationWorker(QObject):
             self.emit_log(f'[Browser {profile_num}] Browser opened successfully')
             self.active_browsers.append(context)
             self.active_contexts.append(context)
+            self._slot_contexts[profile_num] = (context, platform)  # Round 20 (S2): live slot for re-tiling
             await self.apply_window_grid_layout_to_context(
                 context,
                 profile_num,
@@ -8320,10 +8751,18 @@ class AutomationWorker(QObject):
                     self.active_contexts.remove(context)
                 except ValueError:
                     pass
+                self.browser_manager.remove_context(context)  # Round 20 (S5)
+                self._slot_contexts.pop(profile_num, None)  # Round 20 (S2)
                 await context.close()
                 
         except Exception as e:
             self.emit_log(f'Profile {profile_num} error: {e}', 'ERROR')
+            # R19 A: remember the swallowed error so the slot loop can
+            # tell a user-closed browser (TargetClosedError) from a real
+            # failure. Only proxy errors are re-raised; everything else
+            # returns False, so without this record the slot could never
+            # see a closed-target error at all.
+            self._last_profile_error_by_slot[profile_num] = e
             if self._is_proxy_error(e):
                 # Let the slot see the proxy error so it moves to the
                 # next proxy instead of retrying this dead one.
@@ -8340,6 +8779,10 @@ class AutomationWorker(QObject):
         # M5: specific Playwright exceptions for the page-close below.
         from playwright.async_api import Error as PlaywrightError, TimeoutError as PlaywrightTimeoutError
         try:
+            # R19 A: reset the per-slot last-error record (same pattern
+            # as execute_single_profile; this path has no callers
+            # today, but the record keeps it consistent).
+            self._last_profile_error_by_slot[browser_num] = None
             # R18: device is assigned per browser (round-robin) —
             # slot N gets platforms[(N - 1) % len(platforms)].
             platform = platforms[(browser_num - 1) % len(platforms)] if platforms else 'desktop'
@@ -8367,6 +8810,7 @@ class AutomationWorker(QObject):
             # H9: register multi-tab contexts so stop() can close them.
             self.active_browsers.append(context)
             self.active_contexts.append(context)
+            self._slot_contexts[browser_num] = (context, platform)  # Round 20 (S2): live slot for re-tiling
             await self.apply_window_grid_layout_to_context(
                 context,
                 browser_num,
@@ -8450,6 +8894,15 @@ class AutomationWorker(QObject):
                 # a boolean — the return type stays bool for callers.
                 success_count = sum(1 for r in results if r is True)
                 failed_tabs = [i + 1 for i, r in enumerate(results) if r is not True]
+                # R19 A: record a closed-target failure so a future
+                # caller can tell a user-closed browser from a crash
+                # (this path has no callers today — dead code — but the
+                # record keeps it consistent with single-profile mode).
+                if success_count == 0:
+                    for _r in results:
+                        if isinstance(_r, Exception) and _is_closed_target_error(_r):
+                            self._last_profile_error_by_slot[browser_num] = _r
+                            break
                 self.emit_log(f'[Browser {browser_num}] Completed: {success_count}/{num_tabs} tabs successful')
                 if failed_tabs:
                     self.emit_log(f'[Browser {browser_num}] Failed tabs: {failed_tabs}', 'WARNING')
@@ -8473,10 +8926,14 @@ class AutomationWorker(QObject):
                     self.active_contexts.remove(context)
                 except ValueError:
                     pass
+                self.browser_manager.remove_context(context)  # Round 20 (S5)
+                self._slot_contexts.pop(browser_num, None)  # Round 20 (S2)
                 await context.close()
                 
         except Exception as e:
             self.emit_log(f'✗ Browser {browser_num} error: {e}', 'ERROR')
+            # R19 A: remember the failure for the per-slot record.
+            self._last_profile_error_by_slot[browser_num] = e
             if self._is_proxy_error(e):
                 raise
             return False
@@ -8678,50 +9135,73 @@ class AutomationWorker(QObject):
                     retry_proxy   = None
                     proxy_retries = 0
                 else:
-                    consecutive_failures += 1
-                    # R8: a geolocation abort is deterministic for this
-                    # proxy — retrying the SAME proxy fails identically
-                    # forever (the 403 abort loop). Rotate instead.
-                    geo_failed = (
-                        current_proxy is not None
-                        and proxy_manager.proxy_enabled
-                        and self.browser_manager.pop_geo_failed(
-                            current_proxy.get('server', '')
-                        )
+                    # R19 A: a user-closed browser is NOT a failure.
+                    # The profile ended because the window was closed
+                    # by the user (TargetClosedError), not because the
+                    # proxy or the site failed. Reset the counter so
+                    # the backoff below is skipped, and relaunch at
+                    # once with a FRESH proxy. (A crash that closes
+                    # the context looks the same — relaunching
+                    # immediately is correct for both.)
+                    _last_err = self._last_profile_error_by_slot.get(browser_index)
+                    _user_closed = (
+                        _last_err is not None
+                        and _is_closed_target_error(_last_err)
                     )
-                    if geo_failed:
+                    if _user_closed:
                         self.emit_log(
-                            f'[Browser {browser_index}] ✗ Geolocation failed for this proxy — moving to next proxy',
-                            'WARNING'
+                            f'[Browser {browser_index}] 🖐 Browser closed by user — '
+                            f'reopening immediately to maintain {num_concurrent}/{num_concurrent}',
+                            'INFO',
                         )
-                        retry_proxy   = None
-                        proxy_retries = 0
-                        # R18: a proxy rotation is not a consecutive
-                        # failure — the proxy was at fault, not the slot.
                         consecutive_failures = 0
-                    elif current_proxy and proxy_manager.proxy_enabled and proxy_retries < 3:
-                        self.emit_log(
-                            f'[Browser {browser_index}] ✗ Profile failed — retrying with same proxy',
-                            'WARNING'
-                        )
-                        retry_proxy    = current_proxy
-                        proxy_retries += 1
-                    else:
-                        self.emit_log(
-                            f'[Browser {browser_index}] ✗ Profile failed — moving to next proxy',
-                            'WARNING'
-                        )
                         retry_proxy   = None
                         proxy_retries = 0
-                        if proxy_manager.proxy_enabled and current_proxy is not None:
-                            # R18 amend: moving to a fresh proxy is a
-                            # rotation, not a consecutive failure (same
-                            # principle as the geo/proxy-error resets
-                            # above) — so the backoff does not peg at
-                            # 30s while the slot cycles the list. In
-                            # no-proxy mode the count is left alone, so
-                            # the 5-failure stop still works there.
+                    else:
+                        consecutive_failures += 1
+                        # R8: a geolocation abort is deterministic for this
+                        # proxy — retrying the SAME proxy fails identically
+                        # forever (the 403 abort loop). Rotate instead.
+                        geo_failed = (
+                            current_proxy is not None
+                            and proxy_manager.proxy_enabled
+                            and self.browser_manager.pop_geo_failed(
+                                current_proxy.get('server', '')
+                            )
+                        )
+                        if geo_failed:
+                            self.emit_log(
+                                f'[Browser {browser_index}] ✗ Geolocation failed for this proxy — moving to next proxy',
+                                'WARNING'
+                            )
+                            retry_proxy   = None
+                            proxy_retries = 0
+                            # R18: a proxy rotation is not a consecutive
+                            # failure — the proxy was at fault, not the slot.
                             consecutive_failures = 0
+                        elif current_proxy and proxy_manager.proxy_enabled and proxy_retries < 3:
+                            self.emit_log(
+                                f'[Browser {browser_index}] ✗ Profile failed — retrying with same proxy',
+                                'WARNING'
+                            )
+                            retry_proxy    = current_proxy
+                            proxy_retries += 1
+                        else:
+                            self.emit_log(
+                                f'[Browser {browser_index}] ✗ Profile failed — moving to next proxy',
+                                'WARNING'
+                            )
+                            retry_proxy   = None
+                            proxy_retries = 0
+                            if proxy_manager.proxy_enabled and current_proxy is not None:
+                                # R18 amend: moving to a fresh proxy is a
+                                # rotation, not a consecutive failure (same
+                                # principle as the geo/proxy-error resets
+                                # above) — so the backoff does not peg at
+                                # 30s while the slot cycles the list. In
+                                # no-proxy mode the count is left alone, so
+                                # the 5-failure stop still works there.
+                                consecutive_failures = 0
 
             except Exception as e:
                 self.emit_log(f'[Browser {browser_index}] ❌ Exception: {e}', 'ERROR')
@@ -9029,6 +9509,7 @@ class AutomationWorker(QObject):
                         active_browser_count += 1
                         self.active_browsers.append(context)
                         self.active_contexts.append(context)
+                        self._slot_contexts[concurrent_num] = (context, platform)  # Round 20 (S2): live slot for re-tiling
                         await self.apply_window_grid_layout_to_context(
                             context,
                             concurrent_num,
@@ -9061,12 +9542,34 @@ class AutomationWorker(QObject):
                         self.emit_log(f'[Browser {concurrent_num}] Executing RPA script...')
                         success = await script_executor.execute_script(rpa_script, context)
                         
+                        # R19 A: the script executor records the last
+                        # error it swallowed (a user-closed browser
+                        # surfaces as TargetClosedError inside
+                        # execute_script, never as a return value).
+                        _script_err = getattr(script_executor, 'last_error', None)
+                        _script_closed_by_user = (
+                            _script_err is not None
+                            and _is_closed_target_error(_script_err)
+                        )
                         if script_executor.was_stopped:
                             # R3: a user stop is not a failure — do not
                             # touch consecutive_failures.
                             self.emit_log(f'[Browser {concurrent_num}] ■ RPA script stopped by user')
                         elif success:
                             self.emit_log(f'[Browser {concurrent_num}] ✓ RPA script completed successfully')
+                            consecutive_failures = 0
+                        elif _script_closed_by_user:
+                            # R19 A: the browser was closed by the user
+                            # mid-script — not a failure: relaunch at
+                            # once with a fresh proxy, no backoff. (A
+                            # crash that closes the context looks the
+                            # same — relaunching immediately is correct
+                            # for both.)
+                            self.emit_log(
+                                f'[Browser {concurrent_num}] 🖐 Browser closed by user — '
+                                f'reopening immediately to maintain {num_concurrent}/{num_concurrent}',
+                                'INFO',
+                            )
                             consecutive_failures = 0
                         else:
                             self.emit_log(f'[Browser {concurrent_num}] ✗ RPA script had errors', 'WARNING')
@@ -9111,6 +9614,8 @@ class AutomationWorker(QObject):
                                 self.active_contexts.remove(context)
                             except ValueError:
                                 pass
+                            self.browser_manager.remove_context(context)  # Round 20 (S5)
+                            self._slot_contexts.pop(concurrent_num, None)  # Round 20 (S2)
                             try:
                                 await context.close()
                             except (PlaywrightError, PlaywrightTimeoutError) as context_close_error:
@@ -10202,6 +10707,20 @@ class AppGUI(QMainWindow):
                 background-color: #e5e7eb;
                 color: #9ca3af;
             }
+            QPushButton[go="true"] {
+                background-color: #15803d;
+                color: white;
+            }
+            QPushButton[go="true"]:hover {
+                background-color: #166534;
+            }
+            QPushButton[go="true"]:pressed {
+                background-color: #14532d;
+            }
+            QPushButton[go="true"]:disabled {
+                background-color: #e5e7eb;
+                color: #9ca3af;
+            }
             QPushButton[danger="true"] {
                 background-color: #dc2626;
                 color: white;
@@ -10450,7 +10969,7 @@ class AppGUI(QMainWindow):
                 color: #374151;
             }
             QLabel#statusPill[status="running"] {
-                background-color: #0f766e;
+                background-color: #15803d;
                 color: white;
             }
             QLabel#statusPill[status="stopped"] {
@@ -10463,6 +10982,13 @@ class AppGUI(QMainWindow):
             }
             QWidget#downloadRow {
                 border-bottom: 1px solid #f0f0f0;
+            }
+            QWidget#downloadRow:hover {
+                background-color: #f0fdfa;
+            }
+            QWidget#downloadRow[selected="true"] {
+                background-color: #ccfbf1;
+                border-left: 3px solid #0f766e;
             }
             QMessageBox {
                 background-color: #f7f8fa;
@@ -12154,7 +12680,9 @@ class AppGUI(QMainWindow):
         
         self.start_btn = QPushButton('▶️ Start Automation')
         self.start_btn.clicked.connect(self.start_automation)
-        self.start_btn.setProperty('primary', True)
+        # R19 F: Start gets its own 'go' green — the shared 'primary'
+        # token stays teal for the other five primary buttons.
+        self.start_btn.setProperty('go', True)
         self.start_btn.setFont(QFont('Segoe UI', 12, QFont.Bold))
         self.start_btn.setMinimumHeight(50)
         control_btn_layout.addWidget(self.start_btn)
