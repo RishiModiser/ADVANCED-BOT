@@ -2913,7 +2913,6 @@ class ProxyManager:
     
     def __init__(self):
         self.proxy_enabled = False
-        self.proxy_type = 'HTTP'
         self.proxy_list = []
         self.rotate_proxy = True
         self.current_proxy_index = 0
@@ -2925,22 +2924,29 @@ class ProxyManager:
         self._queue_lock = threading.Lock()
     
     @staticmethod
-    def _parse_proxy_line(line: str, proxy_type: str) -> Dict[str, str]:
+    def _parse_proxy_line(line: str) -> Dict[str, str]:
         """Parse ONE proxy line into a Playwright proxy config.
 
-        Supported forms (scheme optional; defaults to the selected type):
+        Supported forms (scheme optional; type auto-detected at Start):
         - host:port
         - user:pass@host:port
         - host:port:user:pass
         - [ipv6]:port, [ipv6]:port:user:pass, user:pass@[ipv6]:port
         - protocol://... for any of the above (http/https/socks5 only)
 
+        A line without a scheme gets NO default scheme: the returned
+        config carries 'detected_scheme': 'unknown' and a scheme-less
+        server ('host:port'), and _validate_proxies resolves the real
+        scheme (HTTP, then SOCKS5) before any browser opens. Never
+        silently substitute http:// — that mis-typed SOCKS5 proxies
+        as HTTP and they failed.
+
         Raises ValueError for anything malformed (bad/missing port, auth
         without ':', unknown scheme, unclosed IPv6 bracket, extra fields).
         Malformed lines are rejected, never silently repaired.
         """
         original = line
-        scheme = proxy_type.lower()
+        scheme = None
         if '://' in line:
             scheme, line = line.split('://', 1)
             scheme = scheme.lower()
@@ -2995,7 +3001,13 @@ class ProxyManager:
         if username is not None and (not username or not password):
             raise ValueError(f"incomplete proxy auth in {original!r}")
 
-        config: Dict[str, str] = {'server': f"{scheme}://{host}:{port_num}"}
+        if scheme is None:
+            # No scheme on the line: type unknown until validation
+            # resolves it (HTTP, then SOCKS5). The server stays
+            # scheme-less on purpose — never guess http:// here.
+            config: Dict[str, str] = {'server': f"{host}:{port_num}", 'detected_scheme': 'unknown'}
+        else:
+            config = {'server': f"{scheme}://{host}:{port_num}"}
         if username is not None:
             config['username'] = username
             config['password'] = password
@@ -3015,6 +3027,10 @@ class ProxyManager:
         Malformed lines are skipped with a warning, never silently
         repaired (a line that cannot be parsed exactly is rejected).
 
+        Lines without a scheme have their type auto-detected at Start
+        (HTTP, then SOCKS5); the counter counts them as loaded —
+        detection happens at Start, never in the counter.
+
         Returns:
             List of parsed proxy configurations
         """
@@ -3027,7 +3043,7 @@ class ProxyManager:
                 continue
 
             try:
-                proxy_config = self._parse_proxy_line(line, self.proxy_type)
+                proxy_config = self._parse_proxy_line(line)
             except ValueError as e:
                 # Reject malformed lines with a warning; never silently
                 # repair them or drop credentials.
@@ -3136,7 +3152,25 @@ class ProxyManager:
                         auth_indicator = " [AUTH]"
                     
                     return f"{protocol}://{masked_host}:{port}{auth_indicator}"
-        
+
+        # No scheme yet (type not detected): mask the bare host:port the
+        # same way so the log still names the proxy instead of falling
+        # back to the generic "Proxy configured".
+        if ':' in server:
+            host, _, port = server.rpartition(':')
+            if host.startswith('['):
+                masked_host = host
+            elif '.' in host:
+                octets = host.split('.')
+                if len(octets) == 4:
+                    masked_host = f"{octets[0]}.*.*.{octets[3]}"
+                else:
+                    masked_host = host[:4] + "***"
+            else:
+                masked_host = host[:4] + "***"
+            auth_indicator = " [AUTH]" if 'username' in proxy_config else ""
+            return f"{masked_host}:{port}{auth_indicator}"
+
         return "Proxy configured"
 
 
@@ -4381,6 +4415,66 @@ class AutomationWorker(QObject):
             self.browser_manager.proxy_manager.mark_proxy_failed(proxy_config)
         self._visit_proxy_failed = True
 
+    async def _probe_proxy(self, proxy_config: Dict[str, str]):
+        """Test ONE proxy config through Playwright (no browser window).
+
+        Lightweight API request (GET https://example.com, 8 s timeout)
+        using the exact config the browsers would use (server + auth).
+        Returns (ok, detail): ok is True only for HTTP < 400.
+        Shared by _validate_proxies and _detect_proxy_scheme so both
+        probe with the identical mechanism.
+        """
+        request_context = None
+        try:
+            request_context = await self.browser_manager.playwright.request.new_context(proxy=proxy_config)
+            response = await request_context.get('https://example.com', timeout=8000)
+            return response.status < 400, '' if response.status < 400 else f'HTTP {response.status}'
+        except Exception as exc:
+            return False, str(exc)
+        finally:
+            if request_context is not None:
+                try:
+                    await request_context.dispose()
+                except Exception:
+                    pass
+
+    async def _detect_proxy_scheme(self, proxy_config: Dict[str, str]) -> Optional[str]:
+        """Auto-detect the scheme of a scheme-less proxy (HTTP, then SOCKS5).
+
+        Tries each candidate scheme with the same probe _validate_proxies
+        uses (Playwright API request + GET https://example.com, 8 s per
+        attempt, auth included). The first scheme that answers wins: the
+        proxy's server is rewritten to 'scheme://host:port' and the
+        'detected_scheme' marker is removed. Returns the detected scheme,
+        or None when neither scheme answered (the proxy is dead — the
+        caller drops it; never silently assign a type to make it work).
+
+        Explicit-scheme proxies are never passed here — the user stated
+        the type, so it is respected as written. 'https://' is NOT tried
+        for scheme-less lines: in Playwright it means TLS to the proxy
+        itself, and probing it would mis-detect plain HTTP proxies as
+        dead. An HTTP proxy already handles https sites via CONNECT,
+        which the GET https://example.com probe proves.
+        """
+        server = proxy_config.get('server', '')
+        if server.startswith('['):
+            bracket_end = server.find(']')
+            host = server[:bracket_end + 1]
+            port = server[bracket_end + 2:]
+        else:
+            host, _, port = server.rpartition(':')
+        auth = {key: proxy_config[key] for key in ('username', 'password') if key in proxy_config}
+        for scheme in ('http', 'socks5'):
+            trial = {'server': f"{scheme}://{host}:{port}", **auth}
+            ok, _detail = await self._probe_proxy(trial)
+            if ok:
+                proxy_config['server'] = trial['server']
+                proxy_config.pop('detected_scheme', None)
+                masked = self.browser_manager.proxy_manager.mask_proxy_for_logging(proxy_config)
+                self.emit_log(f'ℹ️ Auto-detected {scheme.upper()} for {masked}')
+                return scheme
+        return None
+
     async def _validate_proxies(self) -> bool:
         """Pre-flight check: test every loaded proxy THROUGH Playwright before any visit.
 
@@ -4404,20 +4498,35 @@ class AutomationWorker(QObject):
             self.emit_log('✗ Cannot validate proxies: Playwright is not initialised.', 'ERROR')
             return False
 
+        # Auto-detect the type of scheme-less proxies (HTTP first, then
+        # SOCKS5) — every pasted line runs without a manual type choice.
+        # Explicit-scheme proxies are used as written and never probed.
+        unknown = [p for p in proxies if p.get('detected_scheme') == 'unknown']
+        if unknown:
+            await asyncio.gather(*[self._detect_proxy_scheme(p) for p in unknown])
+        # A proxy whose type could not be detected (neither HTTP nor
+        # SOCKS5 answered) is dead — drop it here with a clear log. The
+        # regular check below needs a scheme to test with, so it cannot
+        # handle scheme-less configs.
+        detected_dead = []
+        for proxy_config in [p for p in proxies if p.get('detected_scheme') == 'unknown']:
+            masked = proxy_manager.mask_proxy_for_logging(proxy_config)
+            self.emit_log(
+                f'✗ Proxy FAILED: {masked} — could not detect proxy type '
+                '(neither HTTP nor SOCKS5 answered). '
+                'Check the proxy (is anything listening on it?).',
+                'ERROR',
+            )
+            proxy_manager.mark_proxy_failed(proxy_config)
+            detected_dead.append(proxy_config)
+        proxies = [p for p in proxies if p.get('detected_scheme') != 'unknown']
+        if not proxies:
+            self.emit_log('✗ Cannot start: every configured proxy failed the pre-flight check. No visits started — fix the proxies or disable Proxy.', 'ERROR')
+            return False
+
         async def _check(proxy_config):
-            request_context = None
-            try:
-                request_context = await self.browser_manager.playwright.request.new_context(proxy=proxy_config)
-                response = await request_context.get('https://example.com', timeout=8000)
-                return proxy_config, response.status < 400, '' if response.status < 400 else f'HTTP {response.status}'
-            except Exception as exc:
-                return proxy_config, False, str(exc)
-            finally:
-                if request_context is not None:
-                    try:
-                        await request_context.dispose()
-                    except Exception:
-                        pass
+            ok, detail = await self._probe_proxy(proxy_config)
+            return proxy_config, ok, detail
 
         results = await asyncio.gather(*[_check(item) for item in proxies])
         working = []
@@ -4426,7 +4535,8 @@ class AutomationWorker(QObject):
             masked = proxy_manager.mask_proxy_for_logging(proxy_config)
             if ok:
                 working.append(proxy_config)
-                self.emit_log(f'✓ Proxy OK: {masked}')
+                scheme = proxy_config['server'].split('://', 1)[0].upper()
+                self.emit_log(f'✓ Proxy OK: {masked} ({scheme})')
             else:
                 dead.append(proxy_config)
                 self.emit_log(
@@ -4435,14 +4545,14 @@ class AutomationWorker(QObject):
                     'ERROR',
                 )
                 proxy_manager.mark_proxy_failed(proxy_config)
-        if dead:
+        if dead or detected_dead:
             proxy_manager.proxy_list = working
             proxy_manager.initialize_queue()
         if not working:
             self.emit_log('✗ Cannot start: every configured proxy failed the pre-flight check. No visits started — fix the proxies or disable Proxy.', 'ERROR')
             return False
-        if dead:
-            self.emit_log(f'⚠ Starting with {len(working)} working prox(y/ies); {len(dead)} dead prox(y/ies) removed from the queue.', 'WARNING')
+        if dead or detected_dead:
+            self.emit_log(f'⚠ Starting with {len(working)} working prox(y/ies); {len(dead) + len(detected_dead)} dead prox(y/ies) removed from the queue.', 'WARNING')
         return True
 
     MAX_SLOT_REPLACEMENTS = 3
@@ -10318,47 +10428,13 @@ class AppGUI(QMainWindow):
         proxy_enable_group.setLayout(proxy_enable_layout)
         layout.addWidget(proxy_enable_group)
         
-        # Proxy Type
-        proxy_type_group = QGroupBox('⚙️ Proxy Type')
-        proxy_type_layout = QVBoxLayout()
-        proxy_type_layout.setSpacing(10)
-        
-        proxy_type_layout.addWidget(QLabel('ℹ️ Default type for proxies without protocol prefix:'))
-        self.proxy_type_combo = QComboBox()
-        self.proxy_type_combo.addItems(['HTTP', 'HTTPS', 'SOCKS5'])
-        self.proxy_type_combo.setEnabled(False)
-        # Fix color issue - ensure text is readable when enabled
-        self.proxy_type_combo.setStyleSheet("""
-            QComboBox {
-                color: #000000;
-                background-color: #ffffff;
-            }
-            QComboBox:disabled {
-                color: #999999;
-                background-color: #f0f0f0;
-            }
-            QComboBox::drop-down {
-                border: 0px;
-            }
-            QComboBox QAbstractItemView {
-                color: #000000;
-                background-color: #ffffff;
-                selection-background-color: #0f766e;
-                selection-color: #ffffff;
-            }
-        """)
-        proxy_type_layout.addWidget(self.proxy_type_combo)
-        
-        proxy_type_group.setLayout(proxy_type_layout)
-        layout.addWidget(proxy_type_group)
-        
         # Proxy List
         proxy_list_group = QGroupBox('📋 Proxy List')
         proxy_list_layout = QVBoxLayout()
         proxy_list_layout.setSpacing(10)
         
         proxy_list_layout.addWidget(QLabel('Enter proxies (one per line):'))
-        proxy_list_layout.addWidget(QLabel('Formats: ip:port, user:pass@ip:port, ip:port:user:pass, protocol://ip:port'))
+        proxy_list_layout.addWidget(QLabel('Formats: ip:port, user:pass@ip:port, ip:port:user:pass, protocol://ip:port — type is auto-detected (HTTP / HTTPS / SOCKS5)'))
         
         self.proxy_list_input = DragDropTextEdit()
         self.proxy_list_input.setPlaceholderText('127.0.0.1:8080\nuser:pass@192.168.1.1:3128\n10.0.0.1:1080:user:pass\nhttp://proxy.com:8080\nsocks5://10.0.0.2:1080')
@@ -10405,7 +10481,6 @@ class AppGUI(QMainWindow):
         """Enable/disable proxy inputs based on checkbox state."""
         # PySide6 stateChanged emits int (0=unchecked, 2=checked), compare with enum or value
         enabled = state in (Qt.Checked, Qt.Checked.value)
-        self.proxy_type_combo.setEnabled(enabled)
         self.proxy_list_input.setEnabled(enabled)
         self.proxy_import_btn.setEnabled(enabled)
     
@@ -10419,7 +10494,6 @@ class AppGUI(QMainWindow):
             
             # Reuse proxy manager for parsing (same parser Start uses, so
             # the counter always agrees with what a run would load).
-            self._proxy_count_manager.proxy_type = self.proxy_type_combo.currentText()
             proxies = self._proxy_count_manager.parse_proxy_list(proxy_text)
             count = len(proxies)
             # Lines that are neither blank nor comments are proxy entries;
@@ -11199,7 +11273,6 @@ class AppGUI(QMainWindow):
                 'grid_margin': GRID_MARGIN_DEFAULT,
                 'auto_zoom': AUTO_ZOOM_DEFAULT,
                 'proxy_enabled': self.proxy_enabled_check.isChecked(),
-                'proxy_type': self.proxy_type_combo.currentText(),
                 'proxy_list': self.proxy_list_input.toPlainText(),
                 'headless': False,  # Always visible
                 'device_mode': self.device_mode_combo.currentData(),
@@ -11459,7 +11532,6 @@ class AppGUI(QMainWindow):
                     return
                 self.log_manager.log('Configuring proxy settings...')
                 self.automation_worker.browser_manager.proxy_manager.proxy_enabled = True
-                self.automation_worker.browser_manager.proxy_manager.proxy_type = config['proxy_type']
                 # Parse proxy list
                 self.automation_worker.browser_manager.proxy_manager.proxy_list = \
                     self.automation_worker.browser_manager.proxy_manager.parse_proxy_list(config['proxy_list'])
