@@ -91,10 +91,9 @@ from app_runtime import (
     app_data_path,
     browser_installation_status,
     configure_browser_environment,
-    install_missing_browsers,
     resource_path,
 )
-from dependency_manager import SystemRequirementsPanel
+from dependency_manager import BrowserComponentsPanel, SystemRequirementsPanel
 from platform_behavior import get_device_profile
 
 
@@ -106,26 +105,23 @@ class _BrowserSetupWorker(QObject):
 
     @Slot()
     def run(self) -> None:
+        # Check only — no silent auto-download. A missing browser is the
+        # user's choice to download: each one has its own Download button
+        # in the "Required Components" panel (Website Traffic page) and in
+        # the prompt shown when Start is pressed.
         try:
             self.status.emit("Checking browser components...")
             current = browser_installation_status()
             missing = [name for name, installed in current.items() if not installed]
             if missing:
-                self.status.emit(
-                    "Downloading required browser components: "
+                self.finished.emit(
+                    False,
+                    "Missing browser components: "
                     + ", ".join(name.title() for name in missing)
+                    + ". Download them from 'Required Components'.",
                 )
-                result = install_missing_browsers(missing)
-                if result.returncode != 0:
-                    detail = (result.stderr or result.stdout or "").strip().splitlines()
-                    message = detail[-1] if detail else "Browser download failed."
-                    self.finished.emit(False, message)
-                    return
-                current = browser_installation_status()
-            if all(current.values()):
-                self.finished.emit(True, "Browser components ready.")
-            else:
-                self.finished.emit(False, "Browser components could not be verified.")
+                return
+            self.finished.emit(True, "Browser components ready.")
         except Exception as exc:
             # Catch-all: any other error must still emit finished, otherwise
             # the GUI can wait forever for a worker that will never report.
@@ -3544,6 +3540,17 @@ class AutomationWorker(QObject):
             )
         )
 
+    def _get_grid_window_bounds(self, worker_index: int, worker_count: int) -> Optional[Dict[str, int]]:
+        """Window bounds for a worker slot, or None when Grid View is off.
+
+        None means "launch at the default size and position": the launch
+        args skip --window-size/--window-position and the grid-layout step
+        is a no-op, so Grid View off is exactly the old behaviour.
+        """
+        if not self._is_smart_tiling_enabled():
+            return None
+        return self._get_window_bounds_for_worker(worker_index, worker_count)
+
     def _get_compact_window_dimensions(self) -> Tuple[int, int]:
         """Resolve compact browser window dimensions with safe minimums."""
         raw_width = self.config.get('compact_window_width', COMPACT_WINDOW_WIDTH_DEFAULT)
@@ -5035,7 +5042,7 @@ class AutomationWorker(QObject):
             
             # Create browser context
             worker_count = num_concurrent if num_concurrent is not None else self._get_concurrent_worker_count()
-            window_bounds = self._get_window_bounds_for_worker(profile_num, worker_count)
+            window_bounds = self._get_grid_window_bounds(profile_num, worker_count)
             self.emit_log(f'[Browser {profile_num}] Launching...')
             context = await self.browser_manager.create_context(
                 platform,
@@ -5934,7 +5941,7 @@ class AutomationWorker(QObject):
             engines = selected_browser_engines or ['Chromium']
             engine = engines[profile_num % len(engines)]
             worker_count = num_concurrent if num_concurrent is not None else self._get_concurrent_worker_count()
-            window_bounds = self._get_window_bounds_for_worker(profile_num, worker_count)
+            window_bounds = self._get_grid_window_bounds(profile_num, worker_count)
             self.emit_log(f'[Browser {profile_num}] Launching...')
             context = await self.browser_manager.create_context(
                 platform,
@@ -6073,7 +6080,7 @@ class AutomationWorker(QObject):
             
             # Create new context for this browser (session isolation)
             worker_count = self._get_concurrent_worker_count()
-            window_bounds = self._get_window_bounds_for_worker(browser_num, worker_count)
+            window_bounds = self._get_grid_window_bounds(browser_num, worker_count)
             self.emit_log(f'Creating browser context for browser {browser_num}...')
             context = await self.browser_manager.create_context(
                 platform,
@@ -6588,7 +6595,7 @@ class AutomationWorker(QObject):
                             self.emit_log(f'[Browser {concurrent_num}] Launching...')
                         
                         # Create browser context (retry_proxy passed so queue is NOT re-consumed on retry)
-                        window_bounds = self._get_window_bounds_for_worker(concurrent_num, num_concurrent)
+                        window_bounds = self._get_grid_window_bounds(concurrent_num, num_concurrent)
                         context = await self.browser_manager.create_context(
                             platform=platform,
                             use_proxy=proxy_manager.proxy_enabled,
@@ -7465,18 +7472,22 @@ class AppGUI(QMainWindow):
 
     @Slot(bool, str)
     def handle_browser_setup(self, success: bool, message: str) -> None:
-        """Update the GUI when background browser provisioning completes."""
+        """Update the GUI when the background browser check completes."""
+        panel = getattr(self, 'browser_components_panel', None)
+        if panel is not None:
+            panel.refresh()
         if success:
             self.retry_browser_setup_btn.setVisible(False)
             self.start_btn.setEnabled(True)
             self.start_btn.setToolTip("")
             self.statusBar().showMessage(message, 5000)
         else:
-            # Never leave Start disabled with only a tooltip — offer an
-            # in-app retry (P3-13) instead of telling the user to restart.
+            # Never leave Start disabled with only a tooltip — point at the
+            # download panel (P3-13 retry kept for re-checking).
             self.retry_browser_setup_btn.setVisible(True)
             self.statusBar().showMessage(
-                f"{message} Use 'Retry browser setup' to try again.",
+                f"{message} Download them from 'Required Components' on the "
+                "Website Traffic page, or use 'Retry browser setup' to re-check.",
                 15000,
             )
             self.start_btn.setToolTip(message)
@@ -7490,9 +7501,10 @@ class AppGUI(QMainWindow):
         self.retry_browser_setup_btn.setVisible(False)
         self.start_btn.setEnabled(False)
         self.start_btn.setToolTip(
-            'Browser components must finish installing before automation can start.'
+            'Browser components are missing. Download them from "Required Components" '
+            "on the Website Traffic page."
         )
-        self.statusBar().showMessage('Retrying browser setup…')
+        self.statusBar().showMessage('Re-checking browser components…')
         browser_thread = QThread(self)
         browser_worker = _BrowserSetupWorker()
         browser_worker.moveToThread(browser_thread)
@@ -7537,31 +7549,36 @@ class AppGUI(QMainWindow):
             }
             QGroupBox {
                 font-weight: bold;
-                border: 2px solid #e0e0e0;
-                border-radius: 8px;
+                border: 1px solid #e5e7eb;
+                border-radius: 10px;
                 margin-top: 10px;
-                padding-top: 10px;
+                padding-top: 12px;
                 background-color: white;
             }
             QGroupBox::title {
                 subcontrol-origin: margin;
                 left: 10px;
                 padding: 0 5px;
-                color: #2c3e50;
+                color: #1f2937;
+                font-size: 13px;
             }
             QPushButton {
                 border: none;
-                border-radius: 5px;
-                padding: 8px 15px;
+                border-radius: 8px;
+                padding: 10px 16px;
                 font-weight: bold;
             }
             QPushButton:hover {
                 opacity: 0.9;
             }
+            QPushButton:disabled {
+                background-color: #e5e7eb;
+                color: #9ca3af;
+            }
             QLineEdit, QTextEdit, QSpinBox, QDoubleSpinBox, QComboBox {
                 border: 1px solid #d0d0d0;
-                border-radius: 4px;
-                padding: 5px;
+                border-radius: 6px;
+                padding: 8px 10px;
                 background-color: white;
                 color: #000000;
             }
@@ -7642,6 +7659,57 @@ class AppGUI(QMainWindow):
                 height: 6px;
                 border-width: 0 0 2px 2px;
             }
+            QScrollBar:vertical {
+                background: #eef0f2;
+                width: 10px;
+                border-radius: 5px;
+                margin: 0;
+            }
+            QScrollBar::handle:vertical {
+                background: #cbd5e1;
+                border-radius: 5px;
+                min-height: 30px;
+            }
+            QScrollBar::handle:vertical:hover {
+                background: #94a3b8;
+            }
+            QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical {
+                height: 0;
+            }
+            QScrollBar:horizontal {
+                background: #eef0f2;
+                height: 10px;
+                border-radius: 5px;
+                margin: 0;
+            }
+            QScrollBar::handle:horizontal {
+                background: #cbd5e1;
+                border-radius: 5px;
+                min-width: 30px;
+            }
+            QScrollBar::handle:horizontal:hover {
+                background: #94a3b8;
+            }
+            QScrollBar::add-line:horizontal, QScrollBar::sub-line:horizontal {
+                width: 0;
+            }
+            QStatusBar {
+                background-color: #ffffff;
+                border-top: 1px solid #e5e7eb;
+                color: #4b5563;
+                font-size: 12px;
+            }
+            QStatusBar::item {
+                border: none;
+            }
+            QToolTip {
+                background-color: #1f2937;
+                color: white;
+                border: none;
+                padding: 6px 8px;
+                border-radius: 6px;
+                font-size: 12px;
+            }
         """)
         
         # Central widget
@@ -7671,7 +7739,9 @@ class AppGUI(QMainWindow):
         self.retry_browser_setup_btn = QPushButton('🔄 Retry browser setup')
         self.retry_browser_setup_btn.setVisible(False)
         self.retry_browser_setup_btn.setStyleSheet(
-            'background-color: #0f766e; color: white; padding: 6px 12px; font-weight: bold;'
+            'background-color: #0f766e; color: white; padding: 8px 14px; font-weight: bold; '
+            'border-radius: 6px;'
+            'QPushButton:hover { background-color: #0d5c56; }'
         )
         self.retry_browser_setup_btn.clicked.connect(self.retry_browser_setup)
         self.statusBar().addPermanentWidget(self.retry_browser_setup_btn)
@@ -7694,7 +7764,7 @@ class AppGUI(QMainWindow):
                 border-left: 4px solid transparent;
             }
             QPushButton:hover {
-                background-color: #34495e;
+                background-color: #3d566e;
                 border-left: 4px solid #2dd4bf;
             }
             QPushButton:checked {
@@ -7712,27 +7782,29 @@ class AppGUI(QMainWindow):
         layout.setSpacing(0)
         layout.setContentsMargins(0, 0, 0, 0)
         
-        # App title and logo
+        # App logo (image only — no text in the header). The .ico holds the
+        # full logo artwork and QPixmap loads it with no extra dependency
+        # (unlike the .svg, which needs QtSvg).
         title_widget = QWidget()
         title_layout = QVBoxLayout(title_widget)
-        title_layout.setContentsMargins(20, 20, 20, 10)
-        title_layout.setSpacing(5)
-        
-        logo_path = resource_path('assets', 'humanex_bot_v5.svg')
-        title = QLabel('HUMANEX v5')
-        title.setFont(QFont('Arial', 18, QFont.Bold))
-        title.setAlignment(Qt.AlignCenter)
-        title.setStyleSheet('color: white; padding: 0;')
-        title_layout.addWidget(title)
-        
-        subtitle = QLabel('Advanced Human\nBehaviour Simulation')
-        subtitle.setFont(QFont('Arial', 9))
-        subtitle.setAlignment(Qt.AlignCenter)
-        subtitle.setStyleSheet('color: #95a5a6; padding: 0;')
-        subtitle.setWordWrap(True)
-        title_layout.addWidget(subtitle)
-        
-        title_widget.setStyleSheet('background-color: #1a252f;')
+        title_layout.setContentsMargins(20, 16, 20, 14)
+        title_layout.setSpacing(0)
+
+        logo_label = QLabel()
+        logo_label.setAlignment(Qt.AlignCenter)
+        logo_pixmap = QPixmap(str(resource_path('assets', 'humanex_bot_v5.ico')))
+        if not logo_pixmap.isNull():
+            logo_label.setPixmap(
+                logo_pixmap.scaled(150, 150, Qt.KeepAspectRatio, Qt.SmoothTransformation)
+            )
+        else:
+            # Fallback to a compact text mark if the logo asset is missing.
+            logo_label.setText('HUMANEX v5')
+            logo_label.setFont(QFont('Arial', 18, QFont.Bold))
+            logo_label.setStyleSheet('color: white; padding: 0;')
+        title_layout.addWidget(logo_label)
+
+        title_widget.setStyleSheet('background-color: #1a252f; border-bottom: 1px solid #3a4b5c;')
         layout.addWidget(title_widget)
         
         # Navigation buttons
@@ -7770,12 +7842,12 @@ class AppGUI(QMainWindow):
         
         version_label = QLabel(f'v{load_app_version()} • 2026')
         version_label.setAlignment(Qt.AlignCenter)
-        version_label.setStyleSheet('color: #7f8c8d; font-size: 11px;')
+        version_label.setStyleSheet('color: #8fa3b0; font-size: 11px;')
         footer_layout.addWidget(version_label)
         
         credit_label = QLabel('Made with <a href="https://humanexbot.com" style="color: #2dd4bf; text-decoration: none;">HumanexBot</a>')
         credit_label.setAlignment(Qt.AlignCenter)
-        credit_label.setStyleSheet('color: #7f8c8d; font-size: 10px;')
+        credit_label.setStyleSheet('color: #8fa3b0; font-size: 10px;')
         credit_label.setOpenExternalLinks(True)
         credit_label.setTextFormat(Qt.RichText)
         footer_layout.addWidget(credit_label)
@@ -7825,7 +7897,15 @@ class AppGUI(QMainWindow):
         section_title.setFont(QFont('Arial', 20, QFont.Bold))
         section_title.setStyleSheet('color: #2c3e50; padding: 10px 0;')
         layout.addWidget(section_title)
-        
+
+        # Required browser components (visible here, on the first page, so
+        # a missing browser is one click away instead of a status-bar note).
+        self.browser_components_panel = BrowserComponentsPanel(self)
+        self.browser_components_panel.all_installed_changed.connect(
+            self._on_browser_components_changed
+        )
+        layout.addWidget(self.browser_components_panel)
+
         # Website URL - Multiple URLs Support
         self.url_group = QGroupBox('🌍 Website Configuration')
         url_layout = QVBoxLayout()
@@ -8163,6 +8243,19 @@ class AppGUI(QMainWindow):
         zoom_level_row.addWidget(self.zoom_level_combo)
         zoom_level_row.addStretch()
         traffic_layout.addLayout(zoom_level_row)
+
+        # Grid View: tile launched browser windows in a grid on the screen
+        # (the compact tiling the worker already applies). Works together
+        # with Automatic Chrome Zoom — zoomed-out pages inside small tiles.
+        self.grid_view_check = QCheckBox('🔲 Grid View — tile browser windows in a grid')
+        self.grid_view_check.setChecked(self._load_grid_view_setting())
+        self.grid_view_check.setToolTip(
+            'Arrange each launched browser window in a grid on the screen '
+            '(rows and columns sized from Number of Browsers). Off leaves '
+            'windows at their default size and position.'
+        )
+        self.grid_view_check.toggled.connect(self._save_grid_view_setting)
+        traffic_layout.addWidget(self.grid_view_check)
         
         traffic_layout.addWidget(QLabel('Content Interaction % (0-100):'))
         self.content_ratio_input = QSpinBox()
@@ -9129,14 +9222,24 @@ class AppGUI(QMainWindow):
         
         self.start_btn = QPushButton('▶️ Start Automation')
         self.start_btn.clicked.connect(self.start_automation)
-        self.start_btn.setStyleSheet('background-color: #4CAF50; color: white; padding: 15px; font-weight: bold; font-size: 14px;')
+        self.start_btn.setStyleSheet(
+            'background-color: #4CAF50; color: white; padding: 15px; font-weight: bold; '
+            'font-size: 14px; border-radius: 8px;'
+            'QPushButton:hover { background-color: #43a047; }'
+            'QPushButton:disabled { background-color: #e5e7eb; color: #9ca3af; }'
+        )
         self.start_btn.setMinimumHeight(50)
         control_btn_layout.addWidget(self.start_btn)
-        
+
         self.stop_btn = QPushButton('⛔ Stop')
         self.stop_btn.clicked.connect(self.stop_automation)
         self.stop_btn.setEnabled(False)
-        self.stop_btn.setStyleSheet('background-color: #f44336; color: white; padding: 15px; font-weight: bold; font-size: 14px;')
+        self.stop_btn.setStyleSheet(
+            'background-color: #f44336; color: white; padding: 15px; font-weight: bold; '
+            'font-size: 14px; border-radius: 8px;'
+            'QPushButton:hover { background-color: #e53935; }'
+            'QPushButton:disabled { background-color: #e5e7eb; color: #9ca3af; }'
+        )
         self.stop_btn.setMinimumHeight(50)
         control_btn_layout.addWidget(self.stop_btn)
         
@@ -9342,9 +9445,74 @@ class AppGUI(QMainWindow):
         scroll_area.setWidget(widget)
         return scroll_area
     
+    def _show_missing_browsers_dialog(self, missing: list) -> None:
+        """Show missing browser components with a Download button each.
+
+        The bot does not start until the user downloads what's missing and
+        presses Start again.
+        """
+        dialog = QDialog(self)
+        dialog.setWindowTitle('Required Components Missing')
+        dialog.setMinimumWidth(480)
+        layout = QVBoxLayout(dialog)
+        layout.setSpacing(12)
+
+        info = QLabel(
+            'The following browser components are required before automation '
+            'can start:\n' + ', '.join(name.title() for name in missing) +
+            '\n\nDownload each one below, then press Start again.'
+        )
+        info.setWordWrap(True)
+        layout.addWidget(info)
+
+        layout.addWidget(BrowserComponentsPanel(dialog))
+
+        close_btn = QPushButton('Close')
+        close_btn.clicked.connect(dialog.accept)
+        close_btn.setStyleSheet(
+            'background-color: #0f766e; color: white; padding: 10px 16px; '
+            'font-weight: bold; border-radius: 8px;'
+        )
+        button_row = QHBoxLayout()
+        button_row.addStretch()
+        button_row.addWidget(close_btn)
+        layout.addLayout(button_row)
+        dialog.exec()
+
+    @Slot(bool)
+    def _on_browser_components_changed(self, all_installed: bool) -> None:
+        """Enable Start once every required browser is installed.
+
+        Fired by the "Required Components" panel after each download, so a
+        fresh install re-enables Start without restarting the app.
+        """
+        start_btn = getattr(self, 'start_btn', None)
+        if start_btn is None:
+            return
+        if all_installed:
+            start_btn.setEnabled(True)
+            start_btn.setToolTip('')
+            retry_btn = getattr(self, 'retry_browser_setup_btn', None)
+            if retry_btn is not None:
+                retry_btn.setVisible(False)
+            self.statusBar().showMessage('Browser components ready.', 5000)
+
     def start_automation(self):
         """Start the automation process."""
         try:
+            # Browsers are required before any run: never start silently or
+            # crash when one is missing — show the download panel instead.
+            missing_browsers = [
+                name for name, ok in browser_installation_status().items() if not ok
+            ]
+            if missing_browsers:
+                self.log_manager.log(
+                    'Cannot start: missing browser components: '
+                    + ', '.join(missing_browsers) + '.',
+                    'WARNING',
+                )
+                self._show_missing_browsers_dialog(missing_browsers)
+                return
             # Never start a second run while one is active (P3-7): a second
             # invocation used to overwrite automation_thread/worker and
             # orphan the first run's thread and browsers.
@@ -9395,8 +9563,8 @@ class AppGUI(QMainWindow):
                 'number_of_browsers': self.get_selected_browser_count(),
                 'zoom_out_enabled': self.zoom_out_enabled.isChecked(),
                 'zoom_out_percent': self.zoom_level_combo.currentData(),
-                'auto_grid_layout': AUTO_GRID_LAYOUT_DEFAULT,
-                'enable_smart_tiling': ENABLE_SMART_TILING_DEFAULT,
+                'auto_grid_layout': self.grid_view_check.isChecked(),
+                'enable_smart_tiling': self.grid_view_check.isChecked(),
                 'compact_window_width': COMPACT_WINDOW_WIDTH_DEFAULT,
                 'compact_window_height': COMPACT_WINDOW_HEIGHT_DEFAULT,
                 'window_spacing': WINDOW_SPACING_DEFAULT,
@@ -10675,6 +10843,40 @@ class AppGUI(QMainWindow):
         except Exception as e:
             self.log_manager.log(f'Could not save ad selector settings: {e}', 'WARNING')
 
+    def _load_grid_view_setting(self) -> bool:
+        """Load the saved Grid View preference, defaulting to on.
+
+        Reuses bot_settings.json like the ad-selector settings; a missing
+        or unreadable file falls back to ENABLE_SMART_TILING_DEFAULT so
+        existing behaviour is unchanged.
+        """
+        try:
+            if _BOT_SETTINGS_FILE.exists():
+                with open(_BOT_SETTINGS_FILE, 'r', encoding='utf-8') as fh:
+                    data = json.load(fh)
+                stored = data.get('grid_view')
+                if isinstance(stored, bool):
+                    return stored
+        except Exception:
+            pass
+        return ENABLE_SMART_TILING_DEFAULT
+
+    def _save_grid_view_setting(self, _checked: bool = False) -> None:
+        """Persist the Grid View checkbox state to bot_settings.json."""
+        try:
+            existing: Dict[str, Any] = {}
+            if _BOT_SETTINGS_FILE.exists():
+                try:
+                    with open(_BOT_SETTINGS_FILE, 'r', encoding='utf-8') as fh:
+                        existing = json.load(fh)
+                except Exception:
+                    pass
+            existing['grid_view'] = bool(self.grid_view_check.isChecked())
+            with open(_BOT_SETTINGS_FILE, 'w', encoding='utf-8') as fh:
+                json.dump(existing, fh, indent=2)
+        except Exception as e:
+            self.log_manager.log(f'Could not save Grid View setting: {e}', 'WARNING')
+
     def _get_ad_selector_data_from_widget(self) -> List[Dict[str, Any]]:
         """Read current selector list + checked state from the QListWidget."""
         result = []
@@ -10840,10 +11042,13 @@ def main():
     window = AppGUI()
     window.show()
     window.statusBar().showMessage(
-        "Preparing required browser components. You can continue configuring the bot."
+        "Checking required browser components. You can continue configuring the bot."
     )
     window.start_btn.setEnabled(False)
-    window.start_btn.setToolTip("Browser components must finish installing before automation can start.")
+    window.start_btn.setToolTip(
+        'Browser components are missing. Download them from "Required Components" '
+        "on the Website Traffic page."
+    )
 
     browser_thread = QThread(window)
     browser_worker = _BrowserSetupWorker()
