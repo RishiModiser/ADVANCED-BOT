@@ -30,24 +30,54 @@ ORBITA_WINDOWS_DOWNLOAD_URL = (
 ORBITA_MAJOR_CANDIDATES = (158, 157)
 
 
+def _probe_executable_version(exe: Path, timeout: int = 10) -> tuple[bool, str]:
+    """Run ``exe --version`` and report (ok, reason).
+
+    Accepts the version string from stdout OR stderr (some builds
+    print to stderr). Retries once with a 30 s timeout — a first-run
+    AV/SmartScreen scan routinely exceeds 10 s. ``reason`` is "" when
+    ok, else a short human reason ("timed out after 10 s", "exit code
+    1", "blocked: ...", "no version output") so the Downloads UI can
+    say WHY a browser is Broken instead of only "does not run".
+    """
+    last_reason = "no version output"
+    for attempt_timeout in (timeout, 30):
+        try:
+            result = subprocess.run(
+                [str(exe), "--version"],
+                capture_output=True,
+                text=True,
+                timeout=attempt_timeout,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            )
+        except subprocess.TimeoutExpired:
+            last_reason = f"timed out after {attempt_timeout} s"
+            continue
+        except OSError as exc:
+            return False, f"blocked: {exc}"
+        except subprocess.SubprocessError as exc:
+            return False, f"probe failed: {exc}"
+        output = ((result.stdout or "") + (result.stderr or "")).strip()
+        if result.returncode == 0 and output:
+            return True, ""
+        if result.returncode != 0:
+            last_reason = f"exit code {result.returncode}"
+        else:
+            last_reason = "no version output"
+    return False, last_reason
+
+
 def _executable_reports_version(exe: Path, timeout: int = 10) -> bool:
     """True when ``exe --version`` runs and prints a version string.
 
     A browser file that exists but cannot even report its version is
     broken, not installed — this is what separates the Installed /
-    Broken / Missing states in the Downloads section.
+    Broken / Missing states in the Downloads section. Accepts stderr
+    as well as stdout, and retries once at 30 s (see
+    _probe_executable_version).
     """
-    try:
-        result = subprocess.run(
-            [str(exe), "--version"],
-            capture_output=True,
-            text=True,
-            timeout=timeout,
-            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
-        )
-        return result.returncode == 0 and bool((result.stdout or "").strip())
-    except (OSError, subprocess.SubprocessError):
-        return False
+    ok, _reason = _probe_executable_version(exe, timeout)
+    return ok
 
 
 def orbita_browser_root() -> Path:
@@ -91,20 +121,12 @@ def orbita_installation_status() -> str:
     return "installed" if _executable_reports_version(exe) else "broken"
 
 
-def browser_health() -> Dict[str, str]:
-    """Per-browser health: 'installed' | 'broken' | 'missing'.
-
-    Installed means the executable exists AND reports its version; an
-    executable that exists but cannot report its version is broken
-    (partial/corrupt install), not installed. Only the Playwright
-    browsers are covered — Orbita has its own orbita_installation_status().
-    One Playwright session resolves all executable paths, then each is
-    probed with ``--version`` (a small local probe, not a launch).
-    """
+def _browser_exe_paths() -> Dict[str, str]:
+    """Resolve Playwright-managed executable paths ({} when unavailable)."""
     try:
         from playwright.async_api import async_playwright
     except ImportError:
-        return {name: "missing" for name in SUPPORTED_BROWSERS}
+        return {}
     try:
         import asyncio
 
@@ -118,18 +140,45 @@ def browser_health() -> Dict[str, str]:
             finally:
                 await instance.stop()
 
-        paths = asyncio.run(_exe_paths())
+        return asyncio.run(_exe_paths())
     except Exception:
-        return {name: "missing" for name in SUPPORTED_BROWSERS}
-    health: Dict[str, str] = {}
+        return {}
+
+
+def browser_health_details() -> Dict[str, tuple]:
+    """Per-browser (state, reason): 'installed' | 'broken' | 'missing'.
+
+    ``reason`` is "" unless the state is 'broken', in which case it is
+    the short probe failure reason from _probe_executable_version, so
+    the Downloads UI can say why instead of only "does not run".
+    """
+    paths = _browser_exe_paths()
+    if not paths:
+        return {name: ("missing", "") for name in SUPPORTED_BROWSERS}
+    health: Dict[str, tuple] = {}
     for name, exe in paths.items():
         if not exe or not Path(exe).is_file():
-            health[name] = "missing"
-        elif _executable_reports_version(Path(exe)):
-            health[name] = "installed"
-        else:
-            health[name] = "broken"
+            health[name] = ("missing", "")
+            continue
+        ok, reason = _probe_executable_version(Path(exe))
+        health[name] = ("installed", "") if ok else ("broken", reason)
     return health
+
+
+def browser_health() -> Dict[str, str]:
+    """Per-browser health: 'installed' | 'broken' | 'missing'.
+
+    Installed means the executable exists AND reports its version; an
+    executable that exists but cannot report its version is broken
+    (partial/corrupt install), not installed. Only the Playwright
+    browsers are covered — Orbita has its own orbita_installation_status().
+    One Playwright session resolves all executable paths, then each is
+    probed with ``--version`` (a small local probe, not a launch).
+    """
+    return {
+        name: state
+        for name, (state, _reason) in browser_health_details().items()
+    }
 
 
 def resource_path(*parts: str) -> Path:

@@ -26,6 +26,7 @@ from app_runtime import (
     SUPPORTED_BROWSERS,
     app_data_path,
     browser_health,
+    browser_health_details,
     browser_installation_status,
     install_missing_browsers_streaming,
     orbita_browser_path,
@@ -68,6 +69,20 @@ class RequirementStatus:
     detail: str = ""
 
 
+def _version_tuple(version: str) -> tuple:
+    """Numeric tuple for a version string ('6.11.1' -> (6, 11, 1)).
+
+    Non-numeric segments contribute 0, so '1.48.0rc1' compares below
+    '1.48.0'. Only used to decide newer/older/equal against a pin —
+    never for display. No new dependency (no packaging import).
+    """
+    parts = []
+    for piece in re.split(r"[.\-+_]", str(version)):
+        match = re.match(r"(\d+)", piece)
+        parts.append(int(match.group(1)) if match else 0)
+    return tuple(parts) if parts else (0,)
+
+
 def package_status() -> list[RequirementStatus]:
     result = []
     pinned = _pinned_requirements()
@@ -79,15 +94,21 @@ def package_status() -> list[RequirementStatus]:
         except (ImportError, importlib.metadata.PackageNotFoundError):
             result.append(RequirementStatus(requirement, "Missing"))
             continue
-        # A present-but-wrong version is Broken, not Installed: the app
-        # was built against the pinned version in requirements.txt, and
-        # a drifted version can break it silently. Repair re-installs
-        # the pinned spec.
+        # Semantic comparison (Round 12): a NEWER-than-pinned version
+        # is Installed — it works, and Repair would only downgrade it.
+        # Only an OLDER version is Broken (Repair upgrades to the pin).
+        # The pin in requirements.txt stays the install target for
+        # genuinely missing packages.
         pinned_spec = pinned.get(requirement.lower(), "")
         pinned_version = pinned_spec.split("==", 1)[1] if "==" in pinned_spec else ""
-        if pinned_version and version != pinned_version:
+        if pinned_version and _version_tuple(version) < _version_tuple(pinned_version):
             result.append(RequirementStatus(
                 requirement, "Broken",
+                f"installed {version}, pinned {pinned_version}",
+            ))
+        elif pinned_version and _version_tuple(version) > _version_tuple(pinned_version):
+            result.append(RequirementStatus(
+                requirement, "Installed",
                 f"installed {version}, pinned {pinned_version}",
             ))
         else:
@@ -266,6 +287,10 @@ class _DownloadRow(QWidget):
         row = QHBoxLayout()
         self._label = QLabel(name)
         self._state = QLabel()
+        # Round 12: a long one-line status (e.g. the Orbita install
+        # path) must wrap instead of forcing the panel wider than the
+        # viewport and producing a horizontal scrollbar.
+        self._state.setWordWrap(True)
         self._button = QPushButton("Download")
         self._button.setEnabled(action is not None)
         row.addWidget(self._label)
@@ -292,8 +317,19 @@ class _DownloadRow(QWidget):
         return self._button
 
     def set_status(self, status: RequirementStatus) -> None:
+        # Round 15 (D8): remember the current status so the
+        # summary pill can count ready rows.
         self._current_status = status.status
-        detail = f" ({status.detail})" if status.detail else ""
+        # Round 12: long details (the Orbita install path) are shortened
+        # to folder + chrome.exe for display, with the full path in the
+        # tooltip — an unwrapped long label forced the panel wider than
+        # the viewport and produced a horizontal scrollbar.
+        detail_text = status.detail or ""
+        if len(detail_text) > 60 and ("\\" in detail_text or "/" in detail_text):
+            parts = re.split(r"[\\/]", detail_text)
+            detail_text = "\u2026/" + "/".join(parts[-2:])
+        self._state.setToolTip(status.detail or "")
+        detail = f" ({detail_text})" if detail_text else ""
         if status.status in _INSTALLED_LIKE:
             self._state.setText(f"\u2713 {status.status}")
             self._state.setStyleSheet("color: #15803d; font-weight: bold;")
@@ -339,6 +375,10 @@ class _DownloadRow(QWidget):
 
     def set_progress(self, percent: int, text: str) -> None:
         self._bar.setVisible(True)
+        # Round 12: hide the action button while downloading — the
+        # progress bar + state text is the only visible status, so a
+        # second click is impossible. finish()/refresh() restore it.
+        self._button.setVisible(False)
         if percent >= 0:
             self._bar.setRange(0, 100)
             self._bar.setValue(max(0, min(100, percent)))
@@ -351,6 +391,10 @@ class _DownloadRow(QWidget):
 
     def finish(self, ok: bool, message: str) -> None:
         self._bar.setVisible(False)
+        # Round 12: the button was hidden by set_progress() during the
+        # download — show it again; the refresh() that follows sets the
+        # correct text/enabled state for the new status.
+        self._button.setVisible(True)
         if not ok:
             self._state.setText(f"Failed: {message[:80]}")
             self._state.setStyleSheet("color: #dc2626; font-weight: bold;")
@@ -471,14 +515,15 @@ class SystemRequirementsPanel(QGroupBox):
         version; 'broken' when it exists but cannot run (Repair
         re-installs it); 'missing' when there is no executable.
         """
-        state = browser_health().get(browser, "missing")
+        state, reason = browser_health_details().get(browser, ("missing", ""))
         if state == "installed":
             return RequirementStatus(name, "Installed")
         if state == "broken":
-            return RequirementStatus(
-                name, "Broken",
-                "executable present but does not run — Repair re-installs it",
-            )
+            detail = "executable present but does not run"
+            if reason:
+                detail += f" ({reason})"
+            detail += " — Repair re-installs it"
+            return RequirementStatus(name, "Broken", detail)
         return RequirementStatus(name, "Missing")
 
     def _library_summary(self) -> RequirementStatus:
@@ -489,7 +534,10 @@ class SystemRequirementsPanel(QGroupBox):
         result = install_missing_browsers_streaming(
             (browser,), _streaming_installer_progress(progress_cb)
         )
-        ok = result.returncode == 0 and browser_installation_status().get(browser, False)
+        # Round 12: verify with the SAME probe the UI shows
+        # (browser_health), not existence-only — the old test reported
+        # "ready" while the next refresh flipped the row back to Broken.
+        ok = result.returncode == 0 and browser_health().get(browser) == "installed"
         if ok:
             return True, f"{browser.title()} is ready."
         detail = (result.stdout or "").strip().splitlines()
@@ -615,8 +663,15 @@ class SystemRequirementsPanel(QGroupBox):
         self.summary_label.setText(f'{ready} of {len(rows)} ready')
 
     def refresh(self) -> None:
+        # Round 12: same busy guard BrowserComponentsPanel already has
+        # — a refresh during a download must not re-enable the
+        # downloading row's button via set_status (that is how the
+        # Orbita Download button came back mid-download).
+        busy = any(thread.isRunning() for thread in self._threads)
         for name, row in self._rows.items():
             row.set_status(self._refreshers[name]())
+            if busy:
+                row.button.setEnabled(False)
         health = browser_health()
         self.all_installed_changed.emit(
             all(state == "installed" for state in health.values())
@@ -720,7 +775,10 @@ class BrowserComponentsPanel(QGroupBox):
         result = install_missing_browsers_streaming(
             (browser,), _streaming_installer_progress(progress_cb)
         )
-        ok = result.returncode == 0 and browser_installation_status().get(browser, False)
+        # Round 12: verify with the SAME probe the UI shows
+        # (browser_health), not existence-only — the old test reported
+        # "ready" while the next refresh flipped the row back to Broken.
+        ok = result.returncode == 0 and browser_health().get(browser) == "installed"
         if ok:
             return True, f"{browser.title()} is ready."
         detail = (result.stdout or "").strip().splitlines()

@@ -96,7 +96,7 @@ from app_runtime import (
     resource_path,
 )
 from dependency_manager import BrowserComponentsPanel, SystemRequirementsPanel
-from platform_behavior import get_device_profile, platform_for_user_agent
+from platform_behavior import device_window_size, get_device_profile, platform_for_user_agent
 
 
 class _BrowserSetupWorker(QObject):
@@ -114,6 +114,7 @@ class _BrowserSetupWorker(QObject):
         try:
             self.status.emit("Checking browser components...")
             current = browser_installation_status()
+            logging.info("startup_component_check=%s", current)
             missing = [name for name, installed in current.items() if not installed]
             if missing:
                 self.finished.emit(
@@ -185,9 +186,10 @@ GRID_MARGIN_DEFAULT = 12
 # Fraction of the screen height the grid may occupy (top portion only);
 # the desktop stays visible below the grid, like the reference screenshot.
 GRID_AREA_HEIGHT_FRACTION = 0.58
-# Widest allowed window aspect (~16:10): a single worker (or a very wide
-# screen) must not stretch into a thin strip; the grid is centred instead.
-MAX_GRID_ASPECT = 1.6
+# Round 13: the old MAX_GRID_ASPECT = 1.6 cap is GONE — it forced every
+# window to ~16:10 and made a portrait phone impossible. Window sizes
+# now come from platform_behavior.device_window_size() (genuine device
+# shapes); the grid fits them, never clamps them.
 MIN_COMPACT_WINDOW_DIMENSION = 120
 
 SPONSORED_SELECTORS = [
@@ -4003,7 +4005,7 @@ class BrowserManager:
     def __init__(self, log_manager: LogManager):
         self.log_manager = log_manager
         # Cache of detected Chrome major per executable path, so the
-        # --version probe for a custom browser (e.g. Orbita 157) runs
+        # --version probe for an engine browser (e.g. Orbita 157) runs
         # once per distinct executable, not once per profile.
         self._exe_major_cache: Dict[str, Optional[int]] = {}
         self.playwright: Optional[Playwright] = None
@@ -4091,7 +4093,6 @@ class BrowserManager:
         proxy_override: Optional[Dict] = None,
         engine: str = 'Chromium',
         window_bounds: Optional[Dict[str, int]] = None,
-        custom_executable: Optional[str] = None,
     ) -> Optional[BrowserContext]:
         """Create a new browser persistent context with unique profile.
         
@@ -4113,12 +4114,6 @@ class BrowserManager:
                     'tablet'). The per-profile pick from the caller —
                     NOT overridden by any single config value — so the
                     launched browser is the device the user selected.
-            custom_executable: Optional path to a Chromium-based browser
-                    executable (advanced setting). When set and non-empty,
-                    that executable is launched instead of whatever the
-                    engine selection says — it wins over the selection.
-                    Empty means the engine selection decides. Ignored
-                    for Firefox.
         """
         # M5: specific Playwright exceptions for the cleanup close below.
         from playwright.async_api import Error as PlaywrightError, TimeoutError as PlaywrightTimeoutError
@@ -4190,30 +4185,21 @@ class BrowserManager:
 
             # Resolve the browser executable BEFORE picking the UA, so the
             # picked UA can match the launched binary's version. Priority:
-            #   1. manual custom path (advanced setting) — the user wins;
-            #   2. the engine the user selected: 'orbita' uses the bot's
+            #   1. the engine the user selected: 'orbita' uses the bot's
             #      OWN Orbita copy (downloaded by the Downloads section
             #      into the bot's own folder) — and ONLY then;
-            #   3. Playwright-managed Chromium (default, 'chromium').
-            # A set-but-missing custom path aborts the profile loudly —
-            # silently falling back would launch a different browser than
-            # the user asked for. The same rule applies to a selected
-            # Orbita that has not been downloaded yet: the profile is
+            #   2. Playwright-managed Chromium (default, 'chromium').
+            # A selected Orbita that has not been downloaded yet aborts
+            # the profile loudly — silently falling back would launch a
+            # different browser than the user asked for. The profile is
             # aborted with a clear message telling the user to download
             # Orbita from the Downloads section — Chromium is NEVER
-            # silently launched when Orbita was chosen. The custom path
-            # and Orbita are Chromium-based, so both are ignored for the
-            # Firefox engine.
+            # silently launched when Orbita was chosen. Orbita is
+            # Chromium-based, so it is ignored for the Firefox engine.
             playwright_browser = self.playwright.firefox if engine_lower == 'firefox' else self.playwright.chromium
             executable_path: Optional[Path] = None
             if engine_lower != 'firefox':
-                if custom_executable:
-                    executable_path = Path(custom_executable)
-                    if not executable_path.exists():
-                        self.log_manager.log(f'✗ Custom browser executable not found: {executable_path} — clear the setting or fix the path; profile aborted', 'ERROR')
-                        return None
-                    self.log_manager.log(f'✓ Browser: custom executable — {executable_path}')
-                elif engine_lower == 'orbita':
+                if engine_lower == 'orbita':
                     orbita_path = orbita_browser_path()
                     if orbita_path.is_file():
                         executable_path = orbita_path
@@ -4222,8 +4208,6 @@ class BrowserManager:
                         self.log_manager.log('✗ Orbita selected but not downloaded — open the Downloads section and download Orbita, then press Start again. Chromium was NOT launched instead; profile aborted', 'ERROR')
                         return None
             if executable_path is None:
-                if custom_executable and engine_lower == 'firefox':
-                    self.log_manager.log('⚠ Custom browser executable is Chromium-based and is ignored for the Firefox engine; using the managed Firefox', 'WARNING')
                 executable_path = Path(playwright_browser.executable_path)
                 if not executable_path.exists():
                     raise RuntimeError(
@@ -4389,6 +4373,14 @@ class BrowserManager:
                 else profile.context_options()['viewport']
             )
 
+            # Round 13 (S6): window.screen must report the device size,
+            # not the real monitor — a 3440x1440 screen under a 412x915
+            # mobile viewport is a fingerprint mismatch (whoer reads
+            # window.screen). The window is sized to the viewport in
+            # both modes (grid cell, or the genuine device size when
+            # Grid View is off), so screen = the viewport size.
+            screen = {'width': viewport['width'], 'height': viewport['height']}
+
             # Build engine-specific context options. Playwright-managed Chromium
             # is intentionally used instead of the user's installed Chrome.
             if engine_lower in ('firefox',):
@@ -4403,6 +4395,7 @@ class BrowserManager:
                     'is_mobile': profile.is_mobile,
                     'has_touch': profile.has_touch,
                     'device_scale_factor': profile.device_scale_factor,
+                    'screen': screen,
                 }
                 if fingerprint.get('timezone'):
                     context_options['timezone_id'] = fingerprint['timezone']
@@ -4429,9 +4422,9 @@ class BrowserManager:
                         'media.peerconnection.ice.proxy_only': True,
                     }
             else:
-                # Chromium (default) – use the resolved executable (custom
-                # path, auto-detected Orbita, or the Playwright-managed
-                # build — see the resolution above).
+                # Chromium (default) – use the resolved executable
+                # (auto-detected Orbita, or the Playwright-managed build
+                # — see the resolution above).
                 # C1: no security-disabling flags. '--disable-web-security'
                 # and '--disable-features=IsolateOrigins,site-per-process'
                 # are removed outright. '--no-sandbox' is only added on
@@ -4451,7 +4444,8 @@ class BrowserManager:
                     'locale': fingerprint['locale'],
                     'headless': False,  # ALWAYS VISIBLE - headless mode removed completely
                     'ignore_default_args': ['--enable-automation'],  # Remove automation flag
-                    'args': chromium_args
+                    'args': chromium_args,
+                    'screen': screen,
                 }
                 if fingerprint.get('timezone'):
                     context_options['timezone_id'] = fingerprint['timezone']
@@ -4491,9 +4485,9 @@ class BrowserManager:
                     chromium_args.append('--no-proxy-server')
                     self.log_manager.log('No proxy configured, using direct connection')
             
-            # Pin the launch to the resolved executable (custom path, or
-            # auto-detected Orbita, or the Playwright-managed build — see
-            # the resolution above). There is no fallback to the system
+            # Pin the launch to the resolved executable (auto-detected
+            # Orbita, or the Playwright-managed build — see the
+            # resolution above). There is no fallback to the system
             # Chrome: if the resolved build is missing, this profile
             # aborts (raised here so the H3 cleanup below removes the
             # temp profile dir) and the Downloads section / start prompt
@@ -4513,8 +4507,8 @@ class BrowserManager:
                 context._humanex_engine = engine_lower
                 # Log the launched browser's real version so the user can
                 # verify from the log which browser actually launched
-                # (custom executable / auto-detected Orbita / Playwright
-                # Chromium) and which version — e.g. Orbita 157.
+                # (auto-detected Orbita / Playwright Chromium) and which
+                # version — e.g. Orbita 157.
                 # context.browser is the Browser object for this
                 # persistent context; .version is the launched binary's
                 # own version (e.g. 158.0.0.0). This runs on EVERY launch
@@ -4854,8 +4848,9 @@ class BrowserManager:
         user's own Chrome/Firefox is never touched. Best effort — never
         raises; returns how many processes were stopped (0 when the
         count is unknown, e.g. on POSIX where pkill reports none).
-        Called at run start (leftovers from a crash or a terminated
-        thread) and after a forced thread terminate.
+        Called at startup (before the GUI appears) and at run start
+        (leftovers from a crash or a terminated thread) and after a
+        forced thread terminate.
         """
         profiles_root = str(app_data_path("profiles"))
         if sys.platform.startswith("win"):
@@ -5216,16 +5211,52 @@ class AutomationWorker(QObject):
             )
         )
 
-    def _get_grid_window_bounds(self, worker_index: int, worker_count: int) -> Optional[Dict[str, int]]:
-        """Window bounds for a worker slot, or None when Grid View is off.
+    def _get_grid_window_bounds(
+        self, worker_index: int, worker_count: int, device: Optional[str] = None
+    ) -> Dict[str, int]:
+        """Window bounds for a worker slot — grid cell or genuine device size.
 
-        None means "launch at the default size and position": the launch
-        args skip --window-size/--window-position and the grid-layout step
-        is a no-op, so Grid View off is exactly the old behaviour.
+        Grid View ON: the per-device grid cell from
+        _get_window_bounds_for_worker (phone tall, tablet/desktop wide).
+        Grid View OFF: the device's genuine window size, fit-scaled to
+        the screen and cascaded (+40 px per worker) so windows never
+        sit exactly on top of each other. Never None anymore: the OS
+        window is always sized explicitly (Round 13) — the old
+        "launch at default size" path left every window at Chromium's
+        ~800x600 fresh-profile default, so mobile, tablet and desktop
+        all looked square.
         """
-        if not self._is_smart_tiling_enabled():
-            return None
-        return self._get_window_bounds_for_worker(worker_index, worker_count)
+        if self._is_smart_tiling_enabled():
+            return self._get_window_bounds_for_worker(worker_index, worker_count, device)
+        try:
+            width, height = device_window_size(device or 'desktop')
+        except (ValueError, TypeError, AttributeError):
+            width, height = 1366, 768
+        screen_width, screen_height = self._get_screen_dimensions()
+        margin = self._get_grid_margin()
+        fit = min(
+            1.0,
+            (screen_width - 2 * margin) / max(1, width),
+            (screen_height - 2 * margin) / max(1, height),
+        )
+        width = max(MIN_COMPACT_WINDOW_DIMENSION, int(width * fit))
+        height = max(MIN_COMPACT_WINDOW_DIMENSION, int(height * fit))
+        try:
+            slot = max(0, int(worker_index) - 1) % 8
+        except (TypeError, ValueError):
+            slot = 0
+        x = min(margin + 40 * slot, max(margin, screen_width - width - margin))
+        y = min(margin + 40 * slot, max(margin, screen_height - height - margin))
+        return {
+            'x': x,
+            'y': y,
+            'width': width,
+            'height': height,
+            'row': 0,
+            'col': slot,
+            'rows': 1,
+            'cols': 1,
+        }
 
     def _get_compact_window_dimensions(self) -> Tuple[int, int]:
         """Resolve compact browser window dimensions with safe minimums."""
@@ -5278,49 +5309,118 @@ class AutomationWorker(QObject):
             margin = GRID_MARGIN_DEFAULT
         return max(0, margin)
 
-    def _calculate_grid_layout(self, worker_count: int) -> Tuple[int, int, int, int]:
-        """Calculate a balanced 2D grid that fits the top of the screen.
+    def _grid_devices_for_run(self, worker_count: int) -> list:
+        """Device key per worker slot for grid packing.
 
-        Columns/rows are balanced (cols = ceil(sqrt(N))) so ~10 workers
-        form a neat rectangle (4 cols x 3 rows) instead of one long row.
-        Window size is computed FROM the target area — the top
-        GRID_AREA_HEIGHT_FRACTION of the screen, inset by the outer margin
-        — so the desktop stays visible below the grid. Windows never
-        overlap: at high worker counts they shrink instead of sharing
-        rows. Returns (cols, rows, window_width, window_height).
+        Rotates over the devices selected for this run (config
+        'platforms', e.g. ['desktop', 'android', 'tablet']) so each
+        column/row is sized for the devices actually in it. A worker
+        whose launched device differs (multi-tab picks at random) still
+        gets its own aspect, fit-scaled into its cell — never stretched
+        and never overlapping.
         """
         count = max(1, worker_count)
+        selected = self.config.get('platforms') or ['desktop']
+        if isinstance(selected, str):
+            selected = [selected]
+        devices = []
+        for key in selected:
+            try:
+                devices.append(get_device_profile(str(key)).key)
+            except (ValueError, TypeError, AttributeError):
+                continue
+        if not devices:
+            devices = ['desktop']
+        return [devices[i % len(devices)] for i in range(count)]
+
+    def _calculate_grid_layout(
+        self, worker_count: int, devices: Optional[list] = None
+    ) -> Tuple[int, int, list, list, float]:
+        """Aspect-aware grid packing for per-device windows.
+
+        Tries the balanced grid and a single row, each in the top
+        GRID_AREA_HEIGHT_FRACTION of the screen and in the full-height
+        area, and keeps the candidate with the least downscale (closest
+        to 1.0 — windows never scale UP beyond their genuine device
+        size). Column widths are the widest device in that column, row
+        heights the tallest device in that row — so a phone cell stays
+        tall and a desktop cell stays wide. Returns (cols, rows,
+        col_widths, row_heights, scale) with widths/heights already
+        scaled to fit the area. Windows never overlap: cells tile the
+        area exactly.
+        """
+        count = max(1, worker_count)
+        devices = list(devices) if devices else self._grid_devices_for_run(count)
+        while len(devices) < count:
+            devices.append(devices[-1] if devices else 'desktop')
+        natural = []
+        for d in devices:
+            try:
+                natural.append(device_window_size(d))
+            except (ValueError, TypeError, AttributeError):
+                natural.append((1366, 768))
         screen_width, screen_height = self._get_screen_dimensions()
         spacing = self._get_window_spacing()
         margin = self._get_grid_margin()
-        # Balanced near-square grid (like the RevBid reference).
-        cols = max(1, math.ceil(math.sqrt(count)))
-        rows = max(1, math.ceil(count / cols))
-        # Target area: top portion of the screen, inset by the margin.
         area_width = max(1, screen_width - 2 * margin)
-        area_height = max(1, int(screen_height * GRID_AREA_HEIGHT_FRACTION))
-        cell_width = (area_width - (cols - 1) * spacing) / cols
-        cell_height = (area_height - (rows - 1) * spacing) / rows
-        # Keep a readable ~16:10 aspect: a single worker (or a very wide
-        # screen) must not stretch into a thin strip — the grid is centred
-        # horizontally instead (see _get_window_bounds_for_worker).
-        if cell_width > MAX_GRID_ASPECT * cell_height:
-            cell_width = MAX_GRID_ASPECT * cell_height
-        if cell_height > MAX_GRID_ASPECT * cell_width:
-            cell_height = MAX_GRID_ASPECT * cell_width
-        width = int(max(MIN_COMPACT_WINDOW_DIMENSION, min(cell_width, area_width)))
-        height = int(max(MIN_COMPACT_WINDOW_DIMENSION, min(cell_height, area_height)))
-        return cols, rows, width, height
 
-    def _get_window_bounds_for_worker(self, worker_index: int, worker_count: int) -> Dict[str, int]:
-        """Get window bounds for a worker slot in a balanced, centred grid.
+        def _pack(cols: int, rows: int, area_height: int):
+            col_widths = [0] * cols
+            row_heights = [0] * rows
+            for idx, (w, h) in enumerate(natural):
+                r, c = divmod(idx, cols)
+                col_widths[c] = max(col_widths[c], w)
+                row_heights[r] = max(row_heights[r], h)
+            total_w = sum(col_widths) + (cols - 1) * spacing
+            total_h = sum(row_heights) + (rows - 1) * spacing
+            scale = min(1.0, area_width / max(1, total_w), area_height / max(1, total_h))
+            return scale, col_widths, row_heights
 
-        Slots fill row by row, top-left to bottom-right, inside the
-        margin-inset top portion of the screen. The grid is centred
-        horizontally when the windows are narrower than the area.
+        top_height = max(1, int(screen_height * GRID_AREA_HEIGHT_FRACTION))
+        full_height = max(1, screen_height - 2 * margin)
+        cols_bal = max(1, math.ceil(math.sqrt(count)))
+        rows_bal = max(1, math.ceil(count / cols_bal))
+        candidates = [
+            (cols_bal, rows_bal, top_height),
+            (count, 1, top_height),
+            (cols_bal, rows_bal, full_height),
+            (count, 1, full_height),
+        ]
+        best = None
+        for cols, rows, area_height in candidates:
+            scale, col_widths, row_heights = _pack(cols, rows, area_height)
+            # Least downscale wins; on a tie prefer the top area (the
+            # desktop stays visible below the grid), then the balanced
+            # grid over the single row.
+            key = (scale, 1 if area_height == top_height else 0, 1 if cols == cols_bal else 0)
+            if best is None or key > best[0]:
+                best = (key, cols, rows, col_widths, row_heights, scale)
+        _key, cols, rows, col_widths, row_heights, scale = best
+        if scale < 0.5:
+            self.emit_log(
+                f'⚠ Grid windows scaled to {scale:.2f} — {count} mixed-device '
+                'windows do not fit the screen at readable size',
+                'WARNING',
+            )
+        scaled_cols = [max(MIN_COMPACT_WINDOW_DIMENSION, int(w * scale)) for w in col_widths]
+        scaled_rows = [max(MIN_COMPACT_WINDOW_DIMENSION, int(h * scale)) for h in row_heights]
+        return cols, rows, scaled_cols, scaled_rows, scale
+
+    def _get_window_bounds_for_worker(
+        self, worker_index: int, worker_count: int, device: Optional[str] = None
+    ) -> Dict[str, int]:
+        """Window bounds for a worker slot in an aspect-aware grid.
+
+        Each worker keeps its own device's aspect (phone tall, tablet
+        and desktop wide). Slots fill row by row, top-left to
+        bottom-right, inside the margin-inset area; the grid is centred
+        horizontally when narrower than the area. A worker whose actual
+        device is wider/taller than its cell is fit-scaled into the
+        cell (aspect kept, never overlapping).
         """
         count = max(1, worker_count)
-        cols, rows, window_width, window_height = self._calculate_grid_layout(count)
+        devices = self._grid_devices_for_run(count)
+        cols, rows, col_widths, row_heights, scale = self._calculate_grid_layout(count, devices)
         spacing = self._get_window_spacing()
         margin = self._get_grid_margin()
         screen_width, _screen_height = self._get_screen_dimensions()
@@ -5331,17 +5431,34 @@ class AutomationWorker(QObject):
         slot_index = safe_worker_index - 1
         row = slot_index // cols
         col = slot_index % cols
-        # Centre the grid horizontally inside the margin-inset area.
-        grid_width = cols * window_width + (cols - 1) * spacing
+        # This worker's own device size, scaled by the grid factor,
+        # then fit-scaled into its cell if the actual device is bigger
+        # than the cell (e.g. a desktop launched in a phone-sized slot).
+        try:
+            nat_w, nat_h = device_window_size(device or 'desktop')
+        except (ValueError, TypeError, AttributeError):
+            nat_w, nat_h = 1366, 768
+        width = max(MIN_COMPACT_WINDOW_DIMENSION, int(nat_w * scale))
+        height = max(MIN_COMPACT_WINDOW_DIMENSION, int(nat_h * scale))
+        cell_w = col_widths[col]
+        cell_h = row_heights[row]
+        if width > cell_w:
+            width = cell_w
+            height = max(MIN_COMPACT_WINDOW_DIMENSION, int(width * nat_h / max(1, nat_w)))
+        if height > cell_h:
+            height = cell_h
+            width = max(MIN_COMPACT_WINDOW_DIMENSION, int(height * nat_w / max(1, nat_h)))
+        # Centre the grid horizontally; centre each window in its cell.
+        grid_width = sum(col_widths) + (cols - 1) * spacing
         area_width = max(1, screen_width - 2 * margin)
         x_offset = margin + max(0, (area_width - grid_width) // 2)
-        x = x_offset + col * (window_width + spacing)
-        y = margin + row * (window_height + spacing)
+        x = x_offset + sum(col_widths[:col]) + col * spacing + (cell_w - width) // 2
+        y = margin + sum(row_heights[:row]) + row * spacing + (cell_h - height) // 2
         return {
             'x': x,
             'y': y,
-            'width': window_width,
-            'height': window_height,
+            'width': width,
+            'height': height,
             'row': row,
             'col': col,
             'rows': rows,
@@ -5368,18 +5485,23 @@ class AutomationWorker(QObject):
         worker_index: int,
         worker_count: Optional[int] = None,
         context_name: str = '',
+        device: Optional[str] = None,
     ):
-        """Resize and position browser window using the balanced grid.
+        """Resize and position browser window to its per-device bounds.
 
         Uses the first existing page when present; creates one page only when
         the context has no pages yet. Windows never overlap — at high worker
         counts they shrink to fit the top portion of the screen.
+        Grid View OFF: the launch args already sized Chromium/Orbita
+        windows, so only the viewport is re-asserted here; Firefox takes
+        no launch size, so it still gets the CDP resize (best-effort —
+        its CDP call fails silently and is logged at DEBUG).
         """
-        if not context or not self._is_smart_tiling_enabled():
+        if not context:
             return
 
         resolved_count = worker_count if worker_count is not None else self._get_concurrent_worker_count()
-        bounds = self._get_window_bounds_for_worker(worker_index, resolved_count)
+        bounds = self._get_grid_window_bounds(worker_index, resolved_count, device)
         page = context.pages[0] if context.pages else await context.new_page()
 
         try:
@@ -5389,6 +5511,19 @@ class AutomationWorker(QObject):
             })
         except Exception as viewport_error:
             self.emit_log(f'Grid viewport apply skipped: {viewport_error}', 'DEBUG')
+
+        # OS window: in grid mode every engine gets the CDP resize. With
+        # Grid View OFF, Chromium/Orbita were already sized by the launch
+        # args — only Firefox still needs this step.
+        if not self._is_smart_tiling_enabled():
+            if (getattr(context, '_humanex_engine', '') or '') != 'firefox':
+                if context_name:
+                    self.emit_log(
+                        f'🧩 Window sized for {context_name}: '
+                        f'{bounds["width"]}x{bounds["height"]} '
+                        f'({device or "desktop"})'
+                    )
+                return
 
         try:
             cdp_session = await context.new_cdp_session(page)
@@ -5426,19 +5561,29 @@ class AutomationWorker(QObject):
 
         spacing = self._get_window_spacing()
         if context_name:
-            self.emit_log(
-                f'🧩 Grid layout applied for {context_name}: '
-                f'row {bounds["row"]}, col {bounds["col"]} '
-                f'({bounds["cols"]}x{bounds["rows"]}), '
-                f'{bounds["width"]}x{bounds["height"]}, spacing {spacing}'
-            )
+            if self._is_smart_tiling_enabled():
+                self.emit_log(
+                    f'🧩 Grid layout applied for {context_name}: '
+                    f'row {bounds["row"]}, col {bounds["col"]} '
+                    f'({bounds["cols"]}x{bounds["rows"]}), '
+                    f'{bounds["width"]}x{bounds["height"]}, spacing {spacing}'
+                )
+            else:
+                self.emit_log(
+                    f'🧩 Window sized for {context_name}: '
+                    f'{bounds["width"]}x{bounds["height"]} '
+                    f'({device or "desktop"})'
+                )
 
     def _should_apply_zoom(self) -> bool:
-        """Check whether any zoom mode should be applied."""
-        return bool(
-            self.config.get('zoom_out_enabled', False)
-            or self._is_auto_zoom_enabled()
-        )
+        """Zoom always applies: the "Zoom out level" combo IS the control.
+
+        The "Automatic Chrome Zoom" checkbox was removed (Round 12) —
+        there is no enable toggle anymore. 100% is effectively "no
+        zoom-out" (factor 1.0). The worker-count auto-zoom override
+        still wins when enabled (see _get_zoom_out_factor).
+        """
+        return True
 
     def _get_zoom_out_factor(self, worker_count: Optional[int] = None) -> float:
         """Return zoom factor for a context.
@@ -6992,7 +7137,7 @@ class AutomationWorker(QObject):
             
             # Create browser context
             worker_count = num_concurrent if num_concurrent is not None else self._get_concurrent_worker_count()
-            window_bounds = self._get_grid_window_bounds(profile_num, worker_count)
+            window_bounds = self._get_grid_window_bounds(profile_num, worker_count, platform)
             # Stop gate: re-check the running flag immediately before
             # launching a browser. The slot loop checks it at the top,
             # but Stop can land between that check and this launch —
@@ -7006,7 +7151,6 @@ class AutomationWorker(QObject):
                 proxy_override=proxy_override,
                 engine=engine,
                 window_bounds=window_bounds,
-                custom_executable=self.config.get('custom_browser_executable'),
             )
             if not context:
                 self.emit_log(f'[Browser {profile_num}] Failed to create browser context', 'ERROR')
@@ -7020,6 +7164,7 @@ class AutomationWorker(QObject):
                 profile_num,
                 worker_count,
                 f'Browser {profile_num}',
+                device=platform,
             )
             await self.apply_zoom_out_to_context(
                 context,
@@ -7966,7 +8111,7 @@ class AutomationWorker(QObject):
             
             # Create new context for this profile (session isolation)
             worker_count = num_concurrent if num_concurrent is not None else self._get_concurrent_worker_count()
-            window_bounds = self._get_grid_window_bounds(profile_num, worker_count)
+            window_bounds = self._get_grid_window_bounds(profile_num, worker_count, platform)
             # Stop gate: re-check the running flag immediately before
             # launching a browser. The slot loop checks it at the top,
             # but Stop can land between that check and this launch —
@@ -7980,7 +8125,6 @@ class AutomationWorker(QObject):
                 proxy_override=proxy_override,
                 engine=engine,
                 window_bounds=window_bounds,
-                custom_executable=self.config.get('custom_browser_executable'),
             )
             if not context:
                 self.emit_log(f'Failed to create browser context for profile {profile_num}', 'ERROR')
@@ -7994,6 +8138,7 @@ class AutomationWorker(QObject):
                 profile_num,
                 worker_count,
                 f'Browser {profile_num}',
+                device=platform,
             )
             await self.apply_zoom_out_to_context(
                 context,
@@ -8115,7 +8260,7 @@ class AutomationWorker(QObject):
             
             # Create new context for this browser (session isolation)
             worker_count = self._get_concurrent_worker_count()
-            window_bounds = self._get_grid_window_bounds(browser_num, worker_count)
+            window_bounds = self._get_grid_window_bounds(browser_num, worker_count, platform)
             self.emit_log(f'Creating browser context for browser {browser_num}...')
             # Stop gate: do not launch a browser after Stop was pressed.
             if not self.running:
@@ -8127,7 +8272,6 @@ class AutomationWorker(QObject):
                 platform,
                 engine=_engines[browser_num % len(_engines)],
                 window_bounds=window_bounds,
-                custom_executable=self.config.get('custom_browser_executable'),
             )
             if not context:
                 self.emit_log(f'Failed to create browser context for browser {browser_num}', 'ERROR')
@@ -8140,6 +8284,7 @@ class AutomationWorker(QObject):
                 browser_num,
                 worker_count,
                 f'Browser {browser_num}',
+                device=platform,
             )
             await self.apply_zoom_out_to_context(
                 context,
@@ -8676,7 +8821,7 @@ class AutomationWorker(QObject):
                             self.emit_log(f'[Browser {concurrent_num}] Launching...')
                         
                         # Create browser context (retry_proxy passed so queue is NOT re-consumed on retry)
-                        window_bounds = self._get_grid_window_bounds(concurrent_num, num_concurrent)
+                        window_bounds = self._get_grid_window_bounds(concurrent_num, num_concurrent, platform)
                         # Rotate through selected engines, like single-profile mode.
                         _engines = self.config.get('selected_browser_engines') or ['Chromium']
                         context = await self.browser_manager.create_context(
@@ -8685,7 +8830,6 @@ class AutomationWorker(QObject):
                             proxy_override=retry_proxy,
                             engine=_engines[concurrent_num % len(_engines)],
                             window_bounds=window_bounds,
-                            custom_executable=self.config.get('custom_browser_executable'),
                         )
                         
                         if not context:
@@ -8712,6 +8856,7 @@ class AutomationWorker(QObject):
                             concurrent_num,
                             num_concurrent,
                             f'Browser {concurrent_num}',
+                            device=platform,
                         )
                         await self.apply_zoom_out_to_context(
                             context,
@@ -10359,15 +10504,17 @@ class AppGUI(QMainWindow):
         self.stacked_widget.addWidget(self.create_logs_tab())
         self.stacked_widget.addWidget(self.create_downloads_tab())
         
-        # Cap the content width (~1200px, centred) so maximizing the
-        # window does not stretch and reflow every form: the controls
-        # stay put instead of shifting when the window is resized.
-        content_row = QHBoxLayout()
-        content_row.addStretch()
-        self.stacked_widget.setMaximumWidth(1200)
-        content_row.addWidget(self.stacked_widget)
-        content_row.addStretch()
-        layout.addLayout(content_row)
+        # The content fills the available width (Round 12): the old
+        # ~1200px cap + centring stretches left up to ~1600px of dead
+        # space on a wide screen, and the card width jumped on every
+        # tab switch (it tracked the current tab's widest content).
+        # Width is now a function of window width only — left edges of
+        # controls stay fixed on maximize/restore and on tab switches;
+        # only the right edges of expanding inputs move.
+        self.stacked_widget.setSizePolicy(
+            QSizePolicy.Expanding, QSizePolicy.Expanding
+        )
+        layout.addWidget(self.stacked_widget)
 
         return panel
     
@@ -10377,6 +10524,10 @@ class AppGUI(QMainWindow):
         scroll_area = QScrollArea()
         scroll_area.setWidgetResizable(True)
         scroll_area.setFrameShape(QScrollArea.NoFrame)
+        # Round 12: content must wrap, never scroll sideways — a
+        # horizontal scrollbar must never appear (it also caused the
+        # Downloads intro text to clip at a scrolled offset).
+        scroll_area.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
         
         widget = QWidget()
         layout = QVBoxLayout(widget)
@@ -10426,6 +10577,7 @@ class AppGUI(QMainWindow):
         remove_url_btn.setProperty('danger-outline', True)
         url_layout.addWidget(remove_url_btn)
         
+        url_layout.addStretch()
         self.url_group.setLayout(url_layout)
         layout.addWidget(self.url_group)
         
@@ -10457,6 +10609,7 @@ class AppGUI(QMainWindow):
         self.visit_search_radio.toggled.connect(self.toggle_search_section)
         self.visit_high_cpc_radio.toggled.connect(self.toggle_high_cpc_section)
         
+        visit_type_layout.addStretch()
         visit_type_group.setLayout(visit_type_layout)
         layout.addWidget(visit_type_group)
         
@@ -10565,6 +10718,7 @@ class AppGUI(QMainWindow):
         info_label.setWordWrap(True)
         referral_layout.addWidget(info_label)
         
+        referral_layout.addStretch()
         self.referral_group.setLayout(referral_layout)
         self.referral_group.setVisible(False)  # Hidden by default
         layout.addWidget(self.referral_group)
@@ -10603,6 +10757,7 @@ class AppGUI(QMainWindow):
         info_label.setWordWrap(True)
         search_layout.addWidget(info_label)
         
+        search_layout.addStretch()
         self.search_group.setLayout(search_layout)
         self.search_group.setVisible(False)  # Hidden by default
         layout.addWidget(self.search_group)
@@ -10646,6 +10801,7 @@ class AppGUI(QMainWindow):
         info_label.setWordWrap(True)
         high_cpc_layout.addWidget(info_label)
         
+        high_cpc_layout.addStretch()
         self.high_cpc_group.setLayout(high_cpc_layout)
         self.high_cpc_group.setVisible(False)  # Hidden by default
         layout.addWidget(self.high_cpc_group)
@@ -10726,15 +10882,8 @@ class AppGUI(QMainWindow):
         num_browsers_row.addWidget(self.number_of_browsers_value_label)
         traffic_layout.addLayout(num_browsers_row)
 
-        # Automatic Chrome zoom option (uses Chromium DevTools Protocol)
-        self.zoom_out_enabled = QCheckBox('🔎 Automatic Chrome Zoom')
-        self.zoom_out_enabled.setChecked(True)
-        self.zoom_out_enabled.setToolTip(
-            'Apply real Chromium page zoom after each target page loads and after navigation.'
-        )
-        traffic_layout.addWidget(self.zoom_out_enabled)
         zoom_level_row = QHBoxLayout()
-        zoom_level_row.addWidget(QLabel('Zoom level:'))
+        zoom_level_row.addWidget(QLabel('Zoom out level:'))
         self.zoom_level_combo = QComboBox()
         for zoom_level in ZOOM_LEVELS:
             self.zoom_level_combo.addItem(f'{zoom_level}%', zoom_level)
@@ -10746,7 +10895,7 @@ class AppGUI(QMainWindow):
 
         # Grid View: tile launched browser windows in a grid on the screen
         # (the compact tiling the worker already applies). Works together
-        # with Automatic Chrome Zoom — zoomed-out pages inside small tiles.
+        # with the Zoom out level — zoomed-out pages inside small tiles.
         self.grid_view_check = QCheckBox('🔲 Grid View — tile browser windows in a grid')
         self.grid_view_check.setChecked(self._load_grid_view_setting())
         self.grid_view_check.setToolTip(
@@ -10763,10 +10912,11 @@ class AppGUI(QMainWindow):
         self.content_ratio_input.setValue(85)
         traffic_layout.addWidget(self.content_ratio_input)
         
+        traffic_layout.addStretch()
         traffic_group.setLayout(traffic_layout)
         layout.addWidget(traffic_group)
         
-        layout.addStretch()
+        layout.addStretch(1)
         
         scroll_area.setWidget(widget)
         return scroll_area
@@ -10817,6 +10967,10 @@ class AppGUI(QMainWindow):
         scroll_area = QScrollArea()
         scroll_area.setWidgetResizable(True)
         scroll_area.setFrameShape(QScrollArea.NoFrame)
+        # Round 12: content must wrap, never scroll sideways — a
+        # horizontal scrollbar must never appear (it also caused the
+        # Downloads intro text to clip at a scrolled offset).
+        scroll_area.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
         
         widget = QWidget()
         layout = QVBoxLayout(widget)
@@ -10864,50 +11018,6 @@ class AppGUI(QMainWindow):
         platform_group.setLayout(platform_layout)
         layout.addWidget(platform_group)
         
-        # Browser Settings
-        browser_group = QGroupBox('🌐 Browser Settings')
-        browser_layout = QVBoxLayout()
-        browser_layout.setSpacing(12)
-        
-
-        # Note: Browser always runs in visible mode (headless=False)
-        info_label = QLabel('ℹ️ Browser always runs in visible mode for monitoring')
-        info_label.setStyleSheet('color: #6b7280; font-size: 12px;')
-        browser_layout.addWidget(info_label)
-
-        # Custom browser executable (advanced): when set, the bot launches
-        # THAT Chromium-based executable instead of the selected engine.
-        # Empty = the engine selection decides (Playwright Chromium by
-        # default; Orbita when the Orbita engine is selected and
-        # downloaded in the Downloads section). No path is ever hardcoded.
-        custom_exe_label = QLabel('Custom browser executable (advanced):')
-        custom_exe_label.setStyleSheet('color: #666; font-size: 11px;')
-        browser_layout.addWidget(custom_exe_label)
-        custom_exe_row = QHBoxLayout()
-        self.custom_browser_executable_input = QLineEdit()
-        self.custom_browser_executable_input.setPlaceholderText(
-            'e.g. C:\\path\\to\\chrome.exe — empty = use the selected engine'
-        )
-        self.custom_browser_executable_input.setText(self._load_custom_browser_executable())
-        self.custom_browser_executable_input.editingFinished.connect(
-            self._save_custom_browser_executable
-        )
-        custom_exe_row.addWidget(self.custom_browser_executable_input)
-        custom_exe_browse_btn = QPushButton('Browse…')
-        custom_exe_browse_btn.clicked.connect(self._browse_custom_browser_executable)
-        custom_exe_row.addWidget(custom_exe_browse_btn)
-        browser_layout.addLayout(custom_exe_row)
-        custom_exe_hint = QLabel(
-            'Leave empty to use the selected engine. A path set here wins '
-            'over the engine selection. Orbita needs no path: tick Orbita '
-            'under Browser Engines and download it in the Downloads section.'
-        )
-        custom_exe_hint.setWordWrap(True)
-        custom_exe_hint.setStyleSheet('color: #666; font-style: italic; font-size: 11px;')
-        browser_layout.addWidget(custom_exe_hint)
-
-        browser_group.setLayout(browser_layout)
-        layout.addWidget(browser_group)
         
         # Human Behavior
         behavior_group = QGroupBox('🧠 Human Behavior')
@@ -10942,6 +11052,7 @@ class AppGUI(QMainWindow):
         highlight_info.setWordWrap(True)
         behavior_layout.addWidget(highlight_info)
         
+        behavior_layout.addStretch()
         behavior_group.setLayout(behavior_layout)
         layout.addWidget(behavior_group)
         
@@ -10959,6 +11070,7 @@ class AppGUI(QMainWindow):
         info_label.setWordWrap(True)
         interaction_layout.addWidget(info_label)
         
+        interaction_layout.addStretch()
         interaction_group.setLayout(interaction_layout)
         layout.addWidget(interaction_group)
         
@@ -10979,6 +11091,7 @@ class AppGUI(QMainWindow):
         self.max_pages_input.setEnabled(False)
         page_visit_layout.addWidget(self.max_pages_input)
         
+        page_visit_layout.addStretch()
         page_visit_group.setLayout(page_visit_layout)
         layout.addWidget(page_visit_group)
         
@@ -10995,6 +11108,7 @@ class AppGUI(QMainWindow):
         self.enable_popups.setChecked(True)
         consent_layout.addWidget(self.enable_popups)
         
+        consent_layout.addStretch()
         consent_group.setLayout(consent_layout)
         layout.addWidget(consent_group)
         
@@ -11070,6 +11184,7 @@ class AppGUI(QMainWindow):
         ad_btn_row.addStretch()
         random_ad_layout.addLayout(ad_btn_row)
 
+        random_ad_layout.addStretch()
         random_ad_group.setLayout(random_ad_layout)
         layout.addWidget(random_ad_group)
 
@@ -11110,10 +11225,11 @@ class AppGUI(QMainWindow):
         )
         browser_engine_layout.addWidget(self.engine_orbita_check)
 
+        browser_engine_layout.addStretch()
         browser_engine_group.setLayout(browser_engine_layout)
         layout.addWidget(browser_engine_group)
         
-        layout.addStretch()
+        layout.addStretch(1)
         
         scroll_area.setWidget(widget)
         return scroll_area
@@ -11151,7 +11267,6 @@ class AppGUI(QMainWindow):
         self.max_time_input.setEnabled(not disable_features and self.random_time_enabled.isChecked())
         # KEEP NUMBER OF BROWSERS ENABLED IN RPA MODE
         self.number_of_browsers_slider.setEnabled(True)  # Always enabled
-        self.zoom_out_enabled.setEnabled(True)  # Always enabled
         self.content_ratio_input.setEnabled(not disable_features)
         
         # The device checkboxes stay available in RPA mode.
@@ -11264,6 +11379,10 @@ class AppGUI(QMainWindow):
         scroll_area = QScrollArea()
         scroll_area.setWidgetResizable(True)
         scroll_area.setFrameShape(QScrollArea.NoFrame)
+        # Round 12: content must wrap, never scroll sideways — a
+        # horizontal scrollbar must never appear (it also caused the
+        # Downloads intro text to clip at a scrolled offset).
+        scroll_area.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
         
         widget = QWidget()
         layout = QVBoxLayout(widget)
@@ -11290,6 +11409,7 @@ class AppGUI(QMainWindow):
         self.proxy_enabled_check.stateChanged.connect(self.toggle_proxy_inputs)
         proxy_enable_layout.addWidget(self.proxy_enabled_check)
         
+        proxy_enable_layout.addStretch()
         proxy_enable_group.setLayout(proxy_enable_layout)
         layout.addWidget(proxy_enable_group)
         
@@ -11321,6 +11441,7 @@ class AppGUI(QMainWindow):
         self.proxy_import_btn = import_btn
         proxy_list_layout.addWidget(import_btn)
         
+        proxy_list_layout.addStretch()
         proxy_list_group.setLayout(proxy_list_layout)
         layout.addWidget(proxy_list_group)
         
@@ -11334,10 +11455,11 @@ class AppGUI(QMainWindow):
         info_label.setWordWrap(True)
         info_layout.addWidget(info_label)
         
+        info_layout.addStretch()
         info_group.setLayout(info_layout)
         layout.addWidget(info_group)
         
-        layout.addStretch()
+        layout.addStretch(1)
         
         scroll_area.setWidget(widget)
         return scroll_area
@@ -11422,6 +11544,10 @@ class AppGUI(QMainWindow):
         scroll_area = QScrollArea()
         scroll_area.setWidgetResizable(True)
         scroll_area.setFrameShape(QScrollArea.NoFrame)
+        # Round 12: content must wrap, never scroll sideways — a
+        # horizontal scrollbar must never appear (it also caused the
+        # Downloads intro text to clip at a scrolled offset).
+        scroll_area.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
 
         widget = QWidget()
         layout = QVBoxLayout(widget)
@@ -11446,6 +11572,12 @@ class AppGUI(QMainWindow):
             'itself — the row then shows a green tick \u2713 + "Installed".'
         )
         info.setWordWrap(True)
+        # Round 12: a word-wrapped label reports its UNWRAPPED text
+        # width in sizeHint(), which forced the tab wider than the
+        # viewport and showed a horizontal scrollbar (whose scroll
+        # offset clipped this very paragraph). Ignored horizontally
+        # so the sizeHint never exceeds the viewport.
+        info.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
         info.setStyleSheet('color: #6b7280; font-size: 12px;')
         layout.addWidget(info)
 
@@ -11455,7 +11587,7 @@ class AppGUI(QMainWindow):
         )
         layout.addWidget(self.downloads_panel)
 
-        layout.addStretch()
+        layout.addStretch(1)
 
         scroll_area.setWidget(widget)
         return scroll_area
@@ -11466,6 +11598,10 @@ class AppGUI(QMainWindow):
         scroll_area = QScrollArea()
         scroll_area.setWidgetResizable(True)
         scroll_area.setFrameShape(QScrollArea.NoFrame)
+        # Round 12: content must wrap, never scroll sideways — a
+        # horizontal scrollbar must never appear (it also caused the
+        # Downloads intro text to clip at a scrolled offset).
+        scroll_area.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
         
         widget = QWidget()
         main_layout = QVBoxLayout(widget)
@@ -11534,6 +11670,7 @@ class AppGUI(QMainWindow):
             self.action_toolbox.addItem(item)
         
         toolbox_layout.addWidget(self.action_toolbox)
+        toolbox_layout.addStretch()
         visual_layout.addWidget(toolbox_panel, 1)
         
         # Center: Workflow List
@@ -11578,6 +11715,7 @@ class AppGUI(QMainWindow):
         workflow_btn_layout.addWidget(clear_workflow_btn)
         
         workflow_layout.addLayout(workflow_btn_layout)
+        workflow_layout.addStretch()
         visual_layout.addWidget(workflow_panel, 3)
         
         # Right: Step Configuration
@@ -11644,6 +11782,7 @@ class AppGUI(QMainWindow):
         config_scroll.setMaximumWidth(340)
         
         config_layout.addWidget(config_scroll)
+        config_layout.addStretch()
         visual_layout.addWidget(config_panel, 2)
         
         script_tabs.addTab(visual_widget, 'Visual Builder')
@@ -11728,12 +11867,15 @@ class AppGUI(QMainWindow):
         rpa_info.setWordWrap(True)
         rpa_mode_layout.addWidget(rpa_info)
         
+        rpa_mode_layout.addStretch()
         rpa_mode_group.setLayout(rpa_mode_layout)
         main_layout.addWidget(rpa_mode_group)
         
         # Initialize workflow data storage
         self.workflow_steps = []
         self.syncing = False  # Prevent recursive syncing
+        
+        main_layout.addStretch(1)
         
         scroll_area.setWidget(widget)
         return scroll_area
@@ -11743,6 +11885,10 @@ class AppGUI(QMainWindow):
         scroll_area = QScrollArea()
         scroll_area.setWidgetResizable(True)
         scroll_area.setFrameShape(QScrollArea.NoFrame)
+        # Round 12: content must wrap, never scroll sideways — a
+        # horizontal scrollbar must never appear (it also caused the
+        # Downloads intro text to clip at a scrolled offset).
+        scroll_area.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
 
         widget = QWidget()
         layout = QVBoxLayout(widget)
@@ -11814,8 +11960,10 @@ class AppGUI(QMainWindow):
         self.status_label.setProperty('status', 'ready')
         self.status_label.setMinimumHeight(50)
         status_layout.addWidget(self.status_label)
+        status_layout.addStretch()
         control_layout.addLayout(status_layout)
         
+        control_layout.addStretch()
         control_group.setLayout(control_layout)
         layout.addWidget(control_group)
         
@@ -11877,6 +12025,7 @@ class AppGUI(QMainWindow):
         info_label.setWordWrap(True)
         import_layout.addWidget(info_label)
         
+        import_layout.addStretch()
         import_group.setLayout(import_layout)
         layout.addWidget(import_group)
         
@@ -11897,10 +12046,11 @@ class AppGUI(QMainWindow):
         instructions_text.setStyleSheet('padding: 10px; line-height: 1.6;')
         instructions_layout.addWidget(instructions_text)
         
+        instructions_layout.addStretch()
         instructions_group.setLayout(instructions_layout)
         layout.addWidget(instructions_group)
         
-        layout.addStretch()
+        layout.addStretch(1)
         
         scroll_area.setWidget(widget)
         return scroll_area
@@ -11910,6 +12060,10 @@ class AppGUI(QMainWindow):
         scroll_area = QScrollArea()
         scroll_area.setWidgetResizable(True)
         scroll_area.setFrameShape(QScrollArea.NoFrame)
+        # Round 12: content must wrap, never scroll sideways — a
+        # horizontal scrollbar must never appear (it also caused the
+        # Downloads intro text to clip at a scrolled offset).
+        scroll_area.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
 
         widget = QWidget()
         layout = QVBoxLayout(widget)
@@ -11983,9 +12137,12 @@ class AppGUI(QMainWindow):
         log_actions.addWidget(clear_btn)
         logs_layout.addLayout(log_actions)
         
+        logs_layout.addStretch()
         logs_group.setLayout(logs_layout)
         layout.addWidget(logs_group)
         
+        
+        layout.addStretch(1)
         
         scroll_area.setWidget(widget)
         return scroll_area
@@ -12119,7 +12276,6 @@ class AppGUI(QMainWindow):
             # branch below only adds/overrides its mode-specific keys.
             base_config = {
                 'number_of_browsers': self.get_selected_browser_count(),
-                'zoom_out_enabled': self.zoom_out_enabled.isChecked(),
                 'zoom_out_percent': self.zoom_level_combo.currentData(),
                 'auto_grid_layout': self.grid_view_check.isChecked(),
                 'enable_smart_tiling': self.grid_view_check.isChecked(),
@@ -12132,7 +12288,6 @@ class AppGUI(QMainWindow):
                 'proxy_list': self.proxy_list_input.toPlainText(),
                 'headless': False,  # Always visible
                 'platforms': self._selected_devices(),
-                'custom_browser_executable': self.custom_browser_executable_input.text().strip(),
                 'imported_useragents': self.imported_useragents,
                 'imported_cookies': self.imported_cookies,
                 'content_ratio': self.content_ratio_input.value(),
@@ -13713,27 +13868,6 @@ class AppGUI(QMainWindow):
         ]
         self._save_bot_setting('selected_browser_engines', selected or ['Chromium'])
 
-    def _load_custom_browser_executable(self) -> str:
-        """Saved custom browser executable path ('' = use the engine)."""
-        stored = self._load_bot_setting('custom_browser_executable', '')
-        return str(stored) if isinstance(stored, str) else ''
-
-    def _save_custom_browser_executable(self) -> None:
-        self._save_bot_setting(
-            'custom_browser_executable',
-            self.custom_browser_executable_input.text().strip(),
-        )
-
-    def _browse_custom_browser_executable(self) -> None:
-        """Let the user pick a browser executable file for the custom path."""
-        file_path, _ = QFileDialog.getOpenFileName(
-            self, 'Select browser executable', '',
-            'Executables (*.exe);;All files (*)',
-        )
-        if file_path:
-            self.custom_browser_executable_input.setText(file_path)
-            self._save_custom_browser_executable()
-
     def _get_ad_selector_data_from_widget(self) -> List[Dict[str, Any]]:
         """Read current selector list + checked state from the QListWidget."""
         result = []
@@ -13851,6 +13985,7 @@ def main():
     app.setWindowIcon(QIcon(str(resource_path('assets', 'humanex_bot_v5.ico'))))
     instance_lock = SingleInstance()
     if not instance_lock.acquire():
+        logging.info("startup_lock_acquired=false")
         QMessageBox.warning(
             None,
             "Warning",
@@ -13874,6 +14009,24 @@ def main():
     # previously this ran before the dialog result, so a rejected
     # activation was still logged as a successful startup.
     log_startup_status(True, True)
+
+    # Round 14: close browsers orphaned by a previous run BEFORE the
+    # GUI appears. The cleanup already existed but was only called
+    # after Start — so leftovers from a force-killed/crashed run sat
+    # on screen across launches and looked like the new process had
+    # opened 5-6 Chromes before the GUI. Best-effort, never raises;
+    # the user's own Chrome is never touched (the killer only matches
+    # the bot's own profiles folder in the command line).
+    orphaned = 0
+    try:
+        orphaned = BrowserManager.close_orphaned_browsers()
+    except Exception:
+        orphaned = 0
+    logging.info("startup_lock_acquired=true")
+    if orphaned:
+        logging.info("startup_orphan_cleanup_closed=%d", orphaned)
+    else:
+        logging.info("startup_orphan_cleanup_closed=0")
     
     # Set application style
     app.setStyle('Fusion')
@@ -13904,9 +14057,16 @@ def main():
         license_expires_at=getattr(activation, 'verified_expires_at', None)
     )
     window.show()
-    window.statusBar().showMessage(
-        "Checking required browser components. You can continue configuring the bot."
-    )
+    if orphaned:
+        window.statusBar().showMessage(
+            f"✓ Closed {orphaned} leftover browser process(es) from a previous "
+            "run. Checking required browser components. You can continue "
+            "configuring the bot."
+        )
+    else:
+        window.statusBar().showMessage(
+            "Checking required browser components. You can continue configuring the bot."
+        )
     window.start_btn.setEnabled(False)
     window.start_btn.setToolTip(
         'Browser components are missing. Download them from the "Downloads" '

@@ -54,14 +54,19 @@ class DeviceProfile:
     # per browser instance, then one UA at random from that pool.
     ua_pools: Tuple[str, ...]
     firefox_pools: Tuple[str, ...]
+    # Genuine OS-window size for this device (Round 13): the launched
+    # browser window is sized to this, so a phone opens tall, a tablet
+    # opens wide and a desktop opens 16:9 — never the same square for
+    # all three. Equals the viewport for every device.
+    window_size: Optional[Dict[str, int]] = None
 
     def context_options(self) -> Dict[str, object]:
         """Natural viewport + device flags for this profile.
 
         No orientation argument: the profile's viewport is already its
         natural orientation (desktop 1366x768 landscape, android 412x915
-        and tablet 820x1180 portrait). The Orientation control was
-        removed from the UI — it served no purpose.
+        portrait and tablet 1180x820 landscape). The Orientation control
+        was removed from the UI — it served no purpose.
         """
         return {
             "viewport": dict(self.viewport),
@@ -119,6 +124,7 @@ DEVICE_PROFILES = {
         1.0,
         ("desktop_windows", "desktop_macos", "desktop_linux"),
         ("firefox_desktop",),
+        {"width": 1366, "height": 768},
     ),
     "android": DeviceProfile(
         "android",
@@ -129,16 +135,18 @@ DEVICE_PROFILES = {
         2.625,
         ("android_phone",),
         ("firefox_android",),
+        {"width": 412, "height": 915},
     ),
     "tablet": DeviceProfile(
         "tablet",
         "Tablet Behaviour",
-        {"width": 820, "height": 1180},
+        {"width": 1180, "height": 820},
         True,
         True,
         2.0,
         ("android_tablet", "ipad"),
         ("firefox_android",),
+        {"width": 1180, "height": 820},
     ),
 }
 
@@ -153,6 +161,19 @@ def get_device_profile(mode: Optional[str]) -> DeviceProfile:
         return DEVICE_PROFILES[key]
     except KeyError as exc:
         raise ValueError(f"Unknown device behaviour mode: {mode}") from exc
+
+
+def device_window_size(key: str) -> Tuple[int, int]:
+    """Genuine OS-window (width, height) for a device profile key.
+
+    Falls back to the profile viewport when no explicit window size
+    is set. Always a real device shape — portrait phone, landscape
+    tablet, 16:9 desktop — never a square. Legacy aliases ('windows'
+    -> 'desktop') are resolved the same way as get_device_profile.
+    """
+    profile = get_device_profile(key)
+    size = profile.window_size or profile.viewport
+    return int(size["width"]), int(size["height"])
 
 
 def profile_choices() -> tuple[tuple[str, str], ...]:
