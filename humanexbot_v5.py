@@ -3245,6 +3245,12 @@ class ProxyGeolocation:
     # In-flight lookups, keyed by host: concurrent profiles awaiting the
     # same host share one request instead of firing duplicates.
     _inflight: Dict[str, Any] = {}
+    # Round 21 (S5): clock-skew diagnostic state (class-level, once per
+    # run): the offset between the local clock and the network time
+    # (seconds; None = not measured yet), and whether the warning has
+    # already been logged.
+    _clock_skew_seconds: Optional[float] = None
+    _clock_skew_warned: bool = False
 
     def __init__(self):
         pass
@@ -3428,6 +3434,33 @@ class ProxyGeolocation:
                             timeout=aiohttp.ClientTimeout(total=5)
                         ) as response:
                             if response.status == 200:
+                                # Round 21 (S5): clock-skew diagnostic —
+                                # whoer.net flags "system time deviates"
+                                # when the Windows clock is off vs the
+                                # proxy zone. Zero new requests: reuse
+                                # this response's Date header. Measured
+                                # once per run (class-level flag); logged
+                                # once when |skew| > 60 s.
+                                try:
+                                    _date_hdr = response.headers.get('Date')
+                                    if _date_hdr and ProxyGeolocation._clock_skew_seconds is None:
+                                        from email.utils import parsedate_to_datetime
+                                        from datetime import timezone as _dt_timezone
+                                        _server_time = parsedate_to_datetime(_date_hdr)
+                                        if _server_time is not None:
+                                            if _server_time.tzinfo is None:
+                                                _server_time = _server_time.replace(tzinfo=_dt_timezone.utc)
+                                            ProxyGeolocation._clock_skew_seconds = time.time() - _server_time.timestamp()
+                                            if abs(ProxyGeolocation._clock_skew_seconds) > 60 and not ProxyGeolocation._clock_skew_warned:
+                                                ProxyGeolocation._clock_skew_warned = True
+                                                logging.warning(
+                                                    f"⚠ System clock is off by {int(ProxyGeolocation._clock_skew_seconds)}s vs the network time "
+                                                    "(sync Windows time: Settings → Time & language → Sync now; "
+                                                    "whoer.net flags this as system-time deviation)"
+                                                )
+                                except Exception:
+                                    # Never break the geo lookup on a diagnostic.
+                                    pass
                                 data = await response.json()
                                 if data.get('status') == 'success':
                                     location_info = {
@@ -3436,6 +3469,12 @@ class ProxyGeolocation:
                                         'countryCode': data.get('countryCode', ''),  # 2-letter country code; '' = unknown, never guess
                                         'city': data.get('city', 'Unknown'),
                                         'timezone': data.get('timezone'),
+                                        # Round 21 (S4): ip-api's UTC
+                                        # offset in seconds — the geo
+                                        # validation compares it against
+                                        # the timezone's own offset.
+                                        # May be None; never guess.
+                                        'offset': data.get('offset'),
                                         # Same ip-api.com response, same
                                         # request — lat/lon fill the
                                         # browser geolocation (G1). May be
@@ -3467,6 +3506,7 @@ class ProxyGeolocation:
             'countryCode': '',
             'city': 'Unknown',
             'timezone': None,
+            'offset': None,
             'lat': None,
             'lon': None
         }
@@ -3739,6 +3779,41 @@ def _fingerprint_guard_js(fingerprint: Dict[str, Any]) -> str:
                     }}
                 }} catch (e) {{ /* fall through to the original */ }}
                 return _origToDataURL.apply(this, arguments);
+            }};
+        }}
+    }} catch (e) {{}}
+    // F1b - Canvas toBlob noise (Round 21): a checker using toBlob
+    // got the REAL canvas while toDataURL was noised — inconsistent.
+    // Same offscreen-noise path as toDataURL; toBlob is async
+    // (callback), so the original is called on the noised offscreen
+    // canvas with the caller's arguments.
+    try {{
+        if (window.HTMLCanvasElement && HTMLCanvasElement.prototype.toBlob) {{
+            var _origToBlob = HTMLCanvasElement.prototype.toBlob;
+            HTMLCanvasElement.prototype.toBlob = function () {{
+                try {{
+                    var w = this.width, h = this.height;
+                    if (w && h) {{
+                        var off = document.createElement('canvas');
+                        off.width = w; off.height = h;
+                        var octx = off.getContext('2d');
+                        if (octx) {{
+                            octx.drawImage(this, 0, 0);
+                            var img = octx.getImageData(0, 0, w, h);
+                            var d = img.data;
+                            for (var i = 0; i < d.length; i += 4) {{
+                                if (_fpRand(i) < 0.02) {{
+                                    d[i] = _clampByte(d[i] + _fpNoise(i));
+                                    d[i + 1] = _clampByte(d[i + 1] + _fpNoise(i + 1));
+                                    d[i + 2] = _clampByte(d[i + 2] + _fpNoise(i + 2));
+                                }}
+                            }}
+                            octx.putImageData(img, 0, 0);
+                            return _origToBlob.apply(off, arguments);
+                        }}
+                    }}
+                }} catch (e) {{ /* fall through to the original */ }}
+                return _origToBlob.apply(this, arguments);
             }};
         }}
     }} catch (e) {{}}
@@ -4164,6 +4239,69 @@ class BrowserManager:
                         self.log_manager.log(f'✓ Proxy selected: {server}')
                         self.log_manager.log(f'✓ Proxy Location: {proxy_location["country"]} ({proxy_location.get("countryCode", "?")}), IP: {proxy_location["ip"]}')
                         self.log_manager.log(f'✓ Proxy Timezone: {proxy_location["timezone"]}')
+                        # Round 21 (S4): geo-consistency validation —
+                        # the ip-api answer itself can be wrong (a NYC
+                        # IP reporting Europe/Berlin). Reject ONLY
+                        # plainly impossible combinations, never exact
+                        # zones: the timezone's continent must be
+                        # plausible for the country, and the timezone's
+                        # current UTC offset must equal ip-api's offset.
+                        # On failure use the existing geo-failure path
+                        # (log loudly, mark the proxy failed, abort and
+                        # rotate) — never apply a wrong zone.
+                        _geo_ok = True
+                        _geo_why = ''
+                        _geo_tz = proxy_location.get('timezone')
+                        _geo_cc = proxy_location.get('countryCode') or ''
+                        _geo_offset = proxy_location.get('offset')
+                        _geo_continents = {
+                            'US': {'America', 'Pacific'},  # Pacific/Honolulu
+                            'CA': {'America'},
+                            'GB': {'Europe'},
+                            'DE': {'Europe'},
+                            'FR': {'Europe'},
+                            'IT': {'Europe'},
+                            'ES': {'Europe'},
+                            'NL': {'Europe'},
+                            'SE': {'Europe'},
+                            'NO': {'Europe'},
+                            'DK': {'Europe'},
+                            'FI': {'Europe'},
+                            'PL': {'Europe'},
+                            'RU': {'Europe', 'Asia'},  # spans both
+                            'JP': {'Asia'},
+                            'CN': {'Asia'},
+                            'IN': {'Asia'},
+                            'SG': {'Asia'},
+                            'AU': {'Australia'},
+                            'NZ': {'Pacific'},
+                            'BR': {'America'},
+                            'MX': {'America'},
+                            'AR': {'America'},
+                        }.get(_geo_cc)
+                        if _geo_tz and _geo_continents:
+                            if not any(_geo_tz == c or _geo_tz.startswith(c + '/') for c in _geo_continents):
+                                _geo_ok = False
+                                _geo_why = f"timezone '{_geo_tz}' is not in {sorted(_geo_continents)} for country {_geo_cc}"
+                        if _geo_ok and _geo_tz and _geo_offset is not None:
+                            try:
+                                from datetime import timezone as _dt_timezone
+                                from zoneinfo import ZoneInfo
+                                _now_utc = datetime.now(_dt_timezone.utc)
+                                _tz_offset = _now_utc.astimezone(ZoneInfo(_geo_tz)).utcoffset()
+                                if _tz_offset is not None and _tz_offset.total_seconds() != float(_geo_offset):
+                                    _geo_ok = False
+                                    _geo_why = f"timezone '{_geo_tz}' offset {int(_tz_offset.total_seconds())}s != ip-api offset {int(float(_geo_offset))}s"
+                            except Exception:
+                                # Unknown zone name or bad offset: do not
+                                # fail a profile on an unparseable answer.
+                                pass
+                        if not _geo_ok:
+                            self.log_manager.log(f'✗ Proxy geolocation inconsistent ({_geo_why}) — profile aborted, proxy rotated', 'ERROR')
+                            self.geo_failed_servers.add(proxy_config.get('server', ''))
+                            return None
+                        _geo_offset_note = f" (offset {_geo_offset}s)" if _geo_offset is not None else ""
+                        self.log_manager.log(f'✓ Proxy geo consistent: {_geo_tz} / {_geo_cc}{_geo_offset_note}')
                     else:
                         self.log_manager.log('✗ Proxy geolocation failed: no timezone for this proxy — profile aborted (system timezone would leak)', 'ERROR')
                         self.geo_failed_servers.add(proxy_config.get('server', ''))
@@ -4563,6 +4701,46 @@ class BrowserManager:
                     else ('Linux armv8l', 'Android')
                 )
             _platform_js, _ua_data_platform_js = _platform_pair
+            # Round 21 (S2): client-hints brands must agree with the UA
+            # actually used. Chromium reports userAgentData.brands /
+            # fullVersionList from the LAUNCHED binary (130/151) while
+            # the UA header claims the picked UA's major (156–158) — a
+            # whoer.net mismatch. Override the JS-visible brands from
+            # the picked UA (Chromium engines only; Firefox has no
+            # brands). JS-level only: the HTTP Sec-CH-UA headers still
+            # come from the binary — the R18 pin upgrade is the real fix
+            # for those. Skipped when no Chrome major can be read.
+            _brands_js = ''
+            _brands_hint_js = ''
+            _chrome_major = _chrome_major_from_user_agent(user_agent)
+            if engine_lower != 'firefox' and _chrome_major is not None:
+                _chrome_full_match = re.search(r'Chrome/([\d.]+)', user_agent or '')
+                _chrome_full_version = _chrome_full_match.group(1) if _chrome_full_match else f'{_chrome_major}.0.0.0'
+                _brands_json = json.dumps([
+                    {'brand': 'Chromium', 'version': str(_chrome_major)},
+                    {'brand': 'Google Chrome', 'version': str(_chrome_major)},
+                    {'brand': 'Not-A.Brand', 'version': '99'},
+                ])
+                _full_list_json = json.dumps([
+                    {'brand': 'Chromium', 'version': _chrome_full_version},
+                    {'brand': 'Google Chrome', 'version': _chrome_full_version},
+                    {'brand': 'Not-A.Brand', 'version': '99.0.0.0'},
+                ])
+                _brands_js = (
+                    "\n                        Object.defineProperty(navigator.userAgentData, 'brands', {\n"
+                    f"                            get: () => {_brands_json}\n"
+                    "                        });\n"
+                    f"                        var _fpBrands = {_brands_json};\n"
+                    f"                        var _fpFullVersionList = {_full_list_json};\n"
+                )
+                _brands_hint_js = (
+                    "\n                                if (hints && hints.indexOf('brands') !== -1) {\n"
+                    "                                    data.brands = _fpBrands;\n"
+                    "                                }\n"
+                    "                                if (hints && hints.indexOf('fullVersionList') !== -1) {\n"
+                    "                                    data.fullVersionList = _fpFullVersionList;\n"
+                    "                                }"
+                )
             await context.add_init_script(
                 WEBRTC_GUARD_JS
                 + f"""
@@ -4580,12 +4758,12 @@ class BrowserManager:
                         Object.defineProperty(navigator.userAgentData, 'platform', {{
                             get: () => '{_ua_data_platform_js}'
                         }});
-                        var _origGetHighEntropyValues = navigator.userAgentData.getHighEntropyValues.bind(navigator.userAgentData);
+                        {_brands_js}var _origGetHighEntropyValues = navigator.userAgentData.getHighEntropyValues.bind(navigator.userAgentData);
                         navigator.userAgentData.getHighEntropyValues = function (hints) {{
                             return _origGetHighEntropyValues(hints).then(function (data) {{
                                 if (hints && hints.indexOf('platform') !== -1) {{
                                     data.platform = '{_ua_data_platform_js}';
-                                }}
+                                }}{_brands_hint_js}
                                 return data;
                             }});
                         }};
