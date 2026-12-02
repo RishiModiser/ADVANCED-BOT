@@ -10509,7 +10509,7 @@ class AppGUI(QMainWindow):
         
         proxy_enable_group.setLayout(proxy_enable_layout)
         layout.addWidget(proxy_enable_group)
-
+        
         # Proxy List
         proxy_list_group = QGroupBox('📋 Proxy List')
         proxy_list_layout = QVBoxLayout()
