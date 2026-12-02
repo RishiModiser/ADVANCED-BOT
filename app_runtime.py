@@ -13,6 +13,124 @@ from typing import Callable, Dict, Iterable
 APP_NAME = "HumanexBot"
 SUPPORTED_BROWSERS = ("chromium", "firefox")
 
+# Orbita — GoLogin's Chromium-based browser, downloaded by the bot's own
+# Downloads section into the bot's own folder (never a GoLogin folder, no
+# GoLogin app needed). Download URL verified from GoLogin's own public
+# Python SDK (gologinapp/pygologin, gologin/browserManager/browserManager.py):
+#   https://orbita-browser-windows.gologin.com/orbita-browser-latest-{major}.zip
+# The ZIP extracts (first subfolder's contents) into orbita-browser-{major}/
+# with chrome.exe at its top — the same layout the SDK uses, but rooted in
+# the bot's own app-data folder instead of ~/.gologin/browser.
+ORBITA_WINDOWS_DOWNLOAD_URL = (
+    "https://orbita-browser-windows.gologin.com/orbita-browser-latest-{major}.zip"
+)
+# Majors to try, in order, when downloading Orbita: the newest first, then
+# the version the user is known to run (157, from their About Orbita
+# screenshot). The first major that answers HTTP 200 wins.
+ORBITA_MAJOR_CANDIDATES = (158, 157)
+
+
+def _executable_reports_version(exe: Path, timeout: int = 10) -> bool:
+    """True when ``exe --version`` runs and prints a version string.
+
+    A browser file that exists but cannot even report its version is
+    broken, not installed — this is what separates the Installed /
+    Broken / Missing states in the Downloads section.
+    """
+    try:
+        result = subprocess.run(
+            [str(exe), "--version"],
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+        return result.returncode == 0 and bool((result.stdout or "").strip())
+    except (OSError, subprocess.SubprocessError):
+        return False
+
+
+def orbita_browser_root() -> Path:
+    """Return the bot's own Orbita folder (inside the bot's app data)."""
+    return app_data_path("orbita-browser")
+
+
+def orbita_browser_path() -> Path:
+    """Return the bot's own Orbita chrome.exe, if one is downloaded.
+
+    Globs ``orbita-browser-*/chrome.exe`` under the bot's Orbita folder
+    and returns the highest major version found. When nothing is
+    downloaded yet, returns the path where the newest candidate would
+    live (it simply does not exist yet) — callers must check ``is_file()``.
+    Never looks in any GoLogin folder.
+    """
+    root = orbita_browser_root()
+    best: tuple[int, Path] | None = None
+    try:
+        for folder in root.glob("orbita-browser-*"):
+            exe = folder / "chrome.exe"
+            if not exe.is_file():
+                continue
+            suffix = folder.name.rsplit("-", 1)[-1]
+            match = re.search(r"(\d+)", suffix)
+            major = int(match.group(1)) if match else -1
+            if best is None or major > best[0]:
+                best = (major, exe)
+    except OSError:
+        pass
+    if best is not None:
+        return best[1]
+    return root / f"orbita-browser-{ORBITA_MAJOR_CANDIDATES[0]}" / "chrome.exe"
+
+
+def orbita_installation_status() -> str:
+    """'installed' | 'broken' | 'missing' for the bot's own Orbita copy."""
+    exe = orbita_browser_path()
+    if not exe.is_file():
+        return "missing"
+    return "installed" if _executable_reports_version(exe) else "broken"
+
+
+def browser_health() -> Dict[str, str]:
+    """Per-browser health: 'installed' | 'broken' | 'missing'.
+
+    Installed means the executable exists AND reports its version; an
+    executable that exists but cannot report its version is broken
+    (partial/corrupt install), not installed. Only the Playwright
+    browsers are covered — Orbita has its own orbita_installation_status().
+    One Playwright session resolves all executable paths, then each is
+    probed with ``--version`` (a small local probe, not a launch).
+    """
+    try:
+        from playwright.async_api import async_playwright
+    except ImportError:
+        return {name: "missing" for name in SUPPORTED_BROWSERS}
+    try:
+        import asyncio
+
+        async def _exe_paths() -> Dict[str, str]:
+            instance = await async_playwright().start()
+            try:
+                return {
+                    name: str(getattr(instance, name).executable_path)
+                    for name in SUPPORTED_BROWSERS
+                }
+            finally:
+                await instance.stop()
+
+        paths = asyncio.run(_exe_paths())
+    except Exception:
+        return {name: "missing" for name in SUPPORTED_BROWSERS}
+    health: Dict[str, str] = {}
+    for name, exe in paths.items():
+        if not exe or not Path(exe).is_file():
+            health[name] = "missing"
+        elif _executable_reports_version(Path(exe)):
+            health[name] = "installed"
+        else:
+            health[name] = "broken"
+    return health
+
 
 def resource_path(*parts: str) -> Path:
     """Resolve read-only resources from source or a PyInstaller bundle."""
