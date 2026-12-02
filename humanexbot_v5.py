@@ -3327,12 +3327,16 @@ class ProxyGeolocation:
         """
         last_error = None
         for attempt in (1, 2):
-            # Try to fetch real geolocation data from ip-api.com (using HTTPS)
+            # Try to fetch real geolocation data from ip-api.com (over
+            # plain HTTP — the free tier is HTTP-only; HTTPS returns 403
+            # "SSL unavailable for this endpoint" and the old https:// URL
+            # failed every lookup, which the W2 abort turned into a total
+            # launch failure).
             if aiohttp is not None:
                 try:
                     async with aiohttp.ClientSession() as session:
                         async with session.get(
-                            f'https://ip-api.com/json/{ip}',  # Using HTTPS for secure communication
+                            f'http://ip-api.com/json/{ip}',
                             timeout=aiohttp.ClientTimeout(total=5)
                         ) as response:
                             if response.status == 200:
@@ -3595,6 +3599,7 @@ class BrowserManager:
         self.active_contexts = []  # Track all active persistent contexts for cleanup
         self.imported_useragents = []  # Store imported useragents
         self.imported_cookies = []  # Store imported cookies
+        self.geo_failed_servers = set()  # Proxy servers whose geolocation aborted (R8: rotate, don't retry)
     
     async def initialize(self):
         """Initialize Playwright only (no browser launch with persistent contexts)."""
@@ -3648,6 +3653,19 @@ class BrowserManager:
             except Exception:
                 failed += 1
         return injected, failed
+
+    def pop_geo_failed(self, server: str) -> bool:
+        """One-shot check: did this proxy server's geolocation abort?
+
+        create_context records the server when a profile is aborted for a
+        missing timezone. The slot consumes the record here so a geo abort
+        rotates to the next proxy instead of retrying the same one (which
+        fails identically forever). Returns True once per recorded abort.
+        """
+        if server and server in self.geo_failed_servers:
+            self.geo_failed_servers.discard(server)
+            return True
+        return False
 
 
     async def create_context(
@@ -3706,6 +3724,7 @@ class BrowserManager:
                         )
                     except asyncio.TimeoutError:
                         self.log_manager.log('✗ Proxy geolocation timed out after 10s — treating as proxy failure; profile aborted', 'ERROR')
+                        self.geo_failed_servers.add(proxy_config.get('server', ''))
                         return None
                     
                     # Validate proxy_location: a proxy run MUST have a
@@ -3721,6 +3740,7 @@ class BrowserManager:
                         self.log_manager.log(f'✓ Proxy Timezone: {proxy_location["timezone"]}')
                     else:
                         self.log_manager.log('✗ Proxy geolocation failed: no timezone for this proxy — profile aborted (system timezone would leak)', 'ERROR')
+                        self.geo_failed_servers.add(proxy_config.get('server', ''))
                         return None
             
             # Generate fingerprint AFTER getting proxy location
@@ -7731,7 +7751,24 @@ class AutomationWorker(QObject):
                     proxy_retries = 0
                 else:
                     consecutive_failures += 1
-                    if current_proxy and proxy_manager.proxy_enabled and proxy_retries < 3:
+                    # R8: a geolocation abort is deterministic for this
+                    # proxy — retrying the SAME proxy fails identically
+                    # forever (the 403 abort loop). Rotate instead.
+                    geo_failed = (
+                        current_proxy is not None
+                        and proxy_manager.proxy_enabled
+                        and self.browser_manager.pop_geo_failed(
+                            current_proxy.get('server', '')
+                        )
+                    )
+                    if geo_failed:
+                        self.emit_log(
+                            f'[Browser {browser_index}] ✗ Geolocation failed for this proxy — moving to next proxy',
+                            'WARNING'
+                        )
+                        retry_proxy   = None
+                        proxy_retries = 0
+                    elif current_proxy and proxy_manager.proxy_enabled and proxy_retries < 3:
                         self.emit_log(
                             f'[Browser {browser_index}] ✗ Profile failed — retrying with same proxy',
                             'WARNING'
@@ -8291,6 +8328,11 @@ class AutomationWorker(QObject):
         self._event_loop = loop
         try:
             loop.run_until_complete(self.run_automation())
+        except asyncio.CancelledError:
+            # STOP pressed: _stop_all() cancelled the run task. This is a
+            # clean user stop, not an error — swallow it so no traceback
+            # is printed. The finally below still runs the clean shutdown.
+            pass
         finally:
             # Clean shutdown BEFORE closing the loop: close every browser,
             # stop Playwright (its driver connection/transport tasks must
@@ -8319,6 +8361,16 @@ class AutomationWorker(QObject):
             await asyncio.wait_for(self.browser_manager.close(), timeout=5)
         except Exception:
             pass
+        # Flush Playwright's driver subprocess transports while the loop
+        # is still open: their __del__ schedules callbacks on the loop,
+        # and closing the loop first turns that into "Event loop is
+        # closed" noise at GC time. Collecting them now lets __del__ run
+        # on the live loop; the sleep pumps the scheduled callbacks.
+        # Best-effort mitigation — if a transport is still referenced
+        # elsewhere it may still surface at interpreter exit.
+        import gc
+        gc.collect()
+        await asyncio.sleep(0)
         # Cancel anything still pending (zoom listeners, a force-close
         # scheduled by stop(), ...) and await it so no task is destroyed
         # while pending.
