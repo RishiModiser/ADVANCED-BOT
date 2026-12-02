@@ -18,7 +18,7 @@ from pathlib import Path
 from typing import Callable, Dict, Iterable, Optional
 
 from PySide6.QtCore import QObject, QThread, Qt, Signal, Slot
-from PySide6.QtWidgets import QGroupBox, QHBoxLayout, QLabel, QPushButton, QProgressBar, QVBoxLayout, QWidget
+from PySide6.QtWidgets import QGroupBox, QHBoxLayout, QLabel, QMessageBox, QPushButton, QProgressBar, QVBoxLayout, QWidget
 
 from app_runtime import (
     ORBITA_MAJOR_CANDIDATES,
@@ -119,7 +119,7 @@ def package_status() -> list[RequirementStatus]:
 def runtime_status() -> RequirementStatus:
     if getattr(sys, "frozen", False):
         return RequirementStatus("Python Runtime", "Bundled", sys.version.split()[0])
-    return RequirementStatus("Python Runtime", "Available", sys.version.split()[0])
+    return RequirementStatus("Python Runtime", "Installed", sys.version.split()[0])
 
 
 def vcredist_status() -> RequirementStatus:
@@ -307,6 +307,27 @@ class _DownloadRow(QWidget):
             "QProgressBar::chunk { background-color: #0f766e; border-radius: 4px; }"
         )
         outer.addWidget(self._bar)
+
+    def mousePressEvent(self, event) -> None:
+        # R19 C: click-to-highlight — clicking a row selects it
+        # (light teal fill + teal left border via the 'selected'
+        # dynamic property + QSS). Sibling rows are deselected so
+        # exactly one row is highlighted. Clicks on the row's button
+        # never reach here: QPushButton accepts its own mouse press,
+        # so the Download/Repair action is never swallowed.
+        parent = self.parent()
+        if parent is not None:
+            for sibling in parent.findChildren(_DownloadRow):
+                if sibling is not self and sibling.property('selected'):
+                    sibling.setProperty('selected', False)
+                    sibling.style().unpolish(sibling)
+                    sibling.style().polish(sibling)
+                    sibling.update()
+        self.setProperty('selected', True)
+        self.style().unpolish(self)
+        self.style().polish(self)
+        self.update()
+        super().mousePressEvent(event)
 
     @property
     def action(self):
@@ -570,7 +591,7 @@ class SystemRequirementsPanel(QGroupBox):
         try:
             version = importlib.metadata.version(package)
             importlib.import_module({"python-dateutil": "dateutil"}.get(package, package))
-            return result.returncode == 0, f"{package} {version} is available."
+            return result.returncode == 0, f"{package} {version} is installed."
         except (ImportError, importlib.metadata.PackageNotFoundError):
             detail = (result.stdout or "").strip().splitlines()
             return False, (detail[-1][:120] if detail else f"{package} could not be verified.")
@@ -625,6 +646,14 @@ class SystemRequirementsPanel(QGroupBox):
 
     def _start_action(self, row: _DownloadRow) -> None:
         if any(thread.isRunning() for thread in self._threads):
+            # R19 C: a click while another install runs used to do
+            # nothing at all — say so instead of silently ignoring it.
+            QMessageBox.information(
+                self,
+                "Download in progress",
+                "Another download is already running — please wait for "
+                "it to finish before starting another one.",
+            )
             return
         for other in self._rows.values():
             other.button.setEnabled(False)
@@ -756,6 +785,14 @@ class BrowserComponentsPanel(QGroupBox):
 
     def _start_download(self, row: _DownloadRow) -> None:
         if any(thread.isRunning() for thread in self._threads):
+            # R19 C: same silent-ignore as _start_action above — the
+            # startup dialog's twin of this method. Say so instead.
+            QMessageBox.information(
+                self,
+                "Download in progress",
+                "Another download is already running — please wait for "
+                "it to finish before starting another one.",
+            )
             return
         for other in self._rows.values():
             other.button.setEnabled(False)

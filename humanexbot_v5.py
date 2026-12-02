@@ -2172,6 +2172,11 @@ class ScriptExecutor:
         # Set when the script was stopped by the user (R3): the caller
         # checks this so a stop is not counted as a failure.
         self.was_stopped = False
+        # Last error swallowed by execute_script (R19 A): the caller
+        # checks it so a user-closed browser (TargetClosedError) is
+        # recognised instead of counting as a script failure. None
+        # when the last run finished without an exception.
+        self.last_error = None
         # Element / index of the current forLoopElements iteration, or
         # None / -1 outside such a loop. A click/input step with no
         # selector acts on loop_element while it is set.
@@ -2400,6 +2405,7 @@ class ScriptExecutor:
             self.context = context
             self.failed_step_count = 0
             self.was_stopped = False
+            self.last_error = None
             steps = script.get('steps', [])
 
             # Execute steps with loop control. _execute_steps returns a
@@ -2430,6 +2436,10 @@ class ScriptExecutor:
             return True
 
         except Exception as e:
+            # R19 A: remember the swallowed error so the RPA slot loop
+            # can tell a user-closed browser (TargetClosedError) from a
+            # real script failure.
+            self.last_error = e
             self.log_manager.log(f'Script execution error: {e}', 'ERROR')
             return False
 
@@ -4926,6 +4936,12 @@ class AutomationWorker(QObject):
         self._search_open_failed = False  # set when a search engine never opens (about:blank bug)
         self._search_via_search = False  # S1: set when the target was reached from search results
         self._slot_exit_reason: Dict[int, str] = {}  # B2: slot_num -> 'failures' | 'proxies' | 'stopped'
+        # R19 A: last profile error per slot, so the slot loop can tell
+        # a user-closed browser (TargetClosedError) from a real failure.
+        # execute_single_profile resets it to None at the start of every
+        # profile and stores the exception it swallows; per-slot keys
+        # avoid cross-slot races between concurrent slots.
+        self._last_profile_error_by_slot: Dict[int, Optional[Exception]] = {}
     
     def emit_log(self, message: str, level: str = 'INFO'):
         """Emit log to GUI."""
@@ -4978,8 +4994,21 @@ class AutomationWorker(QObject):
         request_context = None
         try:
             request_context = await self.browser_manager.playwright.request.new_context(proxy=proxy_config)
-            response = await request_context.get('https://example.com', timeout=8000)
-            return response.status < 400, '' if response.status < 400 else f'HTTP {response.status}'
+            # R19 D: retry once on a timeout-class failure only — a slow
+            # proxy should not be dropped on one 8 s attempt. Other
+            # failures (connection refused, auth, DNS) fail fast.
+            last_error = ''
+            for attempt in (1, 2):
+                try:
+                    response = await request_context.get('https://example.com', timeout=8000)
+                    return response.status < 400, '' if response.status < 400 else f'HTTP {response.status}'
+                except Exception as exc:
+                    last_error = str(exc)
+                    _msg = last_error.lower()
+                    if attempt == 1 and ('timeout' in _msg or 'timed out' in _msg):
+                        continue
+                    return False, last_error
+            return False, last_error
         except Exception as exc:
             return False, str(exc)
         finally:
@@ -4990,22 +5019,29 @@ class AutomationWorker(QObject):
                     pass
 
     async def _detect_proxy_scheme(self, proxy_config: Dict[str, str]) -> Optional[str]:
-        """Auto-detect the scheme of a scheme-less proxy (HTTP, then SOCKS5).
+        """Auto-detect the scheme of a scheme-less proxy (HTTP, then HTTPS, then SOCKS5).
 
         Tries each candidate scheme with the same probe _validate_proxies
         uses (Playwright API request + GET https://example.com, 8 s per
-        attempt, auth included). The first scheme that answers wins: the
-        proxy's server is rewritten to 'scheme://host:port' and the
-        'detected_scheme' marker is removed. Returns the detected scheme,
-        or None when neither scheme answered (the proxy is dead — the
-        caller drops it; never silently assign a type to make it work).
+        attempt, auth included; one retry on timeout). The first scheme
+        that answers wins: the proxy's server is rewritten to
+        'scheme://host:port' and the 'detected_scheme' marker is
+        removed. Returns the detected scheme, or None when none of the
+        three schemes answered (the proxy is dead — the caller drops
+        it; never silently assign a type to make it work).
 
         Explicit-scheme proxies are never passed here — the user stated
-        the type, so it is respected as written. 'https://' is NOT tried
-        for scheme-less lines: in Playwright it means TLS to the proxy
-        itself, and probing it would mis-detect plain HTTP proxies as
-        dead. An HTTP proxy already handles https sites via CONNECT,
-        which the GET https://example.com probe proves.
+        the type, so it is respected as written. HTTPS is tried AFTER
+        HTTP, so it cannot mis-detect a plain HTTP proxy: an HTTP proxy
+        answers the http trial first and https is never reached. (The
+        old docstring claimed the opposite — that probing https would
+        mis-detect HTTP proxies as dead. That is wrong as written:
+        only a proxy that fails http is ever tried as https, and a
+        genuine TLS proxy is exactly what the https trial finds.) An
+        HTTP proxy already handles https sites via CONNECT, which the
+        GET https://example.com probe proves — https detection only
+        finds proxies that genuinely speak TLS on the proxy port; it
+        cannot turn an HTTP proxy into an HTTPS proxy.
         """
         server = proxy_config.get('server', '')
         if server.startswith('['):
@@ -5015,7 +5051,7 @@ class AutomationWorker(QObject):
         else:
             host, _, port = server.rpartition(':')
         auth = {key: proxy_config[key] for key in ('username', 'password') if key in proxy_config}
-        for scheme in ('http', 'socks5'):
+        for scheme in ('http', 'https', 'socks5'):
             trial = {'server': f"{scheme}://{host}:{port}", **auth}
             ok, _detail = await self._probe_proxy(trial)
             if ok:
@@ -5050,21 +5086,22 @@ class AutomationWorker(QObject):
             return False
 
         # Auto-detect the type of scheme-less proxies (HTTP first, then
-        # SOCKS5) — every pasted line runs without a manual type choice.
-        # Explicit-scheme proxies are used as written and never probed.
+        # HTTPS, then SOCKS5) — every pasted line runs without a manual
+        # type choice. Explicit-scheme proxies are used as written and
+        # never probed here (their mislabel fallback is in _check below).
         unknown = [p for p in proxies if p.get('detected_scheme') == 'unknown']
         if unknown:
             await asyncio.gather(*[self._detect_proxy_scheme(p) for p in unknown])
-        # A proxy whose type could not be detected (neither HTTP nor
-        # SOCKS5 answered) is dead — drop it here with a clear log. The
-        # regular check below needs a scheme to test with, so it cannot
-        # handle scheme-less configs.
+        # A proxy whose type could not be detected (none of HTTP, HTTPS
+        # or SOCKS5 answered) is dead — drop it here with a clear log.
+        # The regular check below needs a scheme to test with, so it
+        # cannot handle scheme-less configs.
         detected_dead = []
         for proxy_config in [p for p in proxies if p.get('detected_scheme') == 'unknown']:
             masked = proxy_manager.mask_proxy_for_logging(proxy_config)
             self.emit_log(
                 f'✗ Proxy FAILED: {masked} — could not detect proxy type '
-                '(neither HTTP nor SOCKS5 answered). '
+                '(none of HTTP, HTTPS or SOCKS5 answered). '
                 'Check the proxy (is anything listening on it?).',
                 'ERROR',
             )
@@ -5077,6 +5114,32 @@ class AutomationWorker(QObject):
 
         async def _check(proxy_config):
             ok, detail = await self._probe_proxy(proxy_config)
+            if ok:
+                return proxy_config, ok, detail
+            # R19 D: an explicit scheme that does not answer may be a
+            # mislabel (e.g. written as http:// but actually a TLS
+            # proxy). Try the other two schemes before dropping it and
+            # log the correction; the corrected scheme is written back
+            # into the config, so the run uses it.
+            server = proxy_config.get('server', '')
+            written_scheme, sep, rest = server.partition('://')
+            if not sep:
+                return proxy_config, ok, detail
+            auth = {key: proxy_config[key] for key in ('username', 'password') if key in proxy_config}
+            for scheme in ('http', 'https', 'socks5'):
+                if scheme == written_scheme:
+                    continue
+                trial = {'server': f"{scheme}://{rest}", **auth}
+                trial_ok, _trial_detail = await self._probe_proxy(trial)
+                if trial_ok:
+                    proxy_config['server'] = trial['server']
+                    masked = proxy_manager.mask_proxy_for_logging(proxy_config)
+                    self.emit_log(
+                        f'ℹ️ Proxy {masked} written as {written_scheme.upper()}, '
+                        f'actually answers as {scheme.upper()} — using {scheme.upper()}',
+                        'WARNING',
+                    )
+                    return proxy_config, True, ''
             return proxy_config, ok, detail
 
         results = await asyncio.gather(*[_check(item) for item in proxies])
@@ -6292,12 +6355,13 @@ class AutomationWorker(QObject):
             return 'consent'
 
         async def _generic_block_state() -> bool:
-            """True when a non-Google engine shows a block/CAPTCHA page.
+            """True when the engine shows a block/CAPTCHA page.
 
-            Google has its own handler (_google_block_state); other
-            engines (Baidu CAPTCHA, Yandex checks, Cloudflare) show a
-            block page instead of a search box. Title-based markers only
-            (plus two strong body phrases) so a results page for a
+            Applies to every engine INCLUDING Google (R19 H3): Google's
+            "unusual traffic" interstitial is the same kind of block
+            page — _google_block_state only knows consent.google.com
+            and sorry.google.com, so it never catches it. Title-based
+            markers (plus strong body phrases) so a results page for a
             keyword like 'robot' never trips it.
             """
             try:
@@ -6315,7 +6379,8 @@ class AutomationWorker(QObject):
             except Exception:
                 body = ''
             return ('verify you are human' in body
-                    or 'are you a robot' in body)
+                    or 'are you a robot' in body
+                    or 'unusual traffic' in body)
 
         self.emit_log(f'[INFO] Search visit using {search_engine}')
         self.emit_log(f'[INFO] Keyword: "{keyword}" | Target: "{target_domain_clean}"')
@@ -6405,11 +6470,23 @@ class AutomationWorker(QObject):
                 # itself is unusable — mark it failed so the slot moves
                 # to the next proxy instead of reopening a browser on
                 # about:blank and retrying the same dead path forever.
-                if nav_timeout_count >= max_nav_retries and _search_proxy:
+                # R19 H1: mark the proxy failed whenever ALL 3 nav
+                # attempts fail with a proxy in use, regardless of the
+                # error mix — not only when all three were timeouts.
+                # A TargetClosedError/disconnect across 3 attempts
+                # leaves the proxy unmarked under the old condition,
+                # and the slot then retries the SAME proxy 3x, each
+                # time a new browser sitting on about:blank.
+                if _search_proxy:
                     self._mark_visit_proxy_failed(context)
+                    _nav_reason = (
+                        f'{max_nav_retries} consecutive navigation timeouts'
+                        if nav_timeout_count >= max_nav_retries
+                        else 'mixed navigation errors across all attempts'
+                    )
                     self.emit_log(
                         f'✗ {search_engine} did not load via proxy {_nav_proxy_label} — '
-                        f'{max_nav_retries} consecutive navigation timeouts. Check the proxy; '
+                        f'{_nav_reason}. Check the proxy; '
                         'marking it failed so the next visit uses another proxy.',
                         'ERROR',
                     )
@@ -6435,6 +6512,27 @@ class AutomationWorker(QObject):
             direct_results_ready = False
             reload_used = False
             if search_engine == 'Google' and await _google_block_state() == 'blocked':
+                # R19 H2: flag the failure (and rotate the proxy) so
+                # the caller never mislabels it "target not found".
+                self._search_open_failed = True
+                if _search_proxy:
+                    self._mark_visit_proxy_failed(context)
+                await page.close()
+                return None
+            # R19 H3 (early): catch a block/CAPTCHA interstitial —
+            # Google's "unusual traffic" page above all — right after
+            # the direct URL loads, before the results wait + homepage
+            # fallback burn up to ~270 s on it. Yahoo/Bing keep
+            # working through the same check; only a page that looks
+            # blocked is aborted.
+            if await _generic_block_state():
+                self.emit_log(
+                    f'{search_engine} is showing a block/CAPTCHA page — aborting visit, no retry. {await _page_state()}',
+                    'ERROR',
+                )
+                self._search_open_failed = True
+                if _search_proxy:
+                    self._mark_visit_proxy_failed(context)
                 await page.close()
                 return None
             if direct_search_url:
@@ -6458,13 +6556,24 @@ class AutomationWorker(QObject):
                     try:
                         await page.goto(engine_config['url'], wait_until='domcontentloaded', timeout=60000)
                     except (PlaywrightError, PlaywrightTimeoutError) as fallback_nav_error:
-                        if self._is_proxy_error(fallback_nav_error):
+                        # R19 H2: the homepage fallback died too — flag
+                        # it and rotate the proxy (not only on a proxy
+                        # error: any failed fallback nav means this
+                        # proxy + engine combination is not opening).
+                        self._search_open_failed = True
+                        if _search_proxy:
                             self._mark_visit_proxy_failed(context)
                         self.emit_log(f'Homepage fallback navigation failed: {fallback_nav_error} | {await _page_state()}', 'ERROR')
                         await page.close()
                         return None
                     await asyncio.sleep(random.uniform(2, 3))
                     if await _google_block_state() == 'blocked':
+                        # R19 H2: flag the failure (and rotate the
+                        # proxy) so the caller never mislabels it
+                        # "target not found".
+                        self._search_open_failed = True
+                        if _search_proxy:
+                            self._mark_visit_proxy_failed(context)
                         await page.close()
                         return None
                 # Handle consent popups first via the scoped ConsentManager
@@ -6490,14 +6599,26 @@ class AutomationWorker(QObject):
                     self.emit_log(f'No consent needed or error: {consent_error}', 'INFO')
             
                 # Wait for search box to appear - try multiple selectors with retries
-                # S2: a block/CAPTCHA page (Baidu, Yandex, Cloudflare) never
-                # shows a search box — abort with a clear log instead of
-                # burning the search-box retries + the one reload.
-                if search_engine != 'Google' and await _generic_block_state():
+                # S2: a block/CAPTCHA page (Google "unusual traffic",
+                # Baidu, Yandex, Cloudflare) never shows a search box —
+                # abort with a clear log instead of burning the
+                # search-box retries + the one reload.
+                # R19 H3: the generic block check now applies to Google
+                # too — its "unusual traffic" interstitial was
+                # explicitly skipped here, so it burned the search-box
+                # retries + the one reload (up to ~270 s) before failing
+                # unmarked. Yahoo/Bing behaviour is unchanged: they
+                # already took this path.
+                if await _generic_block_state():
                     self.emit_log(
                         f'{search_engine} is showing a block/CAPTCHA page — aborting visit, no retry. {await _page_state()}',
                         'ERROR',
                     )
+                    # R19 H2: flag the failure (and rotate the proxy)
+                    # so the caller never mislabels it "target not found".
+                    self._search_open_failed = True
+                    if _search_proxy:
+                        self._mark_visit_proxy_failed(context)
                     await page.close()
                     return None
 
@@ -6537,9 +6658,21 @@ class AutomationWorker(QObject):
                     # re-check the block state first and abort instead.
                     if reload_used:
                         self.emit_log('Reload already used once this visit — aborting, no further reload.', 'ERROR')
+                        # R19 H2: flag the failure (and rotate the
+                        # proxy) so the caller never mislabels it
+                        # "target not found".
+                        self._search_open_failed = True
+                        if _search_proxy:
+                            self._mark_visit_proxy_failed(context)
                         await page.close()
                         return None
                     if search_engine == 'Google' and await _google_block_state() == 'blocked':
+                        # R19 H2: flag the failure (and rotate the
+                        # proxy) so the caller never mislabels it
+                        # "target not found".
+                        self._search_open_failed = True
+                        if _search_proxy:
+                            self._mark_visit_proxy_failed(context)
                         await page.close()
                         return None
                     reload_used = True
@@ -6562,6 +6695,12 @@ class AutomationWorker(QObject):
                 
                     # If still not found, close and return None
                     if not search_selector:
+                        # R19 H2: flag the failure (and rotate the
+                        # proxy) so the caller never mislabels it
+                        # "target not found".
+                        self._search_open_failed = True
+                        if _search_proxy:
+                            self._mark_visit_proxy_failed(context)
                         await page.close()
                         return None
             
@@ -6635,6 +6774,13 @@ class AutomationWorker(QObject):
             if self._captcha_unsolved:
                 # H6: CAPTCHA still present — do NOT proceed as if solved.
                 self.emit_log('✗ CAPTCHA unsolved — aborting search visit', 'ERROR')
+                # R19 H2 (all-failure-exits form): flag the failure and
+                # rotate the proxy — a fresh proxy may not hit the
+                # CAPTCHA, and the caller must not mislabel this
+                # "target not found".
+                self._search_open_failed = True
+                if _search_proxy:
+                    self._mark_visit_proxy_failed(context)
                 await page.close()
                 return None
             if captcha_solved:
@@ -8081,6 +8227,10 @@ class AutomationWorker(QObject):
         # M5: specific Playwright exceptions for the page-close below.
         from playwright.async_api import Error as PlaywrightError, TimeoutError as PlaywrightTimeoutError
         try:
+            # R19 A: reset the per-slot last-error record; the except
+            # below stores the failure so the slot loop can tell a
+            # user-closed browser (TargetClosedError) from a real failure.
+            self._last_profile_error_by_slot[profile_num] = None
             # Rotate through selected engines; default to Chromium when
             # none selected. Computed up front so the High CPC branch
             # below uses the same rotated engine as normal mode.
@@ -8238,6 +8388,12 @@ class AutomationWorker(QObject):
                 
         except Exception as e:
             self.emit_log(f'Profile {profile_num} error: {e}', 'ERROR')
+            # R19 A: remember the swallowed error so the slot loop can
+            # tell a user-closed browser (TargetClosedError) from a real
+            # failure. Only proxy errors are re-raised; everything else
+            # returns False, so without this record the slot could never
+            # see a closed-target error at all.
+            self._last_profile_error_by_slot[profile_num] = e
             if self._is_proxy_error(e):
                 # Let the slot see the proxy error so it moves to the
                 # next proxy instead of retrying this dead one.
@@ -8254,6 +8410,10 @@ class AutomationWorker(QObject):
         # M5: specific Playwright exceptions for the page-close below.
         from playwright.async_api import Error as PlaywrightError, TimeoutError as PlaywrightTimeoutError
         try:
+            # R19 A: reset the per-slot last-error record (same pattern
+            # as execute_single_profile; this path has no callers
+            # today, but the record keeps it consistent).
+            self._last_profile_error_by_slot[browser_num] = None
             # Select random platform for this browser
             platform = random.choice(platforms)
             
@@ -8363,6 +8523,15 @@ class AutomationWorker(QObject):
                 # a boolean — the return type stays bool for callers.
                 success_count = sum(1 for r in results if r is True)
                 failed_tabs = [i + 1 for i, r in enumerate(results) if r is not True]
+                # R19 A: record a closed-target failure so a future
+                # caller can tell a user-closed browser from a crash
+                # (this path has no callers today — dead code — but the
+                # record keeps it consistent with single-profile mode).
+                if success_count == 0:
+                    for _r in results:
+                        if isinstance(_r, Exception) and _is_closed_target_error(_r):
+                            self._last_profile_error_by_slot[browser_num] = _r
+                            break
                 self.emit_log(f'[Browser {browser_num}] Completed: {success_count}/{num_tabs} tabs successful')
                 if failed_tabs:
                     self.emit_log(f'[Browser {browser_num}] Failed tabs: {failed_tabs}', 'WARNING')
@@ -8390,6 +8559,8 @@ class AutomationWorker(QObject):
                 
         except Exception as e:
             self.emit_log(f'✗ Browser {browser_num} error: {e}', 'ERROR')
+            # R19 A: remember the failure for the per-slot record.
+            self._last_profile_error_by_slot[browser_num] = e
             if self._is_proxy_error(e):
                 raise
             return False
@@ -8567,38 +8738,61 @@ class AutomationWorker(QObject):
                     retry_proxy   = None
                     proxy_retries = 0
                 else:
-                    consecutive_failures += 1
-                    # R8: a geolocation abort is deterministic for this
-                    # proxy — retrying the SAME proxy fails identically
-                    # forever (the 403 abort loop). Rotate instead.
-                    geo_failed = (
-                        current_proxy is not None
-                        and proxy_manager.proxy_enabled
-                        and self.browser_manager.pop_geo_failed(
-                            current_proxy.get('server', '')
-                        )
+                    # R19 A: a user-closed browser is NOT a failure.
+                    # The profile ended because the window was closed
+                    # by the user (TargetClosedError), not because the
+                    # proxy or the site failed. Reset the counter so
+                    # the backoff below is skipped, and relaunch at
+                    # once with a FRESH proxy. (A crash that closes
+                    # the context looks the same — relaunching
+                    # immediately is correct for both.)
+                    _last_err = self._last_profile_error_by_slot.get(browser_index)
+                    _user_closed = (
+                        _last_err is not None
+                        and _is_closed_target_error(_last_err)
                     )
-                    if geo_failed:
+                    if _user_closed:
                         self.emit_log(
-                            f'[Browser {browser_index}] ✗ Geolocation failed for this proxy — moving to next proxy',
-                            'WARNING'
+                            f'[Browser {browser_index}] 🖐 Browser closed by user — '
+                            f'reopening immediately to maintain {num_concurrent}/{num_concurrent}',
+                            'INFO',
                         )
+                        consecutive_failures = 0
                         retry_proxy   = None
                         proxy_retries = 0
-                    elif current_proxy and proxy_manager.proxy_enabled and proxy_retries < 3:
-                        self.emit_log(
-                            f'[Browser {browser_index}] ✗ Profile failed — retrying with same proxy',
-                            'WARNING'
-                        )
-                        retry_proxy    = current_proxy
-                        proxy_retries += 1
                     else:
-                        self.emit_log(
-                            f'[Browser {browser_index}] ✗ Profile failed — moving to next proxy',
-                            'WARNING'
+                        consecutive_failures += 1
+                        # R8: a geolocation abort is deterministic for this
+                        # proxy — retrying the SAME proxy fails identically
+                        # forever (the 403 abort loop). Rotate instead.
+                        geo_failed = (
+                            current_proxy is not None
+                            and proxy_manager.proxy_enabled
+                            and self.browser_manager.pop_geo_failed(
+                                current_proxy.get('server', '')
+                            )
                         )
-                        retry_proxy   = None
-                        proxy_retries = 0
+                        if geo_failed:
+                            self.emit_log(
+                                f'[Browser {browser_index}] ✗ Geolocation failed for this proxy — moving to next proxy',
+                                'WARNING'
+                            )
+                            retry_proxy   = None
+                            proxy_retries = 0
+                        elif current_proxy and proxy_manager.proxy_enabled and proxy_retries < 3:
+                            self.emit_log(
+                                f'[Browser {browser_index}] ✗ Profile failed — retrying with same proxy',
+                                'WARNING'
+                            )
+                            retry_proxy    = current_proxy
+                            proxy_retries += 1
+                        else:
+                            self.emit_log(
+                                f'[Browser {browser_index}] ✗ Profile failed — moving to next proxy',
+                                'WARNING'
+                            )
+                            retry_proxy   = None
+                            proxy_retries = 0
 
             except Exception as e:
                 self.emit_log(f'[Browser {browser_index}] ❌ Exception: {e}', 'ERROR')
@@ -8884,12 +9078,34 @@ class AutomationWorker(QObject):
                         self.emit_log(f'[Browser {concurrent_num}] Executing RPA script...')
                         success = await script_executor.execute_script(rpa_script, context)
                         
+                        # R19 A: the script executor records the last
+                        # error it swallowed (a user-closed browser
+                        # surfaces as TargetClosedError inside
+                        # execute_script, never as a return value).
+                        _script_err = getattr(script_executor, 'last_error', None)
+                        _script_closed_by_user = (
+                            _script_err is not None
+                            and _is_closed_target_error(_script_err)
+                        )
                         if script_executor.was_stopped:
                             # R3: a user stop is not a failure — do not
                             # touch consecutive_failures.
                             self.emit_log(f'[Browser {concurrent_num}] ■ RPA script stopped by user')
                         elif success:
                             self.emit_log(f'[Browser {concurrent_num}] ✓ RPA script completed successfully')
+                            consecutive_failures = 0
+                        elif _script_closed_by_user:
+                            # R19 A: the browser was closed by the user
+                            # mid-script — not a failure: relaunch at
+                            # once with a fresh proxy, no backoff. (A
+                            # crash that closes the context looks the
+                            # same — relaunching immediately is correct
+                            # for both.)
+                            self.emit_log(
+                                f'[Browser {concurrent_num}] 🖐 Browser closed by user — '
+                                f'reopening immediately to maintain {num_concurrent}/{num_concurrent}',
+                                'INFO',
+                            )
                             consecutive_failures = 0
                         else:
                             self.emit_log(f'[Browser {concurrent_num}] ✗ RPA script had errors', 'WARNING')
@@ -10016,6 +10232,20 @@ class AppGUI(QMainWindow):
                 background-color: #e5e7eb;
                 color: #9ca3af;
             }
+            QPushButton[go="true"] {
+                background-color: #15803d;
+                color: white;
+            }
+            QPushButton[go="true"]:hover {
+                background-color: #166534;
+            }
+            QPushButton[go="true"]:pressed {
+                background-color: #14532d;
+            }
+            QPushButton[go="true"]:disabled {
+                background-color: #e5e7eb;
+                color: #9ca3af;
+            }
             QPushButton[danger="true"] {
                 background-color: #dc2626;
                 color: white;
@@ -10247,7 +10477,7 @@ class AppGUI(QMainWindow):
                 color: #374151;
             }
             QLabel#statusPill[status="running"] {
-                background-color: #0f766e;
+                background-color: #15803d;
                 color: white;
             }
             QLabel#statusPill[status="stopped"] {
@@ -10260,6 +10490,13 @@ class AppGUI(QMainWindow):
             }
             QWidget#downloadRow {
                 border-bottom: 1px solid #f0f0f0;
+            }
+            QWidget#downloadRow:hover {
+                background-color: #f0fdfa;
+            }
+            QWidget#downloadRow[selected="true"] {
+                background-color: #ccfbf1;
+                border-left: 3px solid #0f766e;
             }
             QMessageBox {
                 background-color: #f7f8fa;
@@ -11938,7 +12175,9 @@ class AppGUI(QMainWindow):
         
         self.start_btn = QPushButton('▶️ Start Automation')
         self.start_btn.clicked.connect(self.start_automation)
-        self.start_btn.setProperty('primary', True)
+        # R19 F: Start gets its own 'go' green — the shared 'primary'
+        # token stays teal for the other five primary buttons.
+        self.start_btn.setProperty('go', True)
         self.start_btn.setFont(QFont('Segoe UI', 12, QFont.Bold))
         self.start_btn.setMinimumHeight(50)
         control_btn_layout.addWidget(self.start_btn)
