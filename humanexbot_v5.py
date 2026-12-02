@@ -175,7 +175,17 @@ ZOOM_LEVELS = (25, 50, 75, 90, 100)
 ENABLE_SMART_TILING_DEFAULT = True
 COMPACT_WINDOW_WIDTH_DEFAULT = 360
 COMPACT_WINDOW_HEIGHT_DEFAULT = 260
-WINDOW_SPACING_DEFAULT = 0
+# Grid View gaps: windows used to touch each other (spacing 0) and start
+# at x=0, y=0, so the grid looked like one long strip. A visible gap plus
+# an outer margin makes the tiled grid read as a neat rectangle.
+WINDOW_SPACING_DEFAULT = 10
+GRID_MARGIN_DEFAULT = 12
+# Fraction of the screen height the grid may occupy (top portion only);
+# the desktop stays visible below the grid, like the reference screenshot.
+GRID_AREA_HEIGHT_FRACTION = 0.58
+# Widest allowed window aspect (~16:10): a single worker (or a very wide
+# screen) must not stretch into a thin strip; the grid is centred instead.
+MAX_GRID_ASPECT = 1.6
 MIN_COMPACT_WINDOW_DIMENSION = 120
 
 SPONSORED_SELECTORS = [
@@ -3141,27 +3151,38 @@ class ProxyGeolocation:
     # Bounded with a TTL so entries expire and the cache cannot grow forever.
     CACHE_TTL_SECONDS = 3600  # 1 hour
     CACHE_MAX_ENTRIES = 500
+    # SHARED across ALL instances (class-level): one lookup per proxy host
+    # per hour, no matter how many profiles start at once. The old
+    # per-instance cache was created fresh inside every create_context
+    # call, so it never survived a single profile — N workers starting
+    # together fired N parallel ip-api.com requests, hit the free-tier
+    # rate limit, and the failures leaked the system timezone.
+    _shared_cache: Dict[str, Tuple[float, Dict[str, str]]] = {}
+    # In-flight lookups, keyed by host: concurrent profiles awaiting the
+    # same host share one request instead of firing duplicates.
+    _inflight: Dict[str, Any] = {}
 
     def __init__(self):
-        self.cache = {}
+        pass
 
     def _cache_get(self, key: str) -> Optional[Dict[str, str]]:
         """Return a cached location if present and not expired, else None."""
-        entry = self.cache.get(key)
+        entry = ProxyGeolocation._shared_cache.get(key)
         if entry is None:
             return None
         fetched_at, location_info = entry
         if time.time() - fetched_at > self.CACHE_TTL_SECONDS:
-            del self.cache[key]
+            del ProxyGeolocation._shared_cache[key]
             return None
         return location_info
 
     def _cache_put(self, key: str, location_info: Dict[str, str]) -> None:
         """Store a location, evicting the oldest entry when the cache is full."""
-        if len(self.cache) >= self.CACHE_MAX_ENTRIES:
-            oldest_key = min(self.cache, key=lambda k: self.cache[k][0])
-            del self.cache[oldest_key]
-        self.cache[key] = (time.time(), location_info)
+        cache = ProxyGeolocation._shared_cache
+        if len(cache) >= self.CACHE_MAX_ENTRIES:
+            oldest_key = min(cache, key=lambda k: cache[k][0])
+            del cache[oldest_key]
+        cache[key] = (time.time(), location_info)
     
     def extract_ip_from_proxy(self, proxy_config: Dict[str, str]) -> Optional[str]:
         """
@@ -3240,9 +3261,14 @@ class ProxyGeolocation:
         """
         Fetch geolocation for a proxy using real geolocation API.
         Returns a dictionary with location info like country, city, timezone.
-        
+
         Uses ip-api.com free API for accurate geolocation.
         Supports both IP addresses and hostnames (hostnames are resolved to IPs first).
+
+        The shared class-level cache and the in-flight table mean N workers
+        starting at once for the same proxy host make ONE lookup, not N.
+        A failed lookup is NEVER cached — a transient rate-limit failure
+        must not poison the cache for an hour.
         """
         try:
             host_or_ip = self.extract_ip_from_proxy(proxy_config)
@@ -3253,20 +3279,54 @@ class ProxyGeolocation:
                     'city': 'Unknown',
                     'timezone': None
                 }
-            
+
             # Resolve hostname to IP if needed
             ip = await self._resolve_hostname_to_ip(host_or_ip)
             if not ip:
                 # If DNS resolution fails, use hostname as-is and try API
-                # (API might resolve it, or we fall back to mock data)
+                # (API might resolve it, or we fall back to Unknown)
                 ip = host_or_ip
-            
-            # Check cache (use original host_or_ip as key to cache both hostname and IP results)
+
+            # Check the shared cache (use original host_or_ip as key to
+            # cache both hostname and IP results)
             cache_key = host_or_ip
             cached = self._cache_get(cache_key)
             if cached is not None:
                 return cached
-            
+
+            # Share an in-flight lookup for the same host instead of
+            # firing a duplicate request (rate-limit protection).
+            inflight = ProxyGeolocation._inflight.get(cache_key)
+            if inflight is not None:
+                return await inflight
+            task = asyncio.ensure_future(
+                self._fetch_location_with_retry(ip, cache_key)
+            )
+            ProxyGeolocation._inflight[cache_key] = task
+            try:
+                return await task
+            finally:
+                ProxyGeolocation._inflight.pop(cache_key, None)
+
+        except Exception as e:
+            logging.error(f'Proxy geolocation error: {e}')
+            return {
+                'ip': 'error',
+                'country': 'Unknown',
+                'countryCode': '',
+                'city': 'Unknown',
+                'timezone': None
+            }
+
+    async def _fetch_location_with_retry(self, ip: str, cache_key: str) -> Dict[str, str]:
+        """One geolocation lookup with a single retry on failure.
+
+        Returns the location on success (cached) or the Unknown fallback
+        on failure (NOT cached — a transient failure must not poison the
+        shared cache). Never raises.
+        """
+        last_error = None
+        for attempt in (1, 2):
             # Try to fetch real geolocation data from ip-api.com (using HTTPS)
             if aiohttp is not None:
                 try:
@@ -3285,37 +3345,31 @@ class ProxyGeolocation:
                                         'city': data.get('city', 'Unknown'),
                                         'timezone': data.get('timezone')
                                     }
-                                    # Cache the result
+                                    # Cache the successful result
                                     self._cache_put(cache_key, location_info)
                                     return location_info
+                            last_error = f'HTTP {response.status}'
                 except Exception as api_error:
-                    logging.warning(f'Failed to fetch real geolocation, using fallback: {api_error}')
+                    last_error = str(api_error)
+                    logging.warning(f'Failed to fetch real geolocation (attempt {attempt}/2): {api_error}')
+            if attempt == 1:
+                await asyncio.sleep(1)
 
-            # API failed or aiohttp unavailable: report Unknown. Do NOT
-            # guess a country from the IP (the old first-octet guess was
-            # labelled demo/mock data but FingerprintManager used it as
-            # real timezone/locale data).
-            location_info = {
-                'ip': ip,
-                'country': 'Unknown',
-                'countryCode': '',
-                'city': 'Unknown',
-                'timezone': None
-            }
-
-            # Cache the result
-            self._cache_put(cache_key, location_info)
-            return location_info
-
-        except Exception as e:
-            logging.error(f'Proxy geolocation error: {e}')
-            return {
-                'ip': 'error',
-                'country': 'Unknown',
-                'countryCode': '',
-                'city': 'Unknown',
-                'timezone': None
-            }
+        # API failed or aiohttp unavailable: report Unknown. Do NOT guess
+        # a country from the IP (the old first-octet guess was labelled
+        # demo/mock data but FingerprintManager used it as real
+        # timezone/locale data). NOT cached — the next profile retries.
+        logging.warning(
+            f'Geolocation lookup failed after 2 attempts ({last_error}); '
+            'returning Unknown (not cached)'
+        )
+        return {
+            'ip': ip,
+            'country': 'Unknown',
+            'countryCode': '',
+            'city': 'Unknown',
+            'timezone': None
+        }
 
 
 # ============================================================================
@@ -3447,6 +3501,86 @@ class AdDetectionManager:
 # BROWSER MANAGER
 # ============================================================================
 
+def _platform_from_user_agent(user_agent: str) -> Optional[Tuple[str, str]]:
+    """Return (navigator.platform, navigator.userAgentData.platform) for a UA.
+
+    Derived FROM the UA string actually used — never from the profile key:
+    a Windows UA on an android profile used to report 'Linux armv8l'
+    under a Windows UA, exactly the whoer.net 'Win10.0 / Linux Why?'
+    mismatch. Returns None when the UA carries no recognisable OS token.
+    """
+    ua = user_agent or ''
+    if 'Windows NT' in ua:
+        return 'Win32', 'Windows'
+    if 'Macintosh' in ua:
+        return 'MacIntel', 'macOS'
+    if 'Android' in ua:
+        return 'Linux armv8l', 'Android'
+    if 'Linux' in ua:
+        return 'Linux x86_64', 'Linux'
+    return None
+
+
+def _chrome_major_from_user_agent(user_agent: str) -> Optional[int]:
+    """Chrome major version from a UA string ('Chrome/158.0.0.0' -> 158)."""
+    match = re.search(r'Chrome/(\d+)', user_agent or '')
+    if match:
+        try:
+            return int(match.group(1))
+        except ValueError:
+            return None
+    return None
+
+
+# JS guard injected into every context (via add_init_script): the
+# --force-webrtc-ip-handling-policy launch flag alone is not enough with
+# HTTP proxies that do not relay UDP/STUN — Chromium can fall back to
+# host candidates and leak the machine's real IP (whoer.net leak). This
+# wraps RTCPeerConnection so gathering is relay-only and any host/srflx
+# candidate that slips through is swallowed before page code sees it.
+WEBRTC_GUARD_JS = """
+(function () {
+    var OrigPC = window.RTCPeerConnection || window.webkitRTCPeerConnection;
+    if (!OrigPC) { return; }
+    function isLeaky(candidate) {
+        if (!candidate || !candidate.candidate) { return false; }
+        return /(^|\\s)typ\\s+(host|srflx)(\\s|$)/.test(candidate.candidate);
+    }
+    function wrapPC(config) {
+        var cfg = Object.assign({}, config || {}, { iceTransportPolicy: 'relay' });
+        var pc = new OrigPC(cfg);
+        var handler = null;
+        try {
+            Object.defineProperty(pc, 'onicecandidate', {
+                configurable: true,
+                get: function () { return handler; },
+                set: function (fn) {
+                    handler = fn ? function (event) {
+                        if (event && event.candidate && isLeaky(event.candidate)) { return; }
+                        return fn.call(pc, event);
+                    } : null;
+                }
+            });
+        } catch (e) { /* property not configurable on this engine */ }
+        var origAddEventListener = pc.addEventListener.bind(pc);
+        pc.addEventListener = function (type, listener, options) {
+            if (type === 'icecandidate' && typeof listener === 'function') {
+                var wrapped = function (event) {
+                    if (event && event.candidate && isLeaky(event.candidate)) { return; }
+                    return listener.call(pc, event);
+                };
+                return origAddEventListener(type, wrapped, options);
+            }
+            return origAddEventListener(type, listener, options);
+        };
+        return pc;
+    }
+    wrapPC.prototype = OrigPC.prototype;
+    window.RTCPeerConnection = wrapPC;
+    if (window.webkitRTCPeerConnection) { window.webkitRTCPeerConnection = wrapPC; }
+})();
+"""
+
 class BrowserManager:
     """Manages Playwright browser instances using persistent contexts."""
     
@@ -3548,18 +3682,20 @@ class BrowserManager:
                         self.log_manager.log('✗ Proxy geolocation timed out after 10s — treating as proxy failure; profile aborted', 'ERROR')
                         return None
                     
-                    # Validate proxy_location has required keys
-                    if proxy_location and 'country' in proxy_location and 'ip' in proxy_location:
+                    # Validate proxy_location: a proxy run MUST have a
+                    # timezone. Without one the context omits timezone_id
+                    # and Playwright silently uses the SYSTEM timezone —
+                    # the whoer.net leak (Asia/Karachi on a US proxy).
+                    # Never proceed without it: abort the profile like a
+                    # proxy failure instead of leaking the system zone.
+                    if proxy_location and proxy_location.get('timezone'):
                         server = proxy_config.get('server', 'unknown')
                         self.log_manager.log(f'✓ Proxy selected: {server}')
                         self.log_manager.log(f'✓ Proxy Location: {proxy_location["country"]} ({proxy_location.get("countryCode", "?")}), IP: {proxy_location["ip"]}')
-                        # Log timezone if available
-                        if 'timezone' in proxy_location:
-                            self.log_manager.log(f'✓ Proxy Timezone: {proxy_location["timezone"]}')
+                        self.log_manager.log(f'✓ Proxy Timezone: {proxy_location["timezone"]}')
                     else:
-                        # Invalid proxy location data
-                        self.log_manager.log('⚠ Proxy location data incomplete, using without geo-matching', 'WARNING')
-                        proxy_location = None
+                        self.log_manager.log('✗ Proxy geolocation failed: no timezone for this proxy — profile aborted (system timezone would leak)', 'ERROR')
+                        return None
             
             # Generate fingerprint AFTER getting proxy location
             # Pass proxy_location so fingerprint matches proxy country
@@ -3582,8 +3718,51 @@ class BrowserManager:
                     f'⚠ Dropped {len(self.imported_useragents) - len(valid_imported_useragents)} invalid imported user agent(s) (empty/non-string)',
                     'WARNING',
                 )
-            if valid_imported_useragents:
-                user_agent = random.choice(valid_imported_useragents)
+            # W3/W4: an imported UA must agree with the profile it runs
+            # under AND with the launched browser's version. A Windows UA
+            # on an android profile (or a stale Chrome 157 UA on a
+            # Chromium 158 launch) shows up on whoer.net as a UA/OS or
+            # UA/browser mismatch — drop it with a warning instead of
+            # using it blindly. The profile UA is the reference: it is
+            # maintained to match the launched browser version.
+            expected_platform, _expected_ua_data = (
+                _platform_from_user_agent(profile.user_agent)
+                or ('Win32', 'Windows')
+            )
+            expected_chrome_major = _chrome_major_from_user_agent(profile.user_agent)
+            consistent_imported_useragents = []
+            dropped_platform = 0
+            dropped_version = 0
+            for ua in valid_imported_useragents:
+                ua_platform = _platform_from_user_agent(ua)
+                if ua_platform is not None and ua_platform[0] != expected_platform:
+                    dropped_platform += 1
+                    continue
+                ua_major = _chrome_major_from_user_agent(ua)
+                if (
+                    ua_major is not None
+                    and expected_chrome_major is not None
+                    and ua_major != expected_chrome_major
+                ):
+                    dropped_version += 1
+                    continue
+                consistent_imported_useragents.append(ua)
+            if dropped_platform:
+                self.log_manager.log(
+                    f'⚠ Dropped {dropped_platform} imported user agent(s) '
+                    f'whose OS does not match this {profile.key} profile '
+                    '(would show as a UA/OS mismatch)',
+                    'WARNING',
+                )
+            if dropped_version:
+                self.log_manager.log(
+                    f'⚠ Dropped {dropped_version} imported user agent(s) '
+                    f'whose Chrome version does not match the launched '
+                    f'browser (Chrome {expected_chrome_major})',
+                    'WARNING',
+                )
+            if consistent_imported_useragents:
+                user_agent = random.choice(consistent_imported_useragents)
                 self.log_manager.log(f'✓ Using imported user agent')
             else:
                 # The profile UA matches the launched browser (desktop
@@ -3626,13 +3805,18 @@ class BrowserManager:
             
             viewport_width = None
             viewport_height = None
-            if window_bounds and profile.key == 'desktop':
+            # Grid bounds apply to every profile (desktop, android,
+            # tablet): the window itself must be small and positioned,
+            # whichever device the profile emulates. The post-launch
+            # CDP grid step already sets the viewport to these bounds
+            # for all profiles, so the launch viewport must agree.
+            if window_bounds:
                 try:
                     raw_width = int(window_bounds.get('width', 0))
                     raw_height = int(window_bounds.get('height', 0))
                     if raw_width > 0 and raw_height > 0:
-                        viewport_width = max(320, raw_width)
-                        viewport_height = max(240, raw_height)
+                        viewport_width = max(MIN_COMPACT_WINDOW_DIMENSION, raw_width)
+                        viewport_height = max(MIN_COMPACT_WINDOW_DIMENSION, raw_height)
                 except (TypeError, ValueError):
                     viewport_width = None
                     viewport_height = None
@@ -3698,7 +3882,7 @@ class BrowserManager:
                     'has_touch': profile.has_touch,
                     'device_scale_factor': profile.device_scale_factor,
                 })
-                if window_bounds and viewport_width and viewport_height and profile.key == 'desktop':
+                if window_bounds and viewport_width and viewport_height:
                     window_x = max(0, int(window_bounds.get('x', 0)))
                     window_y = max(0, int(window_bounds.get('y', 0)))
                     context_options['args'].extend([
@@ -3786,12 +3970,25 @@ class BrowserManager:
                 raise
             
             # Inject navigator properties via init script
-            # navigator.platform must agree with the fingerprint: the
-            # OS derives it from the real machine (Win32), so an Android
-            # profile would otherwise report a desktop platform under a
-            # mobile UA (whoer.net OS mismatch).
-            _platform_js = 'Win32' if profile.key == 'desktop' else 'Linux armv8l'
-            await context.add_init_script(f"""
+            # navigator.platform must agree with the UA ACTUALLY used:
+            # deriving it from the profile key reported 'Linux armv8l'
+            # under a Windows UA — the whoer.net 'Win10.0 / Linux Why?'
+            # mismatch. navigator.userAgentData.platform is overridden
+            # too (Chromium otherwise reports the real OS, disagreeing
+            # with an android/tablet profile UA in the other direction).
+            # The WebRTC guard runs first: the launch flag alone cannot
+            # stop host-candidate leaks through an HTTP proxy that does
+            # not relay UDP/STUN.
+            _platform_pair = _platform_from_user_agent(user_agent)
+            if _platform_pair is None:
+                _platform_pair = (
+                    ('Win32', 'Windows') if profile.key == 'desktop'
+                    else ('Linux armv8l', 'Android')
+                )
+            _platform_js, _ua_data_platform_js = _platform_pair
+            await context.add_init_script(
+                WEBRTC_GUARD_JS
+                + f"""
                 Object.defineProperty(navigator, 'hardwareConcurrency', {{
                     get: () => {fingerprint['hardware_concurrency']}
                 }});
@@ -3801,7 +3998,30 @@ class BrowserManager:
                 Object.defineProperty(navigator, 'platform', {{
                     get: () => '{_platform_js}'
                 }});
+                try {{
+                    if (navigator.userAgentData) {{
+                        Object.defineProperty(navigator.userAgentData, 'platform', {{
+                            get: () => '{_ua_data_platform_js}'
+                        }});
+                        var _origGetHighEntropyValues = navigator.userAgentData.getHighEntropyValues.bind(navigator.userAgentData);
+                        navigator.userAgentData.getHighEntropyValues = function (hints) {{
+                            return _origGetHighEntropyValues(hints).then(function (data) {{
+                                if (hints && hints.indexOf('platform') !== -1) {{
+                                    data.platform = '{_ua_data_platform_js}';
+                                }}
+                                return data;
+                            }});
+                        }};
+                    }}
+                }} catch (e) {{ /* userAgentData not available on this engine */ }}
             """)
+            self.log_manager.log(
+                f'Platform override (from UA): navigator.platform={_platform_js}, '
+                f'userAgentData.platform={_ua_data_platform_js}'
+            )
+            self.log_manager.log(
+                '✓ WebRTC JS guard injected (relay-only ICE, host/srflx candidates blocked)'
+            )
             
             # Store proxy location for later use (e.g., displaying in browser)
             context._proxy_location = proxy_location
@@ -4327,54 +4547,74 @@ class AutomationWorker(QObject):
                 return width, height
         return 1920, 1080
 
-    def _calculate_grid_layout(self, worker_count: int) -> Tuple[int, int]:
-        """Calculate compact tiling columns/rows from top-left packing.
+    def _get_grid_margin(self) -> int:
+        """Resolve the outer margin (px) between the grid and screen edges."""
+        raw_margin = self.config.get('grid_margin', GRID_MARGIN_DEFAULT)
+        try:
+            margin = int(raw_margin)
+        except (TypeError, ValueError):
+            margin = GRID_MARGIN_DEFAULT
+        return max(0, margin)
 
-        Columns are derived from available screen width only; rows are
-        capped to the visible screen height (L1) so worker windows are
-        never placed off-screen. When the worker count exceeds grid
-        capacity, extra windows share the last visible row.
+    def _calculate_grid_layout(self, worker_count: int) -> Tuple[int, int, int, int]:
+        """Calculate a balanced 2D grid that fits the top of the screen.
+
+        Columns/rows are balanced (cols = ceil(sqrt(N))) so ~10 workers
+        form a neat rectangle (4 cols x 3 rows) instead of one long row.
+        Window size is computed FROM the target area — the top
+        GRID_AREA_HEIGHT_FRACTION of the screen, inset by the outer margin
+        — so the desktop stays visible below the grid. Windows never
+        overlap: at high worker counts they shrink instead of sharing
+        rows. Returns (cols, rows, window_width, window_height).
         """
         count = max(1, worker_count)
         screen_width, screen_height = self._get_screen_dimensions()
-        window_width, window_height = self._get_compact_window_dimensions()
         spacing = self._get_window_spacing()
-        horizontal_stride = max(1, window_width + spacing)
-        if horizontal_stride > screen_width:
-            self.emit_log(
-                'Compact tiling width exceeds screen width; using a single column layout.',
-                'DEBUG',
-            )
-        cols = max(1, screen_width // horizontal_stride)
-        vertical_stride = max(1, window_height + spacing)
-        max_rows = max(1, screen_height // vertical_stride)
-        rows = min(max(1, math.ceil(count / cols)), max_rows)
-        if count > cols * max_rows:
-            self.emit_log(
-                f'Grid capacity is {cols * max_rows} visible windows for '
-                f'{count} workers; extra windows share the last row.',
-                'WARNING',
-            )
-        return cols, rows
+        margin = self._get_grid_margin()
+        # Balanced near-square grid (like the RevBid reference).
+        cols = max(1, math.ceil(math.sqrt(count)))
+        rows = max(1, math.ceil(count / cols))
+        # Target area: top portion of the screen, inset by the margin.
+        area_width = max(1, screen_width - 2 * margin)
+        area_height = max(1, int(screen_height * GRID_AREA_HEIGHT_FRACTION))
+        cell_width = (area_width - (cols - 1) * spacing) / cols
+        cell_height = (area_height - (rows - 1) * spacing) / rows
+        # Keep a readable ~16:10 aspect: a single worker (or a very wide
+        # screen) must not stretch into a thin strip — the grid is centred
+        # horizontally instead (see _get_window_bounds_for_worker).
+        if cell_width > MAX_GRID_ASPECT * cell_height:
+            cell_width = MAX_GRID_ASPECT * cell_height
+        if cell_height > MAX_GRID_ASPECT * cell_width:
+            cell_height = MAX_GRID_ASPECT * cell_width
+        width = int(max(MIN_COMPACT_WINDOW_DIMENSION, min(cell_width, area_width)))
+        height = int(max(MIN_COMPACT_WINDOW_DIMENSION, min(cell_height, area_height)))
+        return cols, rows, width, height
 
     def _get_window_bounds_for_worker(self, worker_index: int, worker_count: int) -> Dict[str, int]:
-        """Get compact window bounds for a worker slot in top-left tile order."""
+        """Get window bounds for a worker slot in a balanced, centred grid.
+
+        Slots fill row by row, top-left to bottom-right, inside the
+        margin-inset top portion of the screen. The grid is centred
+        horizontally when the windows are narrower than the area.
+        """
         count = max(1, worker_count)
-        cols, rows = self._calculate_grid_layout(count)
-        window_width, window_height = self._get_compact_window_dimensions()
+        cols, rows, window_width, window_height = self._calculate_grid_layout(count)
         spacing = self._get_window_spacing()
+        margin = self._get_grid_margin()
+        screen_width, _screen_height = self._get_screen_dimensions()
         try:
             safe_worker_index = max(1, int(worker_index))
         except (TypeError, ValueError):
             safe_worker_index = 1
         slot_index = safe_worker_index - 1
-        # L1: clamp the row to the capped grid so windows are never placed
-        # below the visible screen height (extra workers share the last row).
-        row = min(slot_index // cols, max(0, rows - 1))
+        row = slot_index // cols
         col = slot_index % cols
-        x = col * (window_width + spacing)
-        _, screen_height = self._get_screen_dimensions()
-        y = min(row * (window_height + spacing), max(0, screen_height - window_height))
+        # Centre the grid horizontally inside the margin-inset area.
+        grid_width = cols * window_width + (cols - 1) * spacing
+        area_width = max(1, screen_width - 2 * margin)
+        x_offset = margin + max(0, (area_width - grid_width) // 2)
+        x = x_offset + col * (window_width + spacing)
+        y = margin + row * (window_height + spacing)
         return {
             'x': x,
             'y': y,
@@ -4407,11 +4647,11 @@ class AutomationWorker(QObject):
         worker_count: Optional[int] = None,
         context_name: str = '',
     ):
-        """Resize and position browser window using top-left compact smart tiling.
+        """Resize and position browser window using the balanced grid.
 
         Uses the first existing page when present; creates one page only when
-        the context has no pages yet. Rows are capped to the visible screen
-        height (L1); extra workers share the last visible row.
+        the context has no pages yet. Windows never overlap — at high worker
+        counts they shrink to fit the top portion of the screen.
         """
         if not context or not self._is_smart_tiling_enabled():
             return
@@ -10764,6 +11004,7 @@ class AppGUI(QMainWindow):
                 'compact_window_width': COMPACT_WINDOW_WIDTH_DEFAULT,
                 'compact_window_height': COMPACT_WINDOW_HEIGHT_DEFAULT,
                 'window_spacing': WINDOW_SPACING_DEFAULT,
+                'grid_margin': GRID_MARGIN_DEFAULT,
                 'auto_zoom': AUTO_ZOOM_DEFAULT,
                 'proxy_enabled': self.proxy_enabled_check.isChecked(),
                 'proxy_type': self.proxy_type_combo.currentText(),
