@@ -376,7 +376,8 @@ SEARCH_ENGINES = {
             '.searchCenterMiddle',         # Desktop search center
             '#main',                       # Mobile main content
             '.results',                    # Generic results container
-            '[role="main"]',               # Main content by aria role
+            # S3: '[role="main"]' was dropped — it matches the whole
+            # results page, not just result links.
             '.compArticleList'             # Mobile article list
         ],
         'result_links_selector': '#web a[href], .searchCenterMiddle a[href], #main a[href], .results a[href]'
@@ -2090,16 +2091,58 @@ class ScriptExecutor:
     MAX_WHILE_TIMEOUT_MS = 600000
     MAX_NESTING_DEPTH = 10
 
-    def __init__(self, log_manager: LogManager, consent_manager: Optional['ConsentManager'] = None):
+    def __init__(self, log_manager: LogManager, consent_manager: Optional['ConsentManager'] = None,
+                 should_stop=None, proxy_error_handler=None):
         self.log_manager = log_manager
         self.current_page = None
         self.consent_manager = consent_manager
         self.context = None
+        # Stop support (R3): a callable returning True when the user
+        # asked to stop the run — the same pattern time_based_browsing
+        # uses (should_stop=lambda: not self.running). None = never stop.
+        self.should_stop = should_stop
+        # Proxy-error callback (R2): called as handler(context) when a
+        # navigate step dies on a proxy error, so the worker can mark
+        # that proxy failed instead of retrying it. None = log only.
+        self.proxy_error_handler = proxy_error_handler
+        # Failed-step counter (R4): incremented by _step_error for every
+        # step that logs an ERROR; execute_script returns False when it
+        # is non-zero so the slot counts the run as a failure.
+        self.failed_step_count = 0
+        # Set when the script was stopped by the user (R3): the caller
+        # checks this so a stop is not counted as a failure.
+        self.was_stopped = False
         # Element / index of the current forLoopElements iteration, or
         # None / -1 outside such a loop. A click/input step with no
         # selector acts on loop_element while it is set.
         self.loop_element = None
         self.loop_index = -1
+
+    def _step_error(self, idx: int, message: str) -> None:
+        """Log a step failure at ERROR and count it for the script result.
+
+        Every step failure in _execute_steps goes through here so
+        execute_script can return False when any step failed (R4).
+        """
+        self.failed_step_count += 1
+        self.log_manager.log(f'✗ Step {idx + 1}: {message}', 'ERROR')
+
+    def _check_stop(self) -> bool:
+        """True when the user asked to stop the run (R3)."""
+        try:
+            return bool(self.should_stop is not None and self.should_stop())
+        except Exception:
+            return False
+
+    @staticmethod
+    def _is_proxy_error_text(error: Exception) -> bool:
+        """True when an exception is a proxy/connection failure.
+
+        Same rule as AutomationWorker._is_proxy_error: a proxy failure
+        must abort the step at once instead of being retried.
+        """
+        text = str(error).lower()
+        return 'proxy' in text or 'net::err' in text
 
     @staticmethod
     def _step_field(step: Dict[str, Any], key: str, default: Any = None) -> Any:
@@ -2141,6 +2184,7 @@ class ScriptExecutor:
         if nested is None:
             return []
         if not isinstance(nested, list):
+            self.failed_step_count += 1
             self.log_manager.log(
                 f"✗ Step '{step.get('type')}': '{key}' must be a list — "
                 'nested steps skipped',
@@ -2284,29 +2328,51 @@ class ScriptExecutor:
             return False
     
     async def execute_script(self, script: Dict[str, Any], context: BrowserContext):
-        """Execute a full RPA script with enhanced error handling and logging."""
+        """Execute a full RPA script with enhanced error handling and logging.
+
+        Returns True only when the script ran to the end with zero failed
+        steps. Returns False when any step failed (R4) so the caller
+        counts the run as a failure instead of resetting its backoff.
+        A user stop is not a failure: it sets was_stopped and returns
+        False, and the caller must check was_stopped first.
+        """
         try:
             self.context = context
+            self.failed_step_count = 0
+            self.was_stopped = False
             steps = script.get('steps', [])
 
             # Execute steps with loop control. _execute_steps returns a
             # control signal: None (ran to the end), 'break' (a break
             # step with no enclosing loop — remaining steps are skipped),
-            # or 'quit' (quitBrowser ended the run from inside a loop/if).
+            # 'quit' (quitBrowser ended the run from inside a loop/if),
+            # or 'stop' (the user pressed Stop — abort cleanly, R3).
             signal = await self._execute_steps(steps, 0, len(steps))
             if signal == 'break':
                 self.log_manager.log(
                     "⚠ 'break' outside any loop — remaining steps skipped",
                     'WARNING',
                 )
-            
+            if signal == 'stop':
+                self.was_stopped = True
+                self.log_manager.log('■ RPA script stopped by user')
+                return False
+
+            if self.failed_step_count > 0:
+                self.log_manager.log(
+                    f'Script execution completed with '
+                    f'{self.failed_step_count} failed step(s)',
+                    'ERROR',
+                )
+                return False
+
             self.log_manager.log('Script execution completed')
             return True
-            
+
         except Exception as e:
             self.log_manager.log(f'Script execution error: {e}', 'ERROR')
             return False
-    
+
     async def _execute_steps(self, steps: List[Dict[str, Any]], start_idx: int, end_idx: int, _depth: int = 0):
         """Execute a range of steps, recursing into nested step lists.
 
@@ -2320,6 +2386,7 @@ class ScriptExecutor:
         logged and execution continues with the next step, as before.
         """
         if _depth > self.MAX_NESTING_DEPTH:
+            self.failed_step_count += 1
             self.log_manager.log(
                 f'✗ Nested steps too deep (>{self.MAX_NESTING_DEPTH}) — '
                 'refusing to execute deeper levels',
@@ -2332,6 +2399,12 @@ class ScriptExecutor:
             step = steps[idx]
             step_type = step.get('type')
             self.log_manager.log(f'▶ Starting step {idx + 1}/{len(steps)}: {step_type}')
+            # R3: Stop must interrupt a running script — check before
+            # every step, not just between browsers.
+            if self._check_stop():
+                self.was_stopped = True
+                self.log_manager.log('■ RPA script stopped by user', 'INFO')
+                return 'stop'
             
             try:
                 if step_type == 'newPage':
@@ -2340,9 +2413,17 @@ class ScriptExecutor:
                     try:
                         # Check if context has existing pages
                         if not self.current_page and self.context.pages:
-                            # For first page in persistent context, use existing page
-                            self.current_page = self.context.pages[0]
-                            self.log_manager.log(f'✓ Step {idx + 1}: Using existing page')
+                            # R7: in a persistent context the first page
+                            # may be a leftover (not blank / already
+                            # closed). Reuse it only when it is alive and
+                            # blank; otherwise open a fresh page.
+                            existing = self.context.pages[0]
+                            if not existing.is_closed() and (existing.url or '') in ('about:blank', ''):
+                                self.current_page = existing
+                                self.log_manager.log(f'✓ Step {idx + 1}: Using existing page')
+                            else:
+                                self.current_page = await self.context.new_page()
+                                self.log_manager.log(f'✓ Step {idx + 1}: New page/tab opened successfully')
                         else:
                             # Create a new page/tab
                             self.current_page = await self.context.new_page()
@@ -2355,35 +2436,71 @@ class ScriptExecutor:
                             except Exception as e:
                                 self.log_manager.log(f'Consent handler error: {e}', 'WARNING')
                     except Exception as e:
-                        self.log_manager.log(f'✗ Step {idx + 1}: Failed to create new page: {e}', 'ERROR')
+                        self._step_error(idx, f'Failed to create new page: {e}')
                 
                 elif step_type == 'navigate':
                     url = step.get('url', '')
                     timeout = step.get('timeout', 30000)
                     if self.current_page:
-                        await self.current_page.goto(url, wait_until='domcontentloaded', timeout=timeout)
-                        self.log_manager.log(f'✓ Step {idx + 1}: Navigated to {url}')
-                        
-                        # Handle consent popups after navigation if consent manager is available
-                        if self.consent_manager:
-                            try:
-                                # New page state: previously handled popups
-                                # no longer apply.
-                                self.consent_manager.reset_handled_popups()
-                                await self.consent_manager.handle_consents(self.current_page)
-                            except Exception as e:
-                                self.log_manager.log(f'Consent handler error: {e}', 'WARNING')
+                        # R2: verify the landing — a 4xx/5xx, browser
+                        # error page, or proxy error page must never be
+                        # logged as a successful navigation.
+                        try:
+                            response = await self.current_page.goto(url, wait_until='domcontentloaded', timeout=timeout)
+                        except Exception as nav_error:
+                            if self._is_proxy_error_text(nav_error):
+                                if self.proxy_error_handler is not None and self.context is not None:
+                                    try:
+                                        self.proxy_error_handler(self.context)
+                                    except Exception:
+                                        pass
+                                self._step_error(idx, f'Navigation failed: proxy error reaching {url} ({nav_error})')
+                            else:
+                                self._step_error(idx, f'Navigation failed: {nav_error}')
+                        else:
+                            status = response.status if response is not None else None
+                            landed_url = self.current_page.url or ''
+                            if status is not None and status >= 400:
+                                self._step_error(idx, f'Navigation failed: {url} returned HTTP {status}')
+                            elif landed_url.startswith('chrome-error://'):
+                                if self.proxy_error_handler is not None and self.context is not None:
+                                    try:
+                                        self.proxy_error_handler(self.context)
+                                    except Exception:
+                                        pass
+                                self._step_error(idx, f'Navigation failed: browser error page for {url}')
+                            else:
+                                self.log_manager.log(f'✓ Step {idx + 1}: Navigated to {url}')
+
+                                # Handle consent popups after navigation if consent manager is available
+                                if self.consent_manager:
+                                    try:
+                                        # New page state: previously handled popups
+                                        # no longer apply.
+                                        self.consent_manager.reset_handled_popups()
+                                        await self.consent_manager.handle_consents(self.current_page)
+                                    except Exception as e:
+                                        self.log_manager.log(f'Consent handler error: {e}', 'WARNING')
                     else:
-                        self.log_manager.log(f'✗ Step {idx + 1}: No page available', 'ERROR')
-                
+                        self._step_error(idx, 'No page available')
                 elif step_type == 'wait':
-                    # Support randomized wait ranges
+                    # Support randomized wait ranges. The sleep is
+                    # interruptible (R3): Stop during a long wait ends
+                    # the script instead of sleeping to the end.
                     duration = step.get('duration', 1000)
                     min_duration = step.get('min_duration', duration)
                     max_duration = step.get('max_duration', duration)
-                    
+
                     actual_duration = random.uniform(min_duration, max_duration) / 1000
-                    await asyncio.sleep(actual_duration)
+                    waited = 0.0
+                    while waited < actual_duration:
+                        if self._check_stop():
+                            self.was_stopped = True
+                            self.log_manager.log(f'■ Step {idx + 1}: Wait interrupted by stop', 'INFO')
+                            return 'stop'
+                        chunk = min(0.25, actual_duration - waited)
+                        await asyncio.sleep(chunk)
+                        waited += chunk
                     self.log_manager.log(f'✓ Step {idx + 1}: Waited {actual_duration:.2f}s')
                 
                 elif step_type == 'scroll':
@@ -2394,18 +2511,24 @@ class ScriptExecutor:
                         min_speed = step.get('min_speed', 100)
                         max_speed = step.get('max_speed', 500)
                         
-                        # Human-like scroll with natural behavior
-                        await HumanBehavior.scroll_page(
-                            self.current_page, 
-                            depth, 
-                            position, 
+                        # Human-like scroll with natural behavior. The
+                        # return value is the truth: scroll_page returns
+                        # False on a closed page (R5) — never log a
+                        # success for a scroll that did not happen.
+                        scrolled = await HumanBehavior.scroll_page(
+                            self.current_page,
+                            depth,
+                            position,
                             scroll_type=scroll_type,
                             min_speed=min_speed,
                             max_speed=max_speed
                         )
-                        self.log_manager.log(f'✓ Step {idx + 1}: Scrolled to depth {depth}% from {position} ({scroll_type} type)')
+                        if scrolled:
+                            self.log_manager.log(f'✓ Step {idx + 1}: Scrolled to depth {depth}% from {position} ({scroll_type} type)')
+                        else:
+                            self._step_error(idx, f'Scroll skipped — page closed or unavailable (depth {depth}%)')
                     else:
-                        self.log_manager.log(f'✗ Step {idx + 1}: No page available', 'ERROR')
+                        self._step_error(idx, 'No page available')
                 
                 elif step_type == 'click':
                     selector = step.get('selector', '')
@@ -2418,7 +2541,7 @@ class ScriptExecutor:
                             await self.loop_element.click(timeout=10000)
                             self.log_manager.log(f'✓ Step {idx + 1}: Clicked loop element #{self.loop_index + 1}')
                         except Exception as e:
-                            self.log_manager.log(f'✗ Step {idx + 1}: Click failed on loop element #{self.loop_index + 1}: {e}', 'ERROR')
+                            self._step_error(idx, f'Click failed on loop element #{self.loop_index + 1}: {e}')
                     elif self.current_page and selector:
                         # Click with confidence scoring
                         try:
@@ -2436,13 +2559,13 @@ class ScriptExecutor:
                                 if clicked:
                                     self.log_manager.log(f'✓ Step {idx + 1}: Clicked {selector} (confidence: {confidence})')
                                 else:
-                                    self.log_manager.log(f'✗ Step {idx + 1}: Click failed on {selector} (timeout, covered or stale element)', 'ERROR')
+                                    self._step_error(idx, f'Click failed on {selector} (timeout, covered or stale element)')
                             else:
-                                self.log_manager.log(f'✗ Step {idx + 1}: Element not visible: {selector}', 'ERROR')
+                                self._step_error(idx, f'Element not visible: {selector}')
                         except Exception as e:
-                            self.log_manager.log(f'✗ Step {idx + 1}: Click failed on {selector}: {e}', 'ERROR')
+                            self._step_error(idx, f'Click failed on {selector}: {e}')
                     else:
-                        self.log_manager.log(f'✗ Step {idx + 1}: No page or selector', 'ERROR')
+                        self._step_error(idx, 'No page or selector')
                 
                 elif step_type == 'input':
                     selector = step.get('selector', '')
@@ -2454,25 +2577,58 @@ class ScriptExecutor:
                         # fills the current matched element.
                         try:
                             await self.loop_element.fill(text)
-                            self.log_manager.log(f'✓ Step {idx + 1}: Typed text into loop element #{self.loop_index + 1}')
+                            # R1: verify the value landed in the loop
+                            # element, same as the page path above.
+                            try:
+                                loop_typed = await self.loop_element.input_value()
+                            except Exception:
+                                loop_typed = None
+                            if loop_typed is None or loop_typed != text:
+                                try:
+                                    await self.loop_element.fill(text)
+                                    loop_typed = await self.loop_element.input_value()
+                                except Exception:
+                                    loop_typed = None
+                            if loop_typed is None or loop_typed != text:
+                                self._step_error(idx, f'Input verification failed on loop element #{self.loop_index + 1}: typed value {loop_typed!r} != {text!r} after retype')
+                            else:
+                                self.log_manager.log(f'✓ Step {idx + 1}: Typed text into loop element #{self.loop_index + 1}')
                         except Exception as e:
-                            self.log_manager.log(f'✗ Step {idx + 1}: Input failed on loop element #{self.loop_index + 1}: {e}', 'ERROR')
+                            self._step_error(idx, f'Input failed on loop element #{self.loop_index + 1}: {e}')
                     elif self.current_page and selector:
                         try:
                             await self.current_page.wait_for_selector(selector, timeout=5000)
                             
                             # Clear existing text
                             await self.current_page.fill(selector, '')
-                            
+
                             # Type with human-like delay
                             for char in text:
                                 await self.current_page.type(selector, char, delay=random.uniform(typing_delay * 0.8, typing_delay * 1.2))
-                            
-                            self.log_manager.log(f'✓ Step {idx + 1}: Typed text into {selector}')
+
+                            # R1: verify the typed value actually landed —
+                            # a swallowed / mistyped value must never be
+                            # logged as "✓ Typed". Retype once, then ERROR.
+                            try:
+                                typed_value = await self.current_page.input_value(selector)
+                            except Exception:
+                                typed_value = None
+                            if typed_value is None or typed_value != text:
+                                try:
+                                    await self.current_page.fill(selector, '')
+                                    for char in text:
+                                        await self.current_page.type(selector, char, delay=random.uniform(typing_delay * 0.8, typing_delay * 1.2))
+                                    typed_value = await self.current_page.input_value(selector)
+                                except Exception:
+                                    typed_value = None
+                            if typed_value is None or typed_value != text:
+                                self._step_error(idx, f'Input verification failed on {selector}: typed value {typed_value!r} != {text!r} after retype')
+                            else:
+                                self.log_manager.log(f'✓ Step {idx + 1}: Typed text into {selector}')
                         except Exception as e:
-                            self.log_manager.log(f'✗ Step {idx + 1}: Input failed on {selector}: {e}', 'ERROR')
+                            self._step_error(idx, f'Input failed on {selector}: {e}')
                     else:
-                        self.log_manager.log(f'✗ Step {idx + 1}: No page or selector', 'ERROR')
+                        self._step_error(idx, 'No page or selector')
                 
                 elif step_type == 'closePage':
                     if self.current_page:
@@ -2480,7 +2636,7 @@ class ScriptExecutor:
                         self.current_page = None
                         self.log_manager.log(f'✓ Step {idx + 1}: Page closed')
                     else:
-                        self.log_manager.log(f'✗ Step {idx + 1}: No page to close', 'ERROR')
+                        self._step_error(idx, 'No page to close')
                 
                 elif step_type == 'refresh':
                     # Refresh Webpage
@@ -2496,7 +2652,7 @@ class ScriptExecutor:
                             except Exception as e:
                                 self.log_manager.log(f'Consent handler error: {e}', 'WARNING')
                     else:
-                        self.log_manager.log(f'✗ Step {idx + 1}: No page available', 'ERROR')
+                        self._step_error(idx, 'No page available')
                 
                 elif step_type == 'closeTab':
                     # Close Tab (same as closePage)
@@ -2505,7 +2661,7 @@ class ScriptExecutor:
                         self.current_page = None
                         self.log_manager.log(f'✓ Step {idx + 1}: Tab closed')
                     else:
-                        self.log_manager.log(f'✗ Step {idx + 1}: No tab to close', 'ERROR')
+                        self._step_error(idx, 'No tab to close')
                 
                 elif step_type == 'quitBrowser':
                     # Quit Browser - close all pages in context
@@ -2516,9 +2672,9 @@ class ScriptExecutor:
                             self.log_manager.log(f'✓ Step {idx + 1}: Browser quit')
                             return 'quit'  # End the whole run, even from inside a loop/if
                         except Exception as e:
-                            self.log_manager.log(f'✗ Step {idx + 1}: Failed to quit browser: {e}', 'ERROR')
+                            self._step_error(idx, f'Failed to quit browser: {e}')
                     else:
-                        self.log_manager.log(f'✗ Step {idx + 1}: No browser context', 'ERROR')
+                        self._step_error(idx, 'No browser context')
                 
                 elif step_type == 'if':
                     # Conditional: run then_steps when the condition holds,
@@ -2535,7 +2691,7 @@ class ScriptExecutor:
                     signal = await self._execute_steps(
                         branch, 0, len(branch), _depth=_depth + 1
                     )
-                    if signal in ('break', 'quit'):
+                    if signal in ('break', 'quit', 'stop'):
                         return signal
 
                 elif step_type == 'forLoopElements':
@@ -2546,15 +2702,9 @@ class ScriptExecutor:
                     selector = self._step_field(step, 'selector', '')
                     nested = self._nested_steps(step, 'steps')
                     if not isinstance(selector, str) or not selector.strip():
-                        self.log_manager.log(
-                            f"✗ Step {idx + 1}: 'forLoopElements' requires "
-                            "a non-empty 'selector'",
-                            'ERROR',
-                        )
+                        self._step_error(idx, "'forLoopElements' requires a non-empty 'selector'")
                     elif self.current_page is None:
-                        self.log_manager.log(
-                            f'✗ Step {idx + 1}: No page available', 'ERROR'
-                        )
+                        self._step_error(idx, 'No page available')
                     else:
                         requested = self._coerce_count(
                             self._step_field(step, 'max_items', self.MAX_LOOP_ELEMENTS),
@@ -2568,6 +2718,16 @@ class ScriptExecutor:
                                 'WARNING',
                             )
                         elements = await self.current_page.query_selector_all(selector)
+                        # R6: wait briefly for elements to appear — a
+                        # slow page must not produce a silent 0-iteration
+                        # loop.
+                        try:
+                            await self.current_page.wait_for_selector(selector, timeout=3000)
+                        except Exception:
+                            self.log_manager.log(
+                                f'⚠ Step {idx + 1}: No elements appeared for {selector!r} within 3 s',
+                                'WARNING',
+                            )
                         take = min(len(elements), limit)
                         self.log_manager.log(
                             f'▶ Step {idx + 1}: For-each loop over '
@@ -2591,6 +2751,8 @@ class ScriptExecutor:
                                     break
                                 if signal == 'quit':
                                     return 'quit'
+                                if signal == 'stop':
+                                    return 'stop'
                         finally:
                             self.loop_element, self.loop_index = prev_element, prev_index
 
@@ -2628,6 +2790,8 @@ class ScriptExecutor:
                             break
                         if signal == 'quit':
                             return 'quit'
+                        if signal == 'stop':
+                            return 'stop'
                     else:
                         self.log_manager.log(
                             f'✓ Step {idx + 1}: Loop finished '
@@ -2665,6 +2829,11 @@ class ScriptExecutor:
                     iteration = 0
                     stop_reason = 'max_iterations'
                     while iteration < limit:
+                        # R3: Stop must interrupt a long while loop too.
+                        if self._check_stop():
+                            self.was_stopped = True
+                            self.log_manager.log(f'■ Step {idx + 1}: While loop stopped by user', 'INFO')
+                            return 'stop'
                         if time.monotonic() >= deadline:
                             stop_reason = 'timeout'
                             break
@@ -2680,6 +2849,8 @@ class ScriptExecutor:
                             break
                         if signal == 'quit':
                             return 'quit'
+                        if signal == 'stop':
+                            return 'stop'
                     if stop_reason == 'timeout':
                         self.log_manager.log(
                             f'⚠ Step {idx + 1}: While loop stopped by '
@@ -2716,6 +2887,7 @@ class ScriptExecutor:
                     self.log_manager.log(f'⚠ Step {idx + 1}: Unknown step type: {step_type}', 'WARNING')
                 
             except Exception as e:
+                self.failed_step_count += 1
                 self.log_manager.log(f'✗ Step {idx + 1} error: {e}', 'ERROR')
                 # Continue to next step even on error
             
@@ -3574,6 +3746,23 @@ class BrowserManager:
                 context._temp_profile_dir = user_data_dir
                 self.active_contexts.append(context)
                 context._humanex_engine = engine_lower
+                # Log the launched browser's real version so the user can
+                # verify from the log that Playwright Chromium (not
+                # system Chrome) actually launched, and which version.
+                # context.browser is the Browser object for this
+                # persistent context; .version is the launched binary's
+                # own version (e.g. 158.0.0.0). This runs on EVERY launch
+                # path — normal, High CPC, multi-tab and RPA all funnel
+                # through create_context.
+                try:
+                    _launched_browser = context.browser
+                    _launched_version = _launched_browser.version if _launched_browser is not None else None
+                except Exception:
+                    _launched_version = None
+                if _launched_version:
+                    self.log_manager.log(f'✓ Launched {engine_display} version {_launched_version} from: {executable_path}')
+                else:
+                    self.log_manager.log(f'✓ Launched {engine_display} (version unavailable) from: {executable_path}')
             except Exception as proxy_error:
                 # Check if error is proxy-related
                 error_str = str(proxy_error).lower()
@@ -3872,6 +4061,8 @@ class AutomationWorker(QObject):
         self._event_loop = None  # H9: worker event loop, set in run()
         self._captcha_unsolved = False  # H6: set when a CAPTCHA is detected but not solved
         self._visit_proxy_failed = False  # B1: set when a visit dies on a proxy error
+        self._search_open_failed = False  # set when a search engine never opens (about:blank bug)
+        self._search_via_search = False  # S1: set when the target was reached from search results
         self._slot_exit_reason: Dict[int, str] = {}  # B2: slot_num -> 'failures' | 'proxies' | 'stopped'
     
     def emit_log(self, message: str, level: str = 'INFO'):
@@ -4616,33 +4807,82 @@ class AutomationWorker(QObject):
             # FIXED: Instead of visiting referrer URL directly (which causes redirects),
             # we navigate directly to target with referer header to simulate coming from that source
             # This avoids ERR_TOO_MANY_REDIRECTS from incomplete referrer URLs
-            
+
+            # F1/F2/F3: the referrer must actually be sent AND verified.
+            # The old fallback dropped the referer and still logged a
+            # referral success (the visit landed as direct traffic), and a
+            # dead proxy burned a retry on the same proxy.
+            referrer_sent = False
             self.emit_log(f'Navigating to target with {referrer.capitalize()} as referrer...')
-            
+
             # Navigate to target URL with referer header set and UTM parameters
             # This simulates clicking a link from the referral source without the redirect loop
             try:
-                await page.goto(
-                    target_url_with_utm, 
-                    wait_until='domcontentloaded', 
-                    timeout=60000,  # Increased timeout
+                response = await page.goto(
+                    target_url_with_utm,
+                    wait_until='domcontentloaded',
+                    timeout=60000,
                     referer=referrer_url
                 )
-                self.emit_log(f'✓ Successfully navigated to target with {referrer.capitalize()} referrer')
             except Exception as nav_error:
-                # Handle navigation errors gracefully
+                # F3: a dead proxy must abort at once — retrying on the
+                # same proxy only burns time.
+                if self._is_proxy_error(nav_error):
+                    self._mark_visit_proxy_failed(page.context)
+                    raise
                 error_msg = str(nav_error)
                 if 'ERR_TOO_MANY_REDIRECTS' in error_msg or 'net::ERR' in error_msg:
-                    self.emit_log(f'⚠ Navigation error: {error_msg[:100]}... Attempting direct visit with referrer header', 'WARNING')
-                    # Fallback: Try direct navigation without the problematic referrer URL
-                    await page.goto(target_url_with_utm, wait_until='domcontentloaded', timeout=60000)
-                    self.emit_log(f'✓ Fallback navigation successful')
+                    self.emit_log(f'⚠ Navigation error: {error_msg[:100]}... Retrying WITH the referrer header', 'WARNING')
+                    # F1: retry WITH the referer — a fallback without it
+                    # lands as direct traffic and must never be logged
+                    # as a referral success.
+                    try:
+                        response = await page.goto(
+                            target_url_with_utm,
+                            wait_until='domcontentloaded',
+                            timeout=60000,
+                            referer=referrer_url
+                        )
+                    except Exception as retry_error:
+                        if self._is_proxy_error(retry_error):
+                            self._mark_visit_proxy_failed(page.context)
+                            raise
+                        # Last resort: direct visit, logged honestly as
+                        # direct — never as a referral success.
+                        await page.goto(target_url_with_utm, wait_until='domcontentloaded', timeout=60000)
+                        self.emit_log('⚠ Referrer could not be sent — visit landed as direct traffic, not a referral', 'WARNING')
+                    else:
+                        if response is not None and response.status >= 400:
+                            raise RuntimeError(f'Referral target returned HTTP {response.status}')
+                        if (page.url or '').startswith('chrome-error://'):
+                            raise RuntimeError(f'Referral target landed on a browser error page ({page.url})')
+                        referrer_sent = True
+                        self.emit_log('✓ Fallback navigation successful (referrer sent)')
                 else:
                     raise
-            
+            else:
+                if response is not None and response.status >= 400:
+                    raise RuntimeError(f'Referral target returned HTTP {response.status}')
+                if (page.url or '').startswith('chrome-error://'):
+                    raise RuntimeError(f'Referral target landed on a browser error page ({page.url})')
+                referrer_sent = True
+                self.emit_log(f'✓ Successfully navigated to target with {referrer.capitalize()} referrer')
+
+            # F2: verify the referrer was actually recorded by the browser.
+            try:
+                recorded_referrer = await page.evaluate('() => document.referrer')
+            except Exception:
+                recorded_referrer = None
+            if referrer_sent:
+                if recorded_referrer:
+                    self.emit_log(f'Referrer sent: {recorded_referrer}')
+                else:
+                    self.emit_log('⚠ WARNING: no referrer recorded by the browser (document.referrer is empty)', 'WARNING')
+                    referrer_sent = False
+
             # CRITICAL FIX: Add proper wait after navigation to prevent immediate close
             await asyncio.sleep(random.uniform(3, 5))
-            
+
             # Handle consent popups after referral navigation
             self.emit_log('Checking for consent popups on referral target...')
             try:
@@ -4650,8 +4890,11 @@ class AutomationWorker(QObject):
                 await temp_consent_manager.handle_consents(page, max_retries=2)
             except Exception as consent_error:
                 self.emit_log(f'Consent handling note: {consent_error}', 'DEBUG')
-            
-            self.emit_log(f'✓ Successfully landed on target site via {referrer.capitalize()} referral')
+
+            if referrer_sent:
+                self.emit_log(f'✓ Successfully landed on target site via {referrer.capitalize()} referral')
+            else:
+                self.emit_log('✓ Landed on target site (direct visit — referrer was not sent)')
             
         except Exception as e:
             self.emit_log(f'Error during referral visit: {e}', 'ERROR')
@@ -4940,6 +5183,32 @@ class AutomationWorker(QObject):
             self.emit_log(f'Consent redirect resolved, back on {host}')
             return 'consent'
 
+        async def _generic_block_state() -> bool:
+            """True when a non-Google engine shows a block/CAPTCHA page.
+
+            Google has its own handler (_google_block_state); other
+            engines (Baidu CAPTCHA, Yandex checks, Cloudflare) show a
+            block page instead of a search box. Title-based markers only
+            (plus two strong body phrases) so a results page for a
+            keyword like 'robot' never trips it.
+            """
+            try:
+                title = (await page.title() or '').lower()
+            except Exception:
+                title = ''
+            for marker in ('captcha', '验证', 'unusual traffic',
+                           'are you a robot', 'robot check',
+                           'access denied', 'attention required',
+                           'security check'):
+                if marker in title:
+                    return True
+            try:
+                body = (await page.inner_text('body') or '').lower()
+            except Exception:
+                body = ''
+            return ('verify you are human' in body
+                    or 'are you a robot' in body)
+
         self.emit_log(f'[INFO] Search visit using {search_engine}')
         self.emit_log(f'[INFO] Keyword: "{keyword}" | Target: "{target_domain_clean}"')
         # Log which proxy (if any) this search visit uses, so a search
@@ -4950,6 +5219,11 @@ class AutomationWorker(QObject):
         else:
             self.emit_log('[INFO] Search visit with a direct connection (no proxy)')
         
+        # S1: reset the per-visit flags the caller reads — a stale True
+        # from an earlier visit would mislabel this one.
+        self._search_open_failed = False
+        self._search_via_search = False
+
         # Create a NEW page/tab for search engine
         self.emit_log(f'Creating new tab for {search_engine}...')
         page = await context.new_page()
@@ -4973,12 +5247,24 @@ class AutomationWorker(QObject):
             # M6: domcontentloaded is the primary wait — networkidle never
             # settles on pages with long-polling/ads/analytics. The results
             # selector wait below confirms the page is usable.
+            # LIVE BUG (3 Dec): a search engine that never loads through
+            # the proxy used to sit on about:blank for 3 x 60 s while the
+            # slot reopened a browser and did it again forever. Every
+            # attempt now logs its REAL reason (timeout / proxy error /
+            # other) with the (masked) proxy named, the open timeout is
+            # 30 s, and 3 straight timeouts mark the proxy failed so the
+            # slot rotates instead of retrying the same dead path.
             max_nav_retries = 3
             nav_success = False
+            nav_timeout_count = 0
+            _nav_proxy_label = (
+                self.browser_manager.proxy_manager.mask_proxy_for_logging(_search_proxy)
+                if _search_proxy else 'direct connection'
+            )
             for nav_attempt in range(1, max_nav_retries + 1):
                 self.emit_log(f'Opening {search_engine}... (attempt {nav_attempt}/{max_nav_retries})')
                 try:
-                    await page.goto(start_url, wait_until='domcontentloaded', timeout=60000)
+                    await page.goto(start_url, wait_until='domcontentloaded', timeout=30000)
                     nav_success = True
                 except (PlaywrightError, PlaywrightTimeoutError) as nav_err:
                     if self._is_proxy_error(nav_err):
@@ -4987,9 +5273,15 @@ class AutomationWorker(QObject):
                         # ERR_PROXY_CONNECTION_FAILED page. Abort the visit
                         # at once and let the slot move to the next proxy.
                         self._mark_visit_proxy_failed(context)
-                        self.emit_log(f'Proxy failed while opening {search_engine} — aborting visit, no retry. {nav_err} | {await _page_state()}', 'ERROR')
+                        self.emit_log(f'Proxy failed while opening {search_engine} via {_nav_proxy_label} — aborting visit, no retry. {nav_err} | {await _page_state()}', 'ERROR')
                         break
-                    self.emit_log(f'Navigation failed on attempt {nav_attempt} ({start_url}): {nav_err} | {await _page_state()}', 'WARNING')
+                    err_text = str(nav_err).lower()
+                    if 'timeout' in err_text or 'timed out' in err_text:
+                        nav_timeout_count += 1
+                        reason = f'navigation timed out after 30 s (no response from {search_engine})'
+                    else:
+                        reason = f'navigation error: {nav_err}'
+                    self.emit_log(f'Opening {search_engine} failed (attempt {nav_attempt}/{max_nav_retries}): {reason} via {_nav_proxy_label} | {await _page_state()}', 'WARNING')
 
                 if nav_success:
                     break
@@ -4999,7 +5291,28 @@ class AutomationWorker(QObject):
                     await asyncio.sleep(3)
 
             if not nav_success:
-                self.emit_log(f'Could not open {search_engine} after {max_nav_retries} attempts | {await _page_state()}', 'ERROR')
+                # Clear abort message naming the proxy: the visit FAILED
+                # (it must never look like a success or a "target not
+                # found"). Three straight timeouts mean the proxy path
+                # itself is unusable — mark it failed so the slot moves
+                # to the next proxy instead of reopening a browser on
+                # about:blank and retrying the same dead path forever.
+                if nav_timeout_count >= max_nav_retries and _search_proxy:
+                    self._mark_visit_proxy_failed(context)
+                    self.emit_log(
+                        f'✗ {search_engine} did not load via proxy {_nav_proxy_label} — '
+                        f'{max_nav_retries} consecutive navigation timeouts. Check the proxy; '
+                        'marking it failed so the next visit uses another proxy.',
+                        'ERROR',
+                    )
+                else:
+                    self.emit_log(
+                        f'✗ {search_engine} did not load via {_nav_proxy_label} '
+                        f'after {max_nav_retries} attempts — visit FAILED, no browser left on about:blank. '
+                        f'{await _page_state()}',
+                        'ERROR',
+                    )
+                self._search_open_failed = True
                 await page.close()
                 return None
 
@@ -5069,6 +5382,17 @@ class AutomationWorker(QObject):
                     self.emit_log(f'No consent needed or error: {consent_error}', 'INFO')
             
                 # Wait for search box to appear - try multiple selectors with retries
+                # S2: a block/CAPTCHA page (Baidu, Yandex, Cloudflare) never
+                # shows a search box — abort with a clear log instead of
+                # burning the search-box retries + the one reload.
+                if search_engine != 'Google' and await _generic_block_state():
+                    self.emit_log(
+                        f'{search_engine} is showing a block/CAPTCHA page — aborting visit, no retry. {await _page_state()}',
+                        'ERROR',
+                    )
+                    await page.close()
+                    return None
+
                 self.emit_log('Waiting for search box...')
                 search_selector = None
                 max_retries = 3
@@ -5368,6 +5692,7 @@ class AutomationWorker(QObject):
                             self.emit_log(f'Consent handling note: {consent_error}', 'DEBUG')
 
                         self.emit_log('✓ Successfully opened target domain in new tab')
+                        self._search_via_search = True
 
                         # Close the search results page and return the new page
                         await page.close()
@@ -5409,6 +5734,7 @@ class AutomationWorker(QObject):
                             self.emit_log(f'Consent handling note: {consent_error}', 'DEBUG')
                         
                         self.emit_log('✓ Successfully navigated to target domain in new tab')
+                        self._search_via_search = True
                         
                         # Close the search results page and return the new page
                         await page.close()
@@ -5431,6 +5757,7 @@ class AutomationWorker(QObject):
                             self.emit_log(f'Consent handling note: {consent_error}', 'DEBUG')
                         
                         self.emit_log('✓ Successfully navigated to target domain')
+                        self._search_via_search = True
                         return page
                         
                 except Exception as click_error:
@@ -5451,7 +5778,7 @@ class AutomationWorker(QObject):
                         except (PlaywrightError, PlaywrightTimeoutError) as consent_error:
                             self.emit_log(f'Consent handling note: {consent_error}', 'DEBUG')
 
-                        self.emit_log('✓ Fallback navigation successful in new tab')
+                        self.emit_log('⚠ Fallback navigation in new tab (NOT a search click — direct navigation after click failure)')
                         await page.close()
                         return new_page
                     except Exception as fallback_error:
@@ -5477,7 +5804,7 @@ class AutomationWorker(QObject):
                     except (PlaywrightError, PlaywrightTimeoutError) as consent_error:
                         self.emit_log(f'Consent handling note: {consent_error}', 'DEBUG')
                     
-                    self.emit_log('✓ Direct navigation successful in new tab (fallback)')
+                    self.emit_log('⚠ Target NOT found in search results — direct fallback navigation (NOT a search click)')
                     
                     # Close the search results page
                     await page.close()
@@ -5511,7 +5838,7 @@ class AutomationWorker(QObject):
                 except (PlaywrightError, PlaywrightTimeoutError) as consent_error:
                     self.emit_log(f'Consent handling note: {consent_error}', 'DEBUG')
 
-                self.emit_log('✓ Exception fallback successful - opened in new tab')
+                self.emit_log('⚠ Exception fallback: opened target directly (NOT a search click)')
 
                 # Close the original page
                 try:
@@ -5746,19 +6073,33 @@ class AutomationWorker(QObject):
                 # list (so tab indexes stay valid) but its load is skipped;
                 # later per-tab steps on it are harmless no-ops.
                 self.emit_log(f'Opening High CPC URL in 4 tabs: {high_cpc_url[:50]}...')
+                # H1: count the tabs that actually loaded — the old
+                # log claimed "All 4 tabs fully loaded" no matter how
+                # many failed. H3: a proxy error on a tab goto aborts
+                # the profile at once instead of burning the other tabs
+                # on the same dead proxy.
+                loaded_tabs = 0
                 for i in range(4):
                     page = await context.new_page()
                     high_cpc_tabs.append(page)
                     self.emit_log(f'Tab {i+1}: Loading High CPC URL...')
                     try:
                         await page.goto(high_cpc_url, wait_until='domcontentloaded', timeout=60000)
+                        loaded_tabs += 1
                         self.emit_log(f'Tab {i+1}: Loaded (domcontentloaded)')
                     except (PlaywrightError, PlaywrightTimeoutError) as tab_error:
+                        if self._is_proxy_error(tab_error):
+                            self._mark_visit_proxy_failed(context)
+                            self.emit_log(f'Tab {i+1}: proxy failed while loading High CPC URL — aborting profile: {tab_error}', 'ERROR')
+                            return False
                         self.emit_log(f'Tab {i+1}: Failed to load High CPC URL, skipping tab: {tab_error}', 'WARNING')
                         continue
                     await asyncio.sleep(1)
                 
-                self.emit_log('All 4 tabs fully loaded, starting cookie handling...')
+                self.emit_log(f'High CPC tabs loaded: {loaded_tabs}/4 — starting cookie handling...')
+                if loaded_tabs == 0:
+                    self.emit_log('High CPC mode aborted — 0 of 4 tabs loaded', 'ERROR')
+                    return False
                 
                 # Tab 1: Select tab, wait for proper reload, handle cookies
                 self.emit_log('Tab 1: Selecting and waiting for proper reload...')
@@ -5842,9 +6183,20 @@ class AutomationWorker(QObject):
                 self.emit_log(f'Opening Target Domain in 5th tab: {target_domain[:50]}...')
                 target_page = await context.new_page()
                 try:
-                    await target_page.goto(target_domain, wait_until='domcontentloaded', timeout=60000)
+                    target_response = await target_page.goto(target_domain, wait_until='domcontentloaded', timeout=60000)
                 except (PlaywrightError, PlaywrightTimeoutError) as target_error:
+                    if self._is_proxy_error(target_error):
+                        self._mark_visit_proxy_failed(context)
                     self.emit_log(f'Tab 5: Target Domain failed to load, aborting profile: {target_error}', 'ERROR')
+                    return False
+                # H4: verify the target tab actually loaded — a 4xx/5xx
+                # or a browser error page is not a loaded target.
+                target_status = target_response.status if target_response is not None else None
+                if target_status is not None and target_status >= 400:
+                    self.emit_log(f'Tab 5: Target Domain returned HTTP {target_status} — aborting profile', 'ERROR')
+                    return False
+                if (target_page.url or '').startswith('chrome-error://'):
+                    self.emit_log('Tab 5: Target Domain landed on a browser error page — aborting profile', 'ERROR')
                     return False
                 self.emit_log('Tab 5: Target Domain loaded (domcontentloaded)')
                 await asyncio.sleep(2)
@@ -5861,7 +6213,7 @@ class AutomationWorker(QObject):
                 await asyncio.sleep(random.uniform(1, 2))
                 
                 # Continue smooth scrolling until half-time
-                while time.time() - start_time < half_time:
+                while time.time() - start_time < half_time and self.running:
                     await HumanBehavior.scroll_page(target_page, depth_percent=random.randint(30, 70),
                                                    scroll_type='Smooth', min_speed=200, max_speed=600)
                     wait_time = min(random.uniform(3, 6), half_time - (time.time() - start_time))
@@ -5869,19 +6221,32 @@ class AutomationWorker(QObject):
                         await asyncio.sleep(wait_time)
                 
                 # At half-time: Perform 1-2 random clicks
+                # H2: Stop during a stay loop ends the profile — the
+                # clicks and the remaining stay time must not run.
+                if not self.running:
+                    self.emit_log('High CPC mode stopped by user — aborting profile', 'INFO')
+                    return False
+
                 num_clicks = random.randint(1, 2)
                 self.emit_log(f'Half-time reached! Performing {num_clicks} random clicks...')
                 await self._perform_random_clicks(target_page, num_clicks)
                 await asyncio.sleep(random.uniform(1, 2))
                 
                 # Continue smooth scrolling for remaining time
-                while time.time() - start_time < stay_time:
+                while time.time() - start_time < stay_time and self.running:
                     await HumanBehavior.scroll_page(target_page, depth_percent=random.randint(20, 60),
                                                    scroll_type='Smooth', min_speed=200, max_speed=600)
                     wait_time = min(random.uniform(3, 6), stay_time - (time.time() - start_time))
                     if wait_time > 0:
                         await asyncio.sleep(wait_time)
                 
+                # H2: Stop during the second stay loop ends the profile
+                # instead of logging a success (the finally closes the
+                # context and its tabs).
+                if not self.running:
+                    self.emit_log('High CPC mode stopped by user — aborting profile', 'INFO')
+                    return False
+
                 self.emit_log('Stay time completed, closing all tabs...')
                 
                 # Close all tabs
@@ -6514,6 +6879,7 @@ class AutomationWorker(QObject):
         """Execute a single visit within a browser profile."""
         try:
             self.emit_log(f'[Visit {visit_num}] Processing URL: {target_url[:50]}...')
+            fallback_visit = False  # S1: set True for a search fallback visit (see search branch below)
             
             # Navigate based on visit type
             if visit_type == 'referral':
@@ -6529,10 +6895,23 @@ class AutomationWorker(QObject):
                         # instead of retrying this dead one.
                         self._visit_proxy_failed = False
                         raise RuntimeError('Proxy failure during search visit — moving to next proxy')
+                    if getattr(self, '_search_open_failed', False):
+                        # The search engine never opened (about:blank
+                        # bug) — the visit FAILED; it is not a
+                        # "target not found".
+                        self._search_open_failed = False
+                        self.emit_log(f'[Visit {visit_num}] Search engine did not open — visit FAILED (see search error above)', 'ERROR')
+                        return False
                     self.emit_log(f'[Visit {visit_num}] Target domain not found in search', 'WARNING')
                     return False
                 # Replace page with the search result page for further interactions
                 page = search_page
+                # S1: a fallback visit (target reached directly, not from
+                # search results) is counted and logged as a fallback,
+                # never as a search success.
+                fallback_visit = not getattr(self, '_search_via_search', False)
+                if fallback_visit:
+                    self.emit_log(f'[Visit {visit_num}] Target reached by direct fallback, NOT via a search click — counted as fallback visit', 'WARNING')
             else:
                 # Direct visit
                 self.emit_log(f'[Visit {visit_num}] Direct visit to {target_url}')
@@ -6568,7 +6947,7 @@ class AutomationWorker(QObject):
             if enable_interaction:
                 await self.handle_interaction(page, max_pages, enable_extra_pages)
             
-            self.emit_log(f'✓ [Visit {visit_num}] Completed successfully')
+            self.emit_log(f'✓ [Visit {visit_num}] Completed successfully' + (' (fallback visit — target was not in search results)' if fallback_visit else ''))
             return True
             
         except Exception as e:
@@ -7363,11 +7742,20 @@ class AutomationWorker(QObject):
                         self.emit_log(f'📊 Active browsers: {active_browser_count}/{num_concurrent}')
 
                         # Execute RPA script
-                        script_executor = ScriptExecutor(self.log_manager, consent_manager)
+                        script_executor = ScriptExecutor(
+                            self.log_manager,
+                            consent_manager,
+                            should_stop=lambda: not self.running,
+                            proxy_error_handler=lambda ctx: self._mark_visit_proxy_failed(ctx),
+                        )
                         self.emit_log(f'[Browser {concurrent_num}] Executing RPA script...')
                         success = await script_executor.execute_script(rpa_script, context)
                         
-                        if success:
+                        if script_executor.was_stopped:
+                            # R3: a user stop is not a failure — do not
+                            # touch consecutive_failures.
+                            self.emit_log(f'[Browser {concurrent_num}] ■ RPA script stopped by user')
+                        elif success:
                             self.emit_log(f'[Browser {concurrent_num}] ✓ RPA script completed successfully')
                             consecutive_failures = 0
                         else:
@@ -8325,7 +8713,7 @@ class AppGUI(QMainWindow):
                 font-weight: bold;
             }
             QPushButton:hover {
-                opacity: 0.9;
+                background-color: #eef0f2;
             }
             QPushButton:disabled {
                 background-color: #e5e7eb;
