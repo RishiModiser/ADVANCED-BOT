@@ -4094,7 +4094,20 @@ class BrowserManager:
         self.imported_useragents = []  # Store imported useragents
         self.imported_cookies = []  # Store imported cookies
         self.geo_failed_servers = set()  # Proxy servers whose geolocation aborted (R8: rotate, don't retry)
-    
+
+    def remove_context(self, context) -> None:
+        """Drop one context from the live-window list (Round 20, S5).
+
+        ``active_contexts`` is the list the first-wave count check
+        reads, so a closed context must come off it — otherwise a
+        window that died inside the first 5 s is still counted.
+        Never raises (missing entries are already gone).
+        """
+        try:
+            self.active_contexts.remove(context)
+        except ValueError:
+            pass
+
     async def initialize(self):
         """Initialize Playwright only (no browser launch with persistent contexts)."""
         try:
@@ -4536,6 +4549,16 @@ class BrowserManager:
                     'device_scale_factor': profile.device_scale_factor,
                     'screen': screen,
                 }
+                if window_bounds and viewport_width and viewport_height:
+                    # Round 20 (S4): Firefox takes no --window-size;
+                    # its CLI accepts -width/-height for the initial
+                    # window instead. Best-effort: if the flags do not
+                    # size the window on Windows, device shapes stay
+                    # Chromium/Orbita-only (see the PR body).
+                    context_options['args'] = [
+                        '-width', str(viewport_width),
+                        '-height', str(viewport_height),
+                    ]
                 if fingerprint.get('timezone'):
                     context_options['timezone_id'] = fingerprint['timezone']
                 # else: omit timezone_id — Playwright uses the system
@@ -4856,6 +4879,11 @@ class BrowserManager:
                     await context.close()
                 except (PlaywrightError, PlaywrightTimeoutError) as close_error:
                     self.log_manager.log(f'⚠ Half-created context close failed: {close_error}', 'DEBUG')
+                # Round 20 (S5): the context was already appended to
+                # active_contexts at launch — a half-created context
+                # closed here must come off the list, or the first-wave
+                # count check keeps counting a dead window.
+                self.remove_context(context)
             if temp_dir:
                 shutil.rmtree(temp_dir, ignore_errors=True)
             self.log_manager.log(f'Context creation error: {e}', 'ERROR')
@@ -5091,6 +5119,7 @@ class AutomationWorker(QObject):
         self.active_tasks = []     # Track all active async tasks for immediate cancellation
         self.active_browsers = []  # Track open browser contexts (one per window) for stop cleanup
         self.active_contexts = []  # Alias for active_browsers; both reference the same context objects
+        self._slot_contexts: Dict[int, Tuple[Any, str]] = {}  # Round 20 (S2): slot_num -> (live context, device) for re-tiling
         self.active_pages = []     # Track open pages for stop cleanup
         self._zoom_listener_context_ids = set()
         self._zoom_page_tasks = {}
@@ -5323,6 +5352,16 @@ class AutomationWorker(QObject):
                 break
             await asyncio.sleep(0.5)
         opened = len(self.browser_manager.active_contexts)
+        if opened != requested and self.running:
+            # Round 20 (S6): staggered launches with slow proxy
+            # geolocation (up to ~10 s per slot) can legitimately still
+            # be starting at 5 s — re-check once after a further 5 s
+            # instead of false-alarming on the one-shot count.
+            for _ in range(10):
+                if not self.running:
+                    break
+                await asyncio.sleep(0.5)
+            opened = len(self.browser_manager.active_contexts)
         if opened == requested:
             self.emit_log(f'📊 Browsers open: {opened}/{requested} (requested {requested})')
         else:
@@ -5332,10 +5371,18 @@ class AutomationWorker(QObject):
                 'WARNING',
             )
 
+        # Round 20 (S6): periodic live-count audit, piggybacked on the
+        # wait loop (no new thread/timer) — logs only, never respawns.
+        last_audit = time.monotonic()
         while tasks and self.running:
             done, _pending = await asyncio.wait(
-                set(tasks), return_when=asyncio.FIRST_COMPLETED
+                set(tasks), return_when=asyncio.FIRST_COMPLETED, timeout=30
             )
+            if time.monotonic() - last_audit >= 30:
+                last_audit = time.monotonic()
+                self.emit_log(
+                    f'📊 Browsers open: {len(self.browser_manager.active_contexts)}/{requested}'
+                )
             for task in done:
                 slot_num = tasks.pop(task)
                 try:
@@ -5364,9 +5411,20 @@ class AutomationWorker(QObject):
                         f'running with fewer than {requested} browsers.',
                         'ERROR',
                     )
-                # 'proxies' / 'stopped': no respawn.
+                    # Round 20 (S2): the survivors keep their old cells
+                    # unless re-tiled — close the hole they leave behind.
+                    await self.retile_live_windows()
+                elif reason == 'proxies':
+                    # Round 20 (S2): proxy exhaustion also leaves a hole
+                    # (the run is effectively over, but the windows left
+                    # on screen should still follow the live count).
+                    await self.retile_live_windows()
+                # 'stopped': no respawn, no re-tile (the run is ending).
         if tasks:
             await asyncio.gather(*tasks, return_exceptions=True)
+        # Round 20 (S2): the run is over — drop the re-tile map so no
+        # stale (closed) context is ever re-tiled by a later run.
+        self._slot_contexts.clear()
 
     def _get_concurrent_worker_count(self) -> int:
         """Resolve configured concurrent worker count safely."""
@@ -5420,19 +5478,23 @@ class AutomationWorker(QObject):
         )
         width = max(MIN_COMPACT_WINDOW_DIMENSION, int(width * fit))
         height = max(MIN_COMPACT_WINDOW_DIMENSION, int(height * fit))
+        # Round 20 (S3): two-dimensional cascade — the old `% 8` wrap
+        # put workers 9+ exactly on top of workers 1+ (same x AND y).
         try:
-            slot = max(0, int(worker_index) - 1) % 8
+            slot_index = max(0, int(worker_index) - 1)
         except (TypeError, ValueError):
-            slot = 0
-        x = min(margin + 40 * slot, max(margin, screen_width - width - margin))
-        y = min(margin + 40 * slot, max(margin, screen_height - height - margin))
+            slot_index = 0
+        slot_x = slot_index % 8
+        slot_y = slot_index // 8
+        x = min(margin + 40 * slot_x, max(margin, screen_width - width - margin))
+        y = min(margin + 40 * slot_y, max(margin, screen_height - height - margin))
         return {
             'x': x,
             'y': y,
             'width': width,
             'height': height,
-            'row': 0,
-            'col': slot,
+            'row': slot_y,
+            'col': slot_x,
             'rows': 1,
             'cols': 1,
         }
@@ -5665,6 +5727,7 @@ class AutomationWorker(QObject):
         worker_count: Optional[int] = None,
         context_name: str = '',
         device: Optional[str] = None,
+        force_position: bool = False,
     ):
         """Resize and position browser window to its per-device bounds.
 
@@ -5693,8 +5756,9 @@ class AutomationWorker(QObject):
 
         # OS window: in grid mode every engine gets the CDP resize. With
         # Grid View OFF, Chromium/Orbita were already sized by the launch
-        # args — only Firefox still needs this step.
-        if not self._is_smart_tiling_enabled():
+        # args — only Firefox still needs this step. A re-tile
+        # (force_position) moves the window in both modes.
+        if not self._is_smart_tiling_enabled() and not force_position:
             if (getattr(context, '_humanex_engine', '') or '') != 'firefox':
                 if context_name:
                     self.emit_log(
@@ -5753,6 +5817,41 @@ class AutomationWorker(QObject):
                     f'{bounds["width"]}x{bounds["height"]} '
                     f'({device or "desktop"})'
                 )
+
+    async def retile_live_windows(self) -> None:
+        """Re-tile surviving windows after a slot exits permanently (Round 20, S2).
+
+        Recomputes the layout for the LIVE slots only (compacted to
+        cells 0..M-1, each window keeping its own device's aspect) and
+        moves each live window into its new cell. Called only on
+        permanent slot exit — never on a transient respawn (the
+        replacement re-uses its slot number and lands back in the same
+        cell). Moving live windows mid-run is safe for automation (RPA
+        clicks use element selectors, not screen coordinates) but
+        visually jumpy — the user explicitly approved it (Round 20).
+        Grid View OFF: re-asserts the cascade for the survivors.
+        One corner case: a slot that is mid-relaunch when the re-tile
+        runs is not in the live map yet, so it later lands in its
+        original cell — the next permanent exit re-compacts.
+        """
+        live_slots = sorted(self._slot_contexts.keys())
+        if not live_slots:
+            return
+        live_count = len(live_slots)
+        for compact_index, slot_num in enumerate(live_slots, start=1):
+            context, device = self._slot_contexts[slot_num]
+            try:
+                await self.apply_window_grid_layout_to_context(
+                    context,
+                    compact_index,
+                    live_count,
+                    f'Browser {slot_num}',
+                    device=device,
+                    force_position=True,
+                )
+            except Exception as retile_error:
+                self.emit_log(f'🧩 Re-tile skipped for Browser {slot_num}: {retile_error}', 'DEBUG')
+        self.emit_log(f'🧩 Re-tiled {live_count} live window(s) after a slot exited')
 
     def _should_apply_zoom(self) -> bool:
         """Zoom always applies: the "Zoom out level" combo IS the control.
@@ -7338,6 +7437,7 @@ class AutomationWorker(QObject):
             self.emit_log(f'[Browser {profile_num}] Browser opened successfully')
             self.active_browsers.append(context)
             self.active_contexts.append(context)
+            self._slot_contexts[profile_num] = (context, platform)  # Round 20 (S2): live slot for re-tiling
             await self.apply_window_grid_layout_to_context(
                 context,
                 profile_num,
@@ -7564,6 +7664,8 @@ class AutomationWorker(QObject):
                     self.active_contexts.remove(context)
                 except ValueError:
                     pass
+                self.browser_manager.remove_context(context)  # Round 20 (S5)
+                self._slot_contexts.pop(profile_num, None)  # Round 20 (S2)
                 await context.close()
                 
         except Exception as e:
@@ -8312,6 +8414,7 @@ class AutomationWorker(QObject):
             self.emit_log(f'[Browser {profile_num}] Browser opened successfully')
             self.active_browsers.append(context)
             self.active_contexts.append(context)
+            self._slot_contexts[profile_num] = (context, platform)  # Round 20 (S2): live slot for re-tiling
             await self.apply_window_grid_layout_to_context(
                 context,
                 profile_num,
@@ -8412,6 +8515,8 @@ class AutomationWorker(QObject):
                     self.active_contexts.remove(context)
                 except ValueError:
                     pass
+                self.browser_manager.remove_context(context)  # Round 20 (S5)
+                self._slot_contexts.pop(profile_num, None)  # Round 20 (S2)
                 await context.close()
                 
         except Exception as e:
@@ -8458,6 +8563,7 @@ class AutomationWorker(QObject):
             # H9: register multi-tab contexts so stop() can close them.
             self.active_browsers.append(context)
             self.active_contexts.append(context)
+            self._slot_contexts[browser_num] = (context, platform)  # Round 20 (S2): live slot for re-tiling
             await self.apply_window_grid_layout_to_context(
                 context,
                 browser_num,
@@ -8564,6 +8670,8 @@ class AutomationWorker(QObject):
                     self.active_contexts.remove(context)
                 except ValueError:
                     pass
+                self.browser_manager.remove_context(context)  # Round 20 (S5)
+                self._slot_contexts.pop(browser_num, None)  # Round 20 (S2)
                 await context.close()
                 
         except Exception as e:
@@ -9030,6 +9138,7 @@ class AutomationWorker(QObject):
                         active_browser_count += 1
                         self.active_browsers.append(context)
                         self.active_contexts.append(context)
+                        self._slot_contexts[concurrent_num] = (context, platform)  # Round 20 (S2): live slot for re-tiling
                         await self.apply_window_grid_layout_to_context(
                             context,
                             concurrent_num,
@@ -9109,6 +9218,8 @@ class AutomationWorker(QObject):
                                 self.active_contexts.remove(context)
                             except ValueError:
                                 pass
+                            self.browser_manager.remove_context(context)  # Round 20 (S5)
+                            self._slot_contexts.pop(concurrent_num, None)  # Round 20 (S2)
                             try:
                                 await context.close()
                             except (PlaywrightError, PlaywrightTimeoutError) as context_close_error:
