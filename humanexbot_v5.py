@@ -349,12 +349,16 @@ SEARCH_ENGINES = {
     },
     'Bing': {
         'url': 'https://www.bing.com',
+        # Direct search-URL template (primary path, same as Google).
+        'search_url_template': 'https://www.bing.com/search?q={q}',
         'search_box_selectors': ['textarea[name="q"]', 'input[name="q"]', '#sb_form_q'],
         'results_selector': ['#b_results', '.b_algo'],
         'result_links_selector': '#b_results a[href], .b_algo a[href]'
     },
     'Yahoo': {
         'url': 'https://www.yahoo.com',
+        # Direct search-URL template (primary path, same as Google).
+        'search_url_template': 'https://search.yahoo.com/search?p={q}',
         'search_box_selectors': [
             'input[name="p"]',           # Desktop main search input
             '#yschsp',                    # Desktop search helper
@@ -379,18 +383,24 @@ SEARCH_ENGINES = {
     },
     'DuckDuckGo': {
         'url': 'https://duckduckgo.com',
+        # Direct search-URL template (primary path, same as Google).
+        'search_url_template': 'https://duckduckgo.com/?q={q}',
         'search_box_selectors': ['input[name="q"]', '#search_form_input'],
         'results_selector': ['#links', '.results'],
         'result_links_selector': '#links a[href], .results a[href]'
     },
     'Yandex': {
         'url': 'https://www.yandex.com',
+        # Direct search-URL template (primary path, same as Google).
+        'search_url_template': 'https://yandex.com/search/?text={q}',
         'search_box_selectors': ['input[name="text"]', '.input__control'],
         'results_selector': ['#search-result', '.serp-list'],
         'result_links_selector': '#search-result a[href], .serp-list a[href]'
     },
     'Baidu': {
         'url': 'https://www.baidu.com',
+        # Direct search-URL template (primary path, same as Google).
+        'search_url_template': 'https://www.baidu.com/s?wd={q}',
         'search_box_selectors': ['input[name="wd"]', '#kw'],
         'results_selector': ['#content_left', '.result'],
         'result_links_selector': '#content_left a[href], .result a[href]'
@@ -521,7 +531,7 @@ class LogManager:
             return
 
         formatter = logging.Formatter('%(asctime)s [%(levelname)s] %(message)s')
-        file_handler = logging.FileHandler(log_file)
+        file_handler = logging.FileHandler(log_file, encoding='utf-8')
         file_handler.setFormatter(formatter)
         stream_handler = logging.StreamHandler()
         stream_handler.setFormatter(formatter)
@@ -676,13 +686,12 @@ class FingerprintManager:
             country_code = proxy_location.get('countryCode', '')
             self.locale = self._get_locale_for_country(country_code)
         else:
-            # No proxy - use random timezone/locale
-            timezones = ['America/New_York', 'America/Los_Angeles', 'Europe/London', 
-                         'Europe/Paris', 'Asia/Tokyo', 'Australia/Sydney']
-            self.timezone = random.choice(timezones)
-            
-            locales = ['en-US', 'en-GB', 'de-DE', 'fr-FR', 'ja-JP', 'es-ES']
-            self.locale = random.choice(locales)
+            # No proxy: use the SYSTEM timezone (None = omit timezone_id
+            # so Playwright uses the machine's own zone) and the system
+            # locale. A random timezone/locale here is exactly the
+            # whoer.net mismatch (e.g. UTC or Tokyo on a US run).
+            self.timezone = None
+            self.locale = self._system_locale()
         
         self.hardware_concurrency = random.choice([4, 8, 12, 16])
         
@@ -694,8 +703,23 @@ class FingerprintManager:
             'hardware_concurrency': self.hardware_concurrency
         }
     
-    def _get_timezone_for_country(self, country_code: str) -> str:
+    @staticmethod
+    def _system_locale() -> str:
+        """Best-effort system locale as a BCP 47 tag ('en-US')."""
+        try:
+            import locale as _locale_module
+            lang, _encoding = _locale_module.getlocale()
+            if lang:
+                return lang.replace('_', '-')
+        except Exception:
+            pass
+        return 'en-US'
+
+    def _get_timezone_for_country(self, country_code: str) -> Optional[str]:
         """Map country code to common timezone."""
+        # No guess when the country is unknown: returning a wrong zone
+        # (the old US default) is exactly the whoer.net timezone
+        # mismatch. None means "use the system timezone".
         timezone_map = {
             'US': 'America/New_York',
             'CA': 'America/Toronto',
@@ -721,7 +745,7 @@ class FingerprintManager:
             'MX': 'America/Mexico_City',
             'AR': 'America/Argentina/Buenos_Aires',
         }
-        return timezone_map.get(country_code, 'America/New_York')  # Default to US EST
+        return timezone_map.get(country_code)
     
     def _get_locale_for_country(self, country_code: str) -> str:
         """Map country code to appropriate locale."""
@@ -760,6 +784,41 @@ class FingerprintManager:
 # HUMAN BEHAVIOR ENGINE
 # ============================================================================
 
+def _is_closed_target_error(error: Exception) -> bool:
+    """True when a Playwright error means the page/context/browser was
+    closed. Such errors are not real failures: the browsing loop should
+    exit quietly instead of logging them as errors on every iteration
+    (they spam the log after a Stop, when force_close_all() closes the
+    pages the scroll loop is still reading)."""
+    message = str(error).lower()
+    return (
+        'target page, context or browser has been closed' in message
+        or 'target closed' in message
+        or 'browser has been closed' in message
+        or 'context or browser has been closed' in message
+    )
+
+
+def _configure_utf8_output() -> None:
+    """Force UTF-8 on stdout/stderr.
+
+    Windows consoles and redirected streams default to cp1252, which
+    cannot encode the emoji/box-drawing characters used in log messages
+    (✅ ✓ 🔍 ℹ️ 🛑 🔴 ━) — every such log call then throws a
+    UnicodeEncodeError inside the logging framework. Reconfiguring the
+    streams to UTF-8 (errors='replace' as a safety net) fixes it without
+    stripping any characters from the messages.
+    """
+    for stream_name in ('stdout', 'stderr'):
+        stream = getattr(sys, stream_name, None)
+        if stream is None:
+            continue
+        try:
+            stream.reconfigure(encoding='utf-8', errors='replace')
+        except (AttributeError, ValueError, OSError):
+            pass
+
+
 class HumanBehavior:
     """Simulates human-like behavior patterns."""
     
@@ -782,6 +841,10 @@ class HumanBehavior:
             max_speed: Maximum speed (pause duration in ms) between scroll steps
         """
         try:
+            # A closed page has nothing left to scroll: exit quietly
+            # instead of logging a "Scroll error" on every iteration.
+            if page.is_closed():
+                return False
             # Validate/coerce all numeric inputs BEFORE use. These values can
             # come from RPA-script JSON, so a non-int / out-of-range value
             # must never reach the page as interpolated JS (C8) or break
@@ -899,9 +962,15 @@ class HumanBehavior:
             
             # Final idle pause
             await asyncio.sleep(random.uniform(0.8, 2.5))
-            
+            return True
+
         except Exception as e:
+            # A page closed mid-scroll (e.g. after Stop) is not an error:
+            # exit quietly so time_based_browsing can end the visit.
+            if _is_closed_target_error(e):
+                return False
             logging.error(f'Scroll error: {e}')
+            return False
     
     @staticmethod
     async def mouse_movement(page: Page, x: int, y: int):
@@ -937,37 +1006,120 @@ class HumanBehavior:
     
     @staticmethod
     async def natural_click(page: Page, selector: str):
-        """Perform a natural click with delays."""
+        """Perform a natural click with delays.
+
+        Returns True only when the click was actually dispatched. A
+        click that times out (element covered by another element),
+        hits a stale handle, or runs on a closed page returns False.
+        """
+        from playwright.async_api import TimeoutError as PlaywrightTimeoutError
         try:
+            if page.is_closed():
+                return False
             element = await page.query_selector(selector)
             if not element:
                 return False
-            
+
             # Get element position
             box = await element.bounding_box()
             if not box:
                 return False
-            
+
             # Move mouse to element
             x = box['x'] + box['width'] / 2
             y = box['y'] + box['height'] / 2
             await HumanBehavior.mouse_movement(page, int(x), int(y))
-            
+
             # Random pre-click delay
             await asyncio.sleep(random.uniform(0.1, 0.3))
-            
-            # Click
-            await element.click()
-            
+
+            # Click. Short timeout: the 30 s default hangs the visit
+            # when the element is covered by another element (the
+            # search-result click bug).
+            url_before = page.url
+            try:
+                pages_before = len(page.context.pages)
+            except Exception:
+                pages_before = -1
+            await element.click(timeout=10000)
+
             # Random post-click delay
             await asyncio.sleep(random.uniform(0.3, 0.8))
-            
+
+            # Effect check (logged, not a success condition): a click
+            # that navigates or opens a tab did something visible.
+            try:
+                navigated = page.url != url_before or (
+                    pages_before >= 0 and len(page.context.pages) > pages_before
+                )
+            except Exception:
+                navigated = False
+            if navigated:
+                logging.info(f'Natural click on "{selector}": dispatched, navigation observed')
+            else:
+                logging.info(f'Natural click on "{selector}": dispatched, no navigation observed')
             return True
-            
+
+        except PlaywrightTimeoutError as e:
+            logging.error(f'Natural click timed out on "{selector}" (element may be covered by another element): {e}')
+            return False
         except Exception as e:
+            if _is_closed_target_error(e):
+                return False
             logging.error(f'Natural click error: {e}')
             return False
     
+    @staticmethod
+    async def natural_click_element(page: Page, element):
+        """Click a specific element handle with human-like behaviour.
+
+        natural_click() re-queries by selector and clicks the FIRST
+        match — for a vetted element (e.g. the random ad click's chosen
+        high-confidence element) that can click a DIFFERENT element
+        than the one that was checked. This variant clicks the handle
+        that was actually vetted. Returns True only when the click was
+        dispatched.
+        """
+        from playwright.async_api import TimeoutError as PlaywrightTimeoutError
+        try:
+            if page.is_closed():
+                return False
+            if not await element.is_visible():
+                return False
+            box = await element.bounding_box()
+            if not box:
+                return False
+            x = box['x'] + box['width'] / 2
+            y = box['y'] + box['height'] / 2
+            await HumanBehavior.mouse_movement(page, int(x), int(y))
+            await asyncio.sleep(random.uniform(0.1, 0.3))
+            url_before = page.url
+            try:
+                pages_before = len(page.context.pages)
+            except Exception:
+                pages_before = -1
+            await element.click(timeout=10000)
+            await asyncio.sleep(random.uniform(0.3, 0.8))
+            try:
+                navigated = page.url != url_before or (
+                    pages_before >= 0 and len(page.context.pages) > pages_before
+                )
+            except Exception:
+                navigated = False
+            if navigated:
+                logging.info('Natural element click: dispatched, navigation observed')
+            else:
+                logging.info('Natural element click: dispatched, no navigation observed')
+            return True
+        except PlaywrightTimeoutError as e:
+            logging.error(f'Natural element click timed out (element may be covered by another element): {e}')
+            return False
+        except Exception as e:
+            if _is_closed_target_error(e):
+                return False
+            logging.error(f'Natural element click error: {e}')
+            return False
+
     @staticmethod
     async def idle_pause():
         """Random idle pause to simulate reading/thinking.
@@ -983,6 +1135,9 @@ class HumanBehavior:
         Enhanced AI-powered text highlighting to simulate human reading behavior.
         Selects random text elements and highlights them with realistic mouse drag simulation.
         """
+        # A closed page has nothing left to highlight.
+        if page.is_closed():
+            return
         try:
             # Find text elements (paragraphs, divs with text, articles)
             text_elements = await page.query_selector_all('p, div, span, article, section, h1, h2, h3, li')
@@ -1070,8 +1225,8 @@ class HumanBehavior:
             logging.error(f'Error in highlight_text: {e}')
     
     @staticmethod
-    async def time_based_browsing(page: Page, min_time: int, max_time: int, enable_highlight: bool = False, 
-                                  consent_manager=None, log_manager=None):
+    async def time_based_browsing(page: Page, min_time: int, max_time: int, enable_highlight: bool = False,
+                                  consent_manager=None, log_manager=None, should_stop=None):
         """
         Simulate advanced human browsing behavior for a specified time period.
         
@@ -1101,11 +1256,20 @@ class HumanBehavior:
             last_consent_check = start_time  # Track last consent check time
             
             while time.time() - start_time < time_to_spend:
+                # Stop promptly when the page is gone (closed by Stop) or
+                # the run was stopped: a closed page must not be scrolled
+                # for the remaining minutes of this visit.
+                if page.is_closed():
+                    break
+                if should_stop is not None and should_stop():
+                    break
                 # Random scroll depth
                 scroll_depth = random.randint(30, 100)
-                
-                # Scroll down with human-like behavior
-                await HumanBehavior.scroll_page(page, scroll_depth)
+
+                # Scroll down with human-like behavior. A False return
+                # means the page closed mid-scroll: end the visit.
+                if not await HumanBehavior.scroll_page(page, scroll_depth):
+                    break
                 
                 # Random reading pause
                 await asyncio.sleep(random.uniform(2.0, 5.0))
@@ -1137,8 +1301,12 @@ class HumanBehavior:
                 await asyncio.sleep(random.uniform(1.0, 4.0))
             
             logging.info(f'Completed time-based browsing ({time.time() - start_time:.1f} seconds)')
-            
+
         except Exception as e:
+            # A closed page (Stop / context closed) ends the visit
+            # quietly instead of logging an error.
+            if _is_closed_target_error(e):
+                return
             logging.error(f'Time-based browsing error: {e}')
 
 
@@ -1176,6 +1344,35 @@ class ConsentManager:
         """Clear handled-popup memory; call after a navigation (new page state)."""
         self.handled_popups.clear()
     
+    async def _click_consent(self, element, label: str) -> bool:
+        """Click a consent control and verify it actually went away.
+
+        Returns True only when the click was dispatched AND the control
+        is no longer visible afterwards. A click that times out (element
+        covered by another element), hits a stale handle, or leaves the
+        dialog on screen returns False so the caller tries the next
+        strategy instead of recording a fake success.
+        """
+        from playwright.async_api import Error as PlaywrightError, TimeoutError as PlaywrightTimeoutError
+        try:
+            await element.click(timeout=10000)
+        except (PlaywrightError, PlaywrightTimeoutError) as e:
+            self.log_manager.log(
+                f'Consent click failed ({label}): {e}', 'WARNING'
+            )
+            return False
+        await asyncio.sleep(0.3)
+        try:
+            if await element.is_visible():
+                self.log_manager.log(
+                    f'Consent clicked but dialog still visible ({label})', 'WARNING'
+                )
+                return False
+        except Exception:
+            pass  # Detached from the page = dismissed.
+        self.log_manager.log(f'✓ Clicked consent: "{label}"')
+        return True
+
     async def handle_consents(self, page: Page, max_retries: int = 3) -> bool:
         """Detect and handle consent dialogs with multiple strategies and retries.
         
@@ -1285,11 +1482,10 @@ class ConsentManager:
 
                                 # Human-like delay before clicking
                                 await HumanBehavior.random_delay(500, 1500)
-                                await element.click()
-                                self._remember_handled_popup(element_id)
-                                self.log_manager.log(f'✓ Clicked consent button: "{text}"')
-                                await asyncio.sleep(0.5)
-                                return True
+                                if await self._click_consent(element, text):
+                                    self._remember_handled_popup(element_id)
+                                    await asyncio.sleep(0.5)
+                                    return True
                     except Exception:
                         continue
             return False
@@ -1321,9 +1517,8 @@ class ConsentManager:
                                 # Reject/settings phrases must never count as success.
                                 if any(consent_text in text for consent_text in CONSENT_ACCEPT_BUTTON_TEXTS):
                                     await HumanBehavior.random_delay(500, 1500)
-                                    await button.click()
-                                    self.log_manager.log(f'✓ Clicked dialog consent button: "{text[:30]}"')
-                                    return True
+                                    if await self._click_consent(button, text[:30]):
+                                        return True
                             except Exception:
                                 continue
             return False
@@ -1359,9 +1554,8 @@ class ConsentManager:
                                 # Prioritize accept/allow buttons
                                 if any(word in text for word in ['accept', 'allow', 'agree', 'ok', 'okay', 'got it']):
                                     await HumanBehavior.random_delay(500, 1500)
-                                    await button.click()
-                                    self.log_manager.log(f'✓ Clicked CSS-detected consent: "{text[:30]}"')
-                                    return True
+                                    if await self._click_consent(button, text[:30]):
+                                        return True
                             except Exception:
                                 continue
             return False
@@ -1387,9 +1581,8 @@ class ConsentManager:
                                     is_visible = await element.is_visible()
                                     if is_visible:
                                         await HumanBehavior.random_delay(500, 1500)
-                                        await element.click()
-                                        self.log_manager.log(f'✓ Clicked iframe consent: "{text}"')
-                                        return True
+                                        if await self._click_consent(element, f'iframe: {text}'):
+                                            return True
                             except Exception:
                                 continue
                 except Exception:
@@ -1425,9 +1618,8 @@ class ConsentManager:
                             is_visible = await button.is_visible()
                             if is_visible:
                                 await HumanBehavior.random_delay(500, 1500)
-                                await button.click()
-                                self.log_manager.log(f'✓ Clicked modal consent: "{text}"')
-                                return True
+                                if await self._click_consent(button, text):
+                                    return True
                     except Exception:
                         continue
             return False
@@ -1521,6 +1713,10 @@ class RandomAdClickEngine:
                  custom_random_targets: Optional[List[str]] = None):
         self.log_manager = log_manager
         self.confidence_threshold = confidence_threshold
+        # Hrefs of ads clicked recently (cap 50, then cleared): without
+        # this the bot clicks the same ad on every repeat visit to a
+        # page.
+        self._recently_clicked_ads = set()
 
         # Build a single merged target list from built-in + custom selectors.
         # Duplicates are preserved only once; order: built-ins first, then custom.
@@ -1685,8 +1881,17 @@ class RandomAdClickEngine:
             self.log_manager.log(f'Find ad iframes error: {e}', 'ERROR')
             return []
 
+    async def _ad_href(self, item) -> str:
+        """Best-effort href of a found ad element ('' when it has none)."""
+        try:
+            href = await item['element'].get_attribute('href')
+            return (href or '').strip()
+        except Exception:
+            return ''
+
     async def click_inside_iframe(self, page: Page, iframe_element) -> bool:
         """Search inside an iframe for clickable targets and perform a human-like click."""
+        from playwright.async_api import TimeoutError as PlaywrightTimeoutError
         try:
             # Obtain the content frame of the iframe element
             frame = await iframe_element.content_frame()
@@ -1712,14 +1917,35 @@ class RandomAdClickEngine:
                             y = box['y'] + box['height'] / 2
                             await HumanBehavior.mouse_movement(page, round(x), round(y))
                             await asyncio.sleep(random.uniform(0.1, 0.3))
-                            await element.click()
+                            # Short timeout: a covered element can never
+                            # receive the click (the SERP-click bug) and
+                            # the 30 s default hangs the visit.
+                            try:
+                                frame_url_before = frame.url
+                                await element.click(timeout=10000)
+                            except PlaywrightTimeoutError as click_error:
+                                self.log_manager.log(
+                                    f'iFrame click timed out for "{target_selector}" '
+                                    '(element may be covered): '
+                                    f'{str(click_error)[:120]}', 'WARNING'
+                                )
+                                continue
                             await asyncio.sleep(random.uniform(0.3, 0.8))
 
+                            # Effect check (logged, not a success
+                            # condition): an ad click should normally
+                            # navigate the frame or open a tab.
+                            navigated = frame.url != frame_url_before
                             self.log_manager.log(
                                 f'✓ iFrame click success – target selector: "{target_selector}"'
+                                f' (frame navigated: {navigated})'
                             )
                             return True  # Return immediately on first successful click
-                        except Exception:
+                        except Exception as click_error:
+                            self.log_manager.log(
+                                f'iFrame click failed for "{target_selector}": '
+                                f'{str(click_error)[:120]}', 'WARNING'
+                            )
                             continue
                 except Exception as e:
                     self.log_manager.log(
@@ -1757,15 +1983,32 @@ class RandomAdClickEngine:
                 )
 
                 if elements:
-                    selected = random.choice(elements)
+                    # Prefer an ad not clicked recently: without this
+                    # the bot clicks the same ad on every repeat visit
+                    # to a page. Falls back to the full list when
+                    # everything was clicked recently.
+                    fresh = []
+                    for item in elements:
+                        if await self._ad_href(item) not in self._recently_clicked_ads:
+                            fresh.append(item)
+                    pool = fresh if fresh else elements
+                    selected = random.choice(pool)
                     sel_type = selected.get('selector_type', 'normal')
                     self.log_manager.log(
                         f'Clicking random-ad element (type: {sel_type}, '
                         f'confidence: {selected["confidence"]:.2f}, '
                         f'selector: "{selected["selector"]}")'
                     )
-                    success = await HumanBehavior.natural_click(page, selected['selector'])
+                    # Click the VETTED element handle, not the first
+                    # element matching the selector (natural_click()
+                    # re-queries and can click a different element).
+                    success = await HumanBehavior.natural_click_element(page, selected['element'])
                     if success:
+                        href = await self._ad_href(selected)
+                        if href:
+                            self._recently_clicked_ads.add(href)
+                            if len(self._recently_clicked_ads) > 50:
+                                self._recently_clicked_ads.clear()
                         self.log_manager.log('✓ Random ad click succeeded')
                         return True
                     self.log_manager.log('Random ad element click returned False – will retry', 'WARNING')
@@ -2172,7 +2415,7 @@ class ScriptExecutor:
                         # Inside forLoopElements: a click with no selector
                         # acts on the current matched element.
                         try:
-                            await self.loop_element.click()
+                            await self.loop_element.click(timeout=10000)
                             self.log_manager.log(f'✓ Step {idx + 1}: Clicked loop element #{self.loop_index + 1}')
                         except Exception as e:
                             self.log_manager.log(f'✗ Step {idx + 1}: Click failed on loop element #{self.loop_index + 1}: {e}', 'ERROR')
@@ -2185,9 +2428,15 @@ class ScriptExecutor:
                             is_visible = await self.current_page.is_visible(selector)
                             
                             if is_visible:
-                                # Natural click with human behavior
-                                await HumanBehavior.natural_click(self.current_page, selector)
-                                self.log_manager.log(f'✓ Step {idx + 1}: Clicked {selector} (confidence: {confidence})')
+                                # Natural click with human behavior. The
+                                # return value is the truth: only log a
+                                # success when the click was actually
+                                # dispatched.
+                                clicked = await HumanBehavior.natural_click(self.current_page, selector)
+                                if clicked:
+                                    self.log_manager.log(f'✓ Step {idx + 1}: Clicked {selector} (confidence: {confidence})')
+                                else:
+                                    self.log_manager.log(f'✗ Step {idx + 1}: Click failed on {selector} (timeout, covered or stale element)', 'ERROR')
                             else:
                                 self.log_manager.log(f'✗ Step {idx + 1}: Element not visible: {selector}', 'ERROR')
                         except Exception as e:
@@ -2830,7 +3079,7 @@ class ProxyGeolocation:
                     'ip': 'unknown',
                     'country': 'Unknown',
                     'city': 'Unknown',
-                    'timezone': 'UTC'
+                    'timezone': None
                 }
             
             # Resolve hostname to IP if needed
@@ -2860,9 +3109,9 @@ class ProxyGeolocation:
                                     location_info = {
                                         'ip': ip,
                                         'country': data.get('country', 'Unknown'),
-                                        'countryCode': data.get('countryCode', 'US'),  # 2-letter country code
+                                        'countryCode': data.get('countryCode', ''),  # 2-letter country code; '' = unknown, never guess
                                         'city': data.get('city', 'Unknown'),
-                                        'timezone': data.get('timezone', 'UTC')
+                                        'timezone': data.get('timezone')
                                     }
                                     # Cache the result
                                     self._cache_put(cache_key, location_info)
@@ -2879,7 +3128,7 @@ class ProxyGeolocation:
                 'country': 'Unknown',
                 'countryCode': '',
                 'city': 'Unknown',
-                'timezone': 'UTC'
+                'timezone': None
             }
 
             # Cache the result
@@ -2893,7 +3142,7 @@ class ProxyGeolocation:
                 'country': 'Unknown',
                 'countryCode': '',
                 'city': 'Unknown',
-                'timezone': 'UTC'
+                'timezone': None
             }
 
 
@@ -3165,7 +3414,13 @@ class BrowserManager:
                 user_agent = random.choice(valid_imported_useragents)
                 self.log_manager.log(f'✓ Using imported user agent')
             else:
-                user_agent = profile.user_agent if profile.key != 'desktop' else fingerprint['user_agent']
+                # The profile UA matches the launched browser (desktop
+                # Chrome 158 / Android Chrome 158 Mobile). The random
+                # USER_AGENTS list contains stale versions (Chrome
+                # 100/110) and a random 'android' pick on a desktop run
+                # — both show up on whoer.net as a UA/browser/OS
+                # mismatch.
+                user_agent = profile.user_agent
             
             # Create temporary profile directory that will be cleaned up automatically
             # Use tempfile.mkdtemp to create a unique temporary directory
@@ -3185,7 +3440,15 @@ class BrowserManager:
             self.log_manager.log(f'Engine: {engine_display}')
             self.log_manager.log(f'Profile: {user_data_dir}')
             self.log_manager.log(f'User Agent: {user_agent[:60]}...')
-            self.log_manager.log(f'Timezone: {fingerprint["timezone"]}, Locale: {fingerprint["locale"]}')
+            self.log_manager.log(f'Timezone: {fingerprint["timezone"] or "system"}, Locale: {fingerprint["locale"]}')
+            # Log the anti-leak settings so the user can verify on
+            # whoer.net what was actually applied.
+            self.log_manager.log(
+                'WebRTC: ' + (
+                    'forced through proxy (disable_non_proxied_udp)'
+                    if proxy_config else 'default (no proxy in use)'
+                )
+            )
             if proxy_location:
                 self.log_manager.log(f'✓ Fingerprint MATCHED to proxy location: {proxy_location["country"]}')
             
@@ -3215,13 +3478,21 @@ class BrowserManager:
                     'user_agent': user_agent,
                     'viewport': viewport,
                     'locale': fingerprint['locale'],
-                    'timezone_id': fingerprint['timezone'],
                     'headless': False,
                 }
+                if fingerprint.get('timezone'):
+                    context_options['timezone_id'] = fingerprint['timezone']
+                # else: omit timezone_id — Playwright uses the system
+                # timezone (no proxy, or proxy geo unknown).
                 if profile.key == 'desktop':
                     context_options['viewport'] = viewport
                 if proxy_config:
                     context_options['proxy'] = proxy_config
+                    # Firefox equivalent of the Chromium WebRTC flag:
+                    # only use the proxy for WebRTC (ICE) traffic.
+                    context_options['firefox_user_prefs'] = {
+                        'media.peerconnection.ice.proxy_only': True,
+                    }
                 playwright_browser = self.playwright.firefox
             else:
                 # Chromium (default) – use the Playwright-managed executable.
@@ -3242,11 +3513,14 @@ class BrowserManager:
                     'user_agent': user_agent,
                     'viewport': viewport,
                     'locale': fingerprint['locale'],
-                    'timezone_id': fingerprint['timezone'],
                     'headless': False,  # ALWAYS VISIBLE - headless mode removed completely
                     'ignore_default_args': ['--enable-automation'],  # Remove automation flag
                     'args': chromium_args
                 }
+                if fingerprint.get('timezone'):
+                    context_options['timezone_id'] = fingerprint['timezone']
+                # else: omit timezone_id — Playwright uses the system
+                # timezone (no proxy, or proxy geo unknown).
                 context_options.update({
                     'is_mobile': profile.is_mobile,
                     'has_touch': profile.has_touch,
@@ -3261,6 +3535,10 @@ class BrowserManager:
                     ])
                 if proxy_config:
                     context_options['proxy'] = proxy_config
+                    # Force WebRTC (STUN) through the proxy so the real
+                    # IP is never exposed by WebRTC while the proxy IP
+                    # is used for the connection (whoer.net leak).
+                    chromium_args.append('--force-webrtc-ip-handling-policy=disable_non_proxied_udp')
                 else:
                     # Force a direct connection: without this, Chromium
                     # inherits the OS system proxy (e.g. a stale
@@ -3319,12 +3597,20 @@ class BrowserManager:
                 raise
             
             # Inject navigator properties via init script
+            # navigator.platform must agree with the fingerprint: the
+            # OS derives it from the real machine (Win32), so an Android
+            # profile would otherwise report a desktop platform under a
+            # mobile UA (whoer.net OS mismatch).
+            _platform_js = 'Win32' if profile.key == 'desktop' else 'Linux armv8l'
             await context.add_init_script(f"""
                 Object.defineProperty(navigator, 'hardwareConcurrency', {{
                     get: () => {fingerprint['hardware_concurrency']}
                 }});
                 Object.defineProperty(navigator, 'webdriver', {{
                     get: () => undefined
+                }});
+                Object.defineProperty(navigator, 'platform', {{
+                    get: () => '{_platform_js}'
                 }});
             """)
             
@@ -4149,6 +4435,27 @@ class AutomationWorker(QObject):
         else:
             self.emit_log(f'Automatic Chrome zoom enabled ({zoom_percent}%).')
     
+    async def _stop_all(self):
+        """Cancel every pending task on the worker loop, then close all
+        browsers. Runs on the worker loop (scheduled by stop())."""
+        try:
+            pending = [
+                task for task in asyncio.all_tasks()
+                if task is not asyncio.current_task() and not task.done()
+            ]
+            for task in pending:
+                task.cancel()
+            if pending:
+                await asyncio.wait_for(
+                    asyncio.gather(*pending, return_exceptions=True), timeout=10
+                )
+        except Exception:
+            pass
+        try:
+            await self.browser_manager.force_close_all()
+        except Exception:
+            pass
+
     def stop(self):
         """Stop the automation immediately and forcefully."""
         self.running = False
@@ -4171,9 +4478,11 @@ class AutomationWorker(QObject):
         # on the GUI thread, so it cannot await it directly).
         loop = getattr(self, '_event_loop', None)
         if loop is not None and loop.is_running():
-            asyncio.run_coroutine_threadsafe(
-                self.browser_manager.force_close_all(), loop
-            )
+            # Schedule the full stop (cancel every pending task, then
+            # force-close all browsers) on the worker loop. Nothing
+            # relaunches after this: every launch site re-checks the
+            # running flag before opening a browser.
+            asyncio.run_coroutine_threadsafe(self._stop_all(), loop)
             self.emit_log('✓ Force-close requested for all browsers')
         else:
             self.emit_log('⚠ No running worker event loop — browsers may stay open', 'WARNING')
@@ -4465,6 +4774,33 @@ class AutomationWorker(QObject):
             self.emit_log(f'Error in CAPTCHA detection: {e}', 'ERROR')
             return False
     
+    async def _open_url_in_new_tab(self, context, url: str):
+        """Open a URL directly in a new tab of the given (proxied) context.
+
+        Returns the new Page, or None when the tab or the navigation
+        fails. This is the primary way a search-result link is opened:
+        a physical click on a SERP element is unreliable (another
+        element can intercept pointer events and the click times out
+        after 30 s), while direct navigation never depends on the
+        element being clickable.
+        """
+        from playwright.async_api import Error as PlaywrightError, TimeoutError as PlaywrightTimeoutError
+        try:
+            new_page = await context.new_page()
+        except (PlaywrightError, PlaywrightTimeoutError) as tab_error:
+            self.emit_log(f'Could not open a new tab for {url[:80]}: {tab_error}', 'WARNING')
+            return None
+        try:
+            await new_page.goto(url, wait_until='domcontentloaded', timeout=30000)
+        except (PlaywrightError, PlaywrightTimeoutError) as nav_error:
+            self.emit_log(f'Direct navigation failed for {url[:80]}: {nav_error}', 'WARNING')
+            try:
+                await new_page.close()
+            except Exception:
+                pass
+            return None
+        return new_page
+
     async def handle_search_visit(self, context: BrowserContext, target_domain: str, keyword: str, search_engine: str = 'Google'):
         """Handle search visit - search on selected engine, find target domain, and click it.
         
@@ -4606,19 +4942,28 @@ class AutomationWorker(QObject):
 
         self.emit_log(f'[INFO] Search visit using {search_engine}')
         self.emit_log(f'[INFO] Keyword: "{keyword}" | Target: "{target_domain_clean}"')
+        # Log which proxy (if any) this search visit uses, so a search
+        # that fails on a proxy can be traced to it (B1 fix).
+        _search_proxy = getattr(context, '_proxy_config', None)
+        if _search_proxy:
+            self.emit_log(f'[INFO] Search visit via proxy: {self.browser_manager.proxy_manager.mask_proxy_for_logging(_search_proxy)}')
+        else:
+            self.emit_log('[INFO] Search visit with a direct connection (no proxy)')
         
         # Create a NEW page/tab for search engine
         self.emit_log(f'Creating new tab for {search_engine}...')
         page = await context.new_page()
         
         try:
-            # (a) Google primary path: navigate straight to the search-URL
-            # (results page), not the homepage. The homepage is only a
-            # fallback — google.com often redirects to consent.google.com
-            # or serves no search box to automated browsers, which used
-            # to stall the visit in the search-box wait below.
+            # (a) Direct search-URL primary path: navigate straight to
+            # the search-URL (results page), not the homepage. The
+            # homepage is only a fallback — google.com often redirects
+            # to consent.google.com or serves no search box to automated
+            # browsers, which used to stall the visit in the search-box
+            # wait below. Every engine with a search_url_template takes
+            # this path (Google, Bing, Yahoo, DuckDuckGo, Yandex, Baidu).
             direct_search_url = None
-            if search_engine == 'Google' and keyword and keyword.strip():
+            if engine_config.get('search_url_template') and keyword and keyword.strip():
                 direct_search_url = engine_config['search_url_template'].format(
                     q=quote_plus(keyword.strip())
                 )
@@ -4662,30 +5007,29 @@ class AutomationWorker(QObject):
             await asyncio.sleep(random.uniform(3, 5))
             self.emit_log(f'✓ {search_engine} loaded successfully')
 
-            # (a) Google primary path, continued: the direct search URL
-            # above should already show results. Check the block state
-            # first (b), then look for results — if they are there the
-            # whole homepage-typing flow below is skipped.
+            # (a) Direct search-URL path, continued: the direct search
+            # URL above should already show results. Check the Google
+            # block state first (b), then look for results — if they
+            # are there the whole homepage-typing flow below is skipped.
             direct_results_ready = False
             reload_used = False
-            if search_engine == 'Google':
-                if await _google_block_state() == 'blocked':
-                    await page.close()
-                    return None
-                if direct_search_url:
-                    for selector in engine_config['results_selector']:
-                        try:
-                            await page.wait_for_selector(selector, state='visible', timeout=10000)
-                            direct_results_ready = True
-                            self.emit_log(f'✓ Google results loaded directly: {selector}')
-                            break
-                        except (PlaywrightError, PlaywrightTimeoutError):
-                            continue
-                    if not direct_results_ready:
-                        self.emit_log(
-                            f'Direct Google search URL did not render results — falling back to homepage typing. {await _page_state()}',
-                            'WARNING',
-                        )
+            if search_engine == 'Google' and await _google_block_state() == 'blocked':
+                await page.close()
+                return None
+            if direct_search_url:
+                for selector in engine_config['results_selector']:
+                    try:
+                        await page.wait_for_selector(selector, state='visible', timeout=10000)
+                        direct_results_ready = True
+                        self.emit_log(f'✓ {search_engine} results loaded directly: {selector}')
+                        break
+                    except (PlaywrightError, PlaywrightTimeoutError):
+                        continue
+                if not direct_results_ready:
+                    self.emit_log(
+                        f'Direct {search_engine} search URL did not render results — falling back to homepage typing. {await _page_state()}',
+                        'WARNING',
+                    )
             
             if not direct_results_ready:
                 if direct_search_url:
@@ -4792,7 +5136,31 @@ class AutomationWorker(QObject):
                 # Type keyword like a human (character by character with random delay)
                 self.emit_log(f'Typing search keyword: "{keyword}"...')
                 await page.type(search_selector, keyword, delay=random.randint(80, 150))
-            
+
+                # Verify the keyword actually landed in the box: a
+                # mistyped / swallowed value searches the wrong thing.
+                # If the box is empty or wrong, clear and retype once.
+                try:
+                    typed_value = await page.input_value(search_selector)
+                except (PlaywrightError, PlaywrightTimeoutError):
+                    typed_value = ''
+                if typed_value.strip() != keyword.strip():
+                    self.emit_log(
+                        f'Typed value mismatch ("{typed_value[:40]}" != "{keyword[:40]}") — retyping once',
+                        'WARNING',
+                    )
+                    try:
+                        await page.fill(search_selector, '')
+                        await page.type(search_selector, keyword, delay=random.randint(80, 150))
+                        typed_value = await page.input_value(search_selector)
+                    except (PlaywrightError, PlaywrightTimeoutError) as retype_error:
+                        self.emit_log(f'Retype failed: {retype_error}', 'WARNING')
+                if typed_value.strip() != keyword.strip():
+                    self.emit_log(
+                        f'Keyword not in search box after retype ("{typed_value[:40]}") — submitting anyway',
+                        'WARNING',
+                    )
+
                 # Press Enter to search
                 self.emit_log('Pressing Enter to search...')
                 await asyncio.sleep(random.uniform(0.5, 1.0))
@@ -4966,31 +5334,31 @@ class AutomationWorker(QObject):
                 real_url = found_url
             
             if found_link:
-                # Click the found link to open in a NEW TAB
-                self.emit_log('Clicking on target domain link to open in new tab...')
+                # Open the target in a NEW TAB. Direct navigation is the
+                # PRIMARY method: a physical click is unreliable on SERPs
+                # — an overlay element can intercept pointer events and
+                # the click then times out after 30 s (Bing b_algoheader).
+                # The click is only a fallback when direct navigation
+                # fails.
+                self.emit_log('Opening target domain link in a new tab...')
                 try:
                     # Get the href before clicking
                     href = await found_link.get_attribute('href')
-                    
+
                     # For Bing redirects, use the extracted real_url if available
                     url_to_open = real_url if real_url and real_url.startswith('http') else href
-                    
-                    # Open in a new tab by using Ctrl+Click (modifier key)
+                    if not url_to_open:
+                        self.emit_log('Found link has no usable URL — aborting search visit', 'ERROR')
+                        await page.close()
+                        return None
+
                     self.emit_log(f'Opening target domain in new tab: {url_to_open[:80]}...')
-                    
-                    # Method 1: Try Ctrl+Click to open in new tab
-                    try:
-                        await found_link.click(modifiers=['Control'])
-                        self.emit_log('✓ Ctrl+Click executed - opening in new tab')
+
+                    # Method 1 (primary): open the URL directly in a new tab.
+                    new_page = await self._open_url_in_new_tab(context, url_to_open)
+                    if new_page is not None:
                         await asyncio.sleep(random.uniform(2, 3))
-                    except (PlaywrightError, PlaywrightTimeoutError) as ctrl_click_error:
-                        self.emit_log(f'Ctrl+Click failed ({url_to_open[:80]}...): {ctrl_click_error}', 'WARNING')
-                        # Method 2: Fallback - create new page and navigate directly
-                        self.emit_log('Ctrl+Click failed, using direct new tab method...')
-                        new_page = await context.new_page()
-                        await new_page.goto(url_to_open, wait_until='domcontentloaded', timeout=30000)
-                        await asyncio.sleep(random.uniform(3, 5))
-                        
+
                         # Handle consent popups on target domain in new tab
                         self.emit_log('Checking target domain for consent popups...')
                         try:
@@ -4998,12 +5366,25 @@ class AutomationWorker(QObject):
                             await temp_consent_manager.handle_consents(new_page, max_retries=2)
                         except Exception as consent_error:
                             self.emit_log(f'Consent handling note: {consent_error}', 'DEBUG')
-                        
+
                         self.emit_log('✓ Successfully opened target domain in new tab')
-                        
+
                         # Close the search results page and return the new page
                         await page.close()
                         return new_page
+
+                    # Method 2 (fallback): Ctrl+Click to open in a new tab.
+                    # Short timeout: a covered element can never receive
+                    # the click, so fail fast instead of hanging 30 s.
+                    self.emit_log('Direct navigation failed, trying Ctrl+Click...')
+                    try:
+                        await found_link.click(modifiers=['Control'], timeout=10000)
+                        self.emit_log('✓ Ctrl+Click executed - opening in new tab')
+                        await asyncio.sleep(random.uniform(2, 3))
+                    except (PlaywrightError, PlaywrightTimeoutError) as ctrl_click_error:
+                        self.emit_log(f'Ctrl+Click failed too ({url_to_open[:80]}...): {ctrl_click_error}', 'ERROR')
+                        await page.close()
+                        return None
                     
                     # If Ctrl+Click succeeded, find the newly opened tab
                     all_pages = context.pages
@@ -5255,11 +5636,22 @@ class AutomationWorker(QObject):
                                         y = int(box['y'] + box['height'] / 2)
                                         await page.mouse.move(x, y)
                                         await asyncio.sleep(random.uniform(0.3, 0.8))
-                                    
-                                    await content_link.click()
+
+                                    # Short timeout: a covered link can never
+                                    # receive the click (the SERP-click bug).
+                                    url_before = page.url
+                                    await content_link.click(timeout=10000)
                                     await asyncio.sleep(random.uniform(3, 6))
-                                    pages_visited += 1
-                                    interactions_count += 1
+                                    # Only count the visit when the click
+                                    # actually navigated somewhere.
+                                    if page.url != url_before:
+                                        pages_visited += 1
+                                        interactions_count += 1
+                                    else:
+                                        self.emit_log(
+                                            f'Content link clicked but page did not navigate ({href[:60]}...)',
+                                            'WARNING',
+                                        )
                                     
                                     # Handle consents on new page
                                     consent_manager = ConsentManager(self.log_manager)
@@ -5310,6 +5702,13 @@ class AutomationWorker(QObject):
             # Create browser context
             worker_count = num_concurrent if num_concurrent is not None else self._get_concurrent_worker_count()
             window_bounds = self._get_grid_window_bounds(profile_num, worker_count)
+            # Stop gate: re-check the running flag immediately before
+            # launching a browser. The slot loop checks it at the top,
+            # but Stop can land between that check and this launch —
+            # without this, a browser opens after Stop was pressed.
+            if not self.running:
+                self.emit_log(f'[Browser {profile_num}] Stop requested — not launching a browser', 'INFO')
+                return False
             self.emit_log(f'[Browser {profile_num}] Launching...')
             context = await self.browser_manager.create_context(
                 platform,
@@ -5624,7 +6023,7 @@ class AutomationWorker(QObject):
                         # Select a random product from visible ones
                         product = random.choice(visible_products)
                         await HumanBehavior.random_delay(1000, 2000)
-                        await product.click()
+                        await product.click(timeout=10000)
                         self.emit_log(f'AI Shopping: Clicked product (selector: {selector[:40]}...)')
                         return True
                         
@@ -5648,7 +6047,7 @@ class AutomationWorker(QObject):
                         for elem in elements:
                             if await elem.is_visible():
                                 await HumanBehavior.random_delay(1000, 2000)
-                                await elem.click()
+                                await elem.click(timeout=10000)
                                 self.emit_log(f'AI Shopping: Clicked item (alternative selector)')
                                 return True
                 except (PlaywrightError, PlaywrightTimeoutError) as selector_error:
@@ -5711,7 +6110,7 @@ class AutomationWorker(QObject):
                                     return True
                         else:
                             # Handle button/radio
-                            await size_elem.click()
+                            await size_elem.click(timeout=10000)
                             self.emit_log('AI Shopping: Clicked size option')
                             return True
                             
@@ -5780,7 +6179,7 @@ class AutomationWorker(QObject):
                                     return True
                         else:
                             # Handle button/swatch/radio
-                            await color_elem.click()
+                            await color_elem.click(timeout=10000)
                             self.emit_log('AI Shopping: Clicked color option')
                             return True
                             
@@ -5832,7 +6231,7 @@ class AutomationWorker(QObject):
                     for elem in elements:
                         if await elem.is_visible():
                             await HumanBehavior.random_delay(1000, 2000)
-                            await elem.click()
+                            await elem.click(timeout=10000)
                             self.emit_log(f'AI Shopping: Clicked Add to Cart button')
                             return True
                             
@@ -5882,7 +6281,7 @@ class AutomationWorker(QObject):
                     element = await page.query_selector(selector)
                     if element and await element.is_visible():
                         await HumanBehavior.random_delay(1000, 2000)
-                        await element.click()
+                        await element.click(timeout=10000)
                         self.emit_log('AI Shopping: Navigated to cart')
                         return True
                         
@@ -5927,7 +6326,7 @@ class AutomationWorker(QObject):
                     element = await page.query_selector(selector)
                     if element and await element.is_visible():
                         await HumanBehavior.random_delay(1000, 2000)
-                        await element.click()
+                        await element.click(timeout=10000)
                         self.emit_log('AI Shopping: Proceeded to checkout')
                         return True
                         
@@ -6083,9 +6482,15 @@ class AutomationWorker(QObject):
                     # Check if element is still attached and visible
                     if await element.is_visible():
                         await HumanBehavior.random_delay(1000, 2000)
+                        url_before = page.url
                         await element.click(timeout=3000)
-                        self.emit_log(f'Performed random click {i+1}/{num_clicks}')
                         await asyncio.sleep(random.uniform(1, 2))
+                        # Say what actually happened: a click that
+                        # navigated vs one that stayed on the page.
+                        if page.url != url_before:
+                            self.emit_log(f'Performed random click {i+1}/{num_clicks} (navigated to {page.url[:60]}...)')
+                        else:
+                            self.emit_log(f'Performed random click {i+1}/{num_clicks} (stayed on page)')
 
                         # Remove clicked element from list
                         all_clickable.remove(element)
@@ -6147,8 +6552,9 @@ class AutomationWorker(QObject):
             # Time-based human scrolling behavior with highlighting and continuous consent monitoring
             self.emit_log(f'[Visit {visit_num}] Starting browsing for {min_time_spend}-{max_time_spend}s with scrolling...')
             consent_mgr = consent_manager if enable_consent else None
-            await HumanBehavior.time_based_browsing(page, min_time_spend, max_time_spend, enable_highlight, 
-                                                   consent_mgr, self.log_manager)
+            await HumanBehavior.time_based_browsing(page, min_time_spend, max_time_spend, enable_highlight,
+                                                   consent_mgr, self.log_manager,
+                                                   should_stop=lambda: not self.running)
             
             # Random ad clicking (if enabled)
             if random_ad_clicking_enabled:
@@ -6215,6 +6621,13 @@ class AutomationWorker(QObject):
             engine = engines[profile_num % len(engines)]
             worker_count = num_concurrent if num_concurrent is not None else self._get_concurrent_worker_count()
             window_bounds = self._get_grid_window_bounds(profile_num, worker_count)
+            # Stop gate: re-check the running flag immediately before
+            # launching a browser. The slot loop checks it at the top,
+            # but Stop can land between that check and this launch —
+            # without this, a browser opens after Stop was pressed.
+            if not self.running:
+                self.emit_log(f'[Browser {profile_num}] Stop requested — not launching a browser', 'INFO')
+                return False
             self.emit_log(f'[Browser {profile_num}] Launching...')
             context = await self.browser_manager.create_context(
                 platform,
@@ -6359,6 +6772,10 @@ class AutomationWorker(QObject):
             worker_count = self._get_concurrent_worker_count()
             window_bounds = self._get_grid_window_bounds(browser_num, worker_count)
             self.emit_log(f'Creating browser context for browser {browser_num}...')
+            # Stop gate: do not launch a browser after Stop was pressed.
+            if not self.running:
+                self.emit_log(f'[Browser {browser_num}] Stop requested — not launching a browser', 'INFO')
+                return False
             context = await self.browser_manager.create_context(
                 platform,
                 window_bounds=window_bounds,
@@ -7210,8 +7627,44 @@ class AutomationWorker(QObject):
         try:
             loop.run_until_complete(self.run_automation())
         finally:
+            # Clean shutdown BEFORE closing the loop: close every browser,
+            # stop Playwright (its driver connection/transport tasks must
+            # finish first) and cancel/await any pending tasks. Closing
+            # the loop first destroys those tasks mid-flight ("Task was
+            # destroyed but it is pending!" + "Event loop is closed").
+            try:
+                loop.run_until_complete(self._shutdown_cleanly())
+            except Exception:
+                pass
             self._event_loop = None
             loop.close()
+
+    async def _shutdown_cleanly(self):
+        """Close browsers, stop Playwright and drain pending tasks.
+
+        Called from run() after run_automation() returns (or raises) and
+        before the event loop is closed. Every step is best-effort with a
+        short timeout so a hung browser close can never block shutdown.
+        """
+        try:
+            await asyncio.wait_for(self.browser_manager.force_close_all(), timeout=5)
+        except Exception:
+            pass
+        try:
+            await asyncio.wait_for(self.browser_manager.close(), timeout=5)
+        except Exception:
+            pass
+        # Cancel anything still pending (zoom listeners, a force-close
+        # scheduled by stop(), ...) and await it so no task is destroyed
+        # while pending.
+        pending = [
+            task for task in asyncio.all_tasks()
+            if task is not asyncio.current_task() and not task.done()
+        ]
+        for task in pending:
+            task.cancel()
+        if pending:
+            await asyncio.gather(*pending, return_exceptions=True)
 
 
 # ============================================================================
@@ -11386,6 +11839,10 @@ class AppGUI(QMainWindow):
 
 def main():
     """Main application entry point."""
+    # UTF-8 first: Windows defaults stdout/stderr to cp1252, which
+    # cannot encode the emoji in log messages (see
+    # _configure_utf8_output). Must run before any logging setup.
+    _configure_utf8_output()
     configure_browser_environment()
     base_dir = app_data_path()
     configure_startup_logging(base_dir)
