@@ -9265,8 +9265,10 @@ class AppGUI(QMainWindow):
         
         self.log_display = QTextEdit()
         self.log_display.setReadOnly(True)
-        # Bound log memory on long runs (P3-17).
-        self.log_display.setMaximumBlockCount(5000)
+        # Bound log memory on long runs (P3-17). QTextEdit has no
+        # setMaximumBlockCount (that is QPlainTextEdit-only) — the limit
+        # lives on its QTextDocument instead.
+        self.log_display.document().setMaximumBlockCount(5000)
         self.log_display.setAcceptRichText(True)
         self.log_display.setUndoRedoEnabled(False)
         self.log_display.setLineWrapMode(QTextEdit.NoWrap)
