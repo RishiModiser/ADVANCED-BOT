@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import json
+import sys
 from pathlib import Path
 from typing import Optional
 
@@ -18,6 +20,23 @@ from PySide6.QtWidgets import (
 )
 
 from license_client import LicenseClient, LicenseConfigurationError, LicenseResult, SecureActivationStore
+
+
+_FALLBACK_APP_VERSION = "5.2.1"
+
+
+def _load_app_version() -> str:
+    """Read the app version from version.json (single source of truth).
+
+    Falls back to the pinned version when the file is missing or unreadable.
+    """
+    try:
+        base = Path(getattr(sys, "_MEIPASS", Path(__file__).resolve().parent))
+        data = json.loads((base / "version.json").read_text(encoding="utf-8"))
+        version = str(data.get("version", "")).strip()
+        return version or _FALLBACK_APP_VERSION
+    except Exception:
+        return _FALLBACK_APP_VERSION
 
 
 class _VerificationWorker(QObject):
@@ -48,7 +67,7 @@ class ActivationDialog(QDialog):
         license_config_path: Optional[Path] = None,
     ) -> None:
         super().__init__(parent)
-        self.setWindowTitle("HumanexBot v5.0 - Activation Required")
+        self.setWindowTitle(f"HumanexBot v{_load_app_version()} - Activation Required")
         self.setWindowIcon(QIcon(str(icon_path))) if icon_path and icon_path.exists() else None
         self.setModal(True)
         self.setFixedSize(460, 430)
@@ -99,7 +118,7 @@ class ActivationDialog(QDialog):
             logo.setPixmap(QPixmap(str(logo_path)).scaled(84, 84, Qt.KeepAspectRatio, Qt.SmoothTransformation))
             logo.setAlignment(Qt.AlignCenter)
             layout.addWidget(logo)
-        eyebrow = QLabel("HUMANEXBOT  •  VERSION 5.0")
+        eyebrow = QLabel(f"HUMANEXBOT  •  VERSION {_load_app_version()}")
         eyebrow.setObjectName("eyebrow")
         eyebrow.setAlignment(Qt.AlignCenter)
         layout.addWidget(eyebrow)

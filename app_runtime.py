@@ -106,16 +106,31 @@ class SingleInstance:
 
     def acquire(self) -> bool:
         self.path.parent.mkdir(parents=True, exist_ok=True)
-        for _ in range(2):
+        for _ in range(3):
             try:
-                self._handle = self.path.open("x", encoding="ascii")
+                # "x+" creates exclusively (atomic) and allows re-reading
+                # the file through the same handle for the ownership check.
+                self._handle = self.path.open("x+", encoding="ascii")
                 self._handle.write(str(os.getpid()))
                 self._handle.flush()
-                self._owns_lock = True
-                return True
             except FileExistsError:
                 if not self._remove_stale_lock():
                     return False
+                continue
+            # Re-check ownership: another process may have replaced the
+            # lock between our stale-removal and creation. Only claim the
+            # lock if the file still contains our own pid.
+            try:
+                self._handle.seek(0)
+                owner = self._handle.read().strip()
+            except OSError:
+                owner = None
+            if owner != str(os.getpid()):
+                self._handle.close()
+                self._handle = None
+                return False
+            self._owns_lock = True
+            return True
         return False
 
     def _remove_stale_lock(self) -> bool:
@@ -124,6 +139,15 @@ class SingleInstance:
         except (FileNotFoundError, OSError, ValueError):
             pid = None
         if pid and _process_is_running(pid):
+            return False
+        # Re-read immediately before unlinking so we only remove the
+        # stale lock we just checked — not a fresh lock another process
+        # may have created in the meantime.
+        try:
+            current = int(self.path.read_text(encoding="ascii").strip())
+        except (FileNotFoundError, OSError, ValueError):
+            current = None
+        if current != pid:
             return False
         try:
             self.path.unlink()

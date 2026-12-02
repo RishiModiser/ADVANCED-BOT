@@ -27,6 +27,39 @@ except ImportError:
     CRYPTO_AVAILABLE = False
 
 
+# Encrypted-blob format (encrypt_bytes / decrypt_bytes, and the cookie
+# cache in humanexbot_v5.py):
+#   bytes 0..3  magic b'HXB1' ("Humanex Bot" envelope)
+#   byte  4     format version (currently 1)
+#   bytes 5..   Fernet token (AES-128-CBC + HMAC-SHA256, as produced by
+#               cryptography.fernet)
+# The magic + version let callers tell an encrypted blob apart from a
+# legacy plaintext file without trying to decrypt it. The PBKDF2 salt
+# is NOT stored in the blob: the key is derived from the HWID (or a
+# caller-supplied password) plus the per-install salt persisted in the
+# security dir (pbkdf2.salt), exactly as encrypt_config/decrypt_config
+# do. A blob therefore decrypts only on the install that created it;
+# if the salt file is lost or regenerated, old blobs are undecryptable
+# and callers must treat them as corrupt.
+ENCRYPTED_MAGIC = b'HXB1'
+ENCRYPTED_FORMAT_VERSION = 1
+_ENCRYPTED_HEADER_LEN = len(ENCRYPTED_MAGIC) + 1
+
+
+def is_encrypted_blob(data) -> bool:
+    """True if *data* starts with the encrypted-blob magic header.
+
+    A blob with a newer, unknown version byte still counts as encrypted
+    (it is detectable as such, just not decryptable by this version);
+    decrypt_bytes() rejects the version explicitly.
+    """
+    return (
+        isinstance(data, (bytes, bytearray))
+        and len(data) > _ENCRYPTED_HEADER_LEN
+        and bytes(data[:len(ENCRYPTED_MAGIC)]) == ENCRYPTED_MAGIC
+    )
+
+
 
 class SecurityManager:
     """
@@ -51,6 +84,7 @@ class SecurityManager:
         self.hwid_file = self.security_dir / "hwid.dat"
         self.config_file = self.security_dir / "config.enc"
         self.integrity_file = self.security_dir / "integrity.json"
+        self.salt_file = self.security_dir / "pbkdf2.salt"
         
         self._master_key = None
         self._session_token = None
@@ -171,7 +205,54 @@ class SecurityManager:
         
         return self.generate_hardware_id()
     
-    def encrypt_config(self, config_data: Dict[str, Any], 
+    def _get_or_create_salt(self) -> bytes:
+        """Return the per-install PBKDF2 salt, generating it once.
+
+        The salt is random per install and persisted in the security dir.
+        It is NOT derived from the app name, so two installs derive
+        different keys from the same hardware ID / password.
+        """
+        try:
+            if self.salt_file.exists():
+                salt = base64.b64decode(self.salt_file.read_bytes())
+                if len(salt) >= 16:
+                    return salt
+        except Exception:
+            pass
+        salt = secrets.token_bytes(32)
+        try:
+            self.salt_file.write_bytes(base64.b64encode(salt))
+        except Exception:
+            pass
+        return salt
+
+    def _stored_salt(self) -> Optional[bytes]:
+        """Return the persisted per-install salt, or None if never created."""
+        try:
+            if self.salt_file.exists():
+                salt = base64.b64decode(self.salt_file.read_bytes())
+                if len(salt) >= 16:
+                    return salt
+        except Exception:
+            pass
+        return None
+
+    @staticmethod
+    def _legacy_salt(app_name: str) -> bytes:
+        """Salt used by configs encrypted before per-install salts existed."""
+        return app_name.encode()
+
+    def _derive_key(self, key_source: str, salt: bytes) -> bytes:
+        """Derive a Fernet key from key material and a salt (PBKDF2)."""
+        kdf = PBKDF2HMAC(
+            algorithm=hashes.SHA256(),
+            length=32,
+            salt=salt,
+            iterations=100000,
+        )
+        return base64.urlsafe_b64encode(kdf.derive(key_source.encode()))
+
+    def encrypt_config(self, config_data: Dict[str, Any],
                       password: Optional[str] = None) -> bool:
         """
         Encrypt configuration data.
@@ -193,18 +274,11 @@ class SecurityManager:
         try:
             # Use password or hardware ID as key source
             key_source = password or self.get_hardware_id()
-            
-            # Derive encryption key using PBKDF2
-            kdf = PBKDF2HMAC(
-                algorithm=hashes.SHA256(),
-                length=32,
-                salt=self.app_name.encode(),
-                iterations=100000,
-            )
-            key = base64.urlsafe_b64encode(
-                kdf.derive(key_source.encode())
-            )
-            
+
+            # Per-install random salt (generated once, persisted in the
+            # security dir); never the static app name.
+            key = self._derive_key(key_source, self._get_or_create_salt())
+
             # Encrypt data
             fernet = Fernet(key)
             json_data = json.dumps(config_data)
@@ -243,31 +317,179 @@ class SecurityManager:
         try:
             # Use password or hardware ID as key source
             key_source = password or self.get_hardware_id()
-            
-            # Derive decryption key
-            kdf = PBKDF2HMAC(
-                algorithm=hashes.SHA256(),
-                length=32,
-                salt=self.app_name.encode(),
-                iterations=100000,
-            )
-            key = base64.urlsafe_b64encode(
-                kdf.derive(key_source.encode())
-            )
-            
-            # Decrypt data
-            fernet = Fernet(key)
+
+            # Try the per-install salt first; fall back to the legacy
+            # static (app-name) salt so configs encrypted before the
+            # per-install salt existed can still be decrypted.
+            salts = [self._stored_salt(), self._legacy_salt(self.app_name)]
+            salts = [s for s in salts if s is not None]
+            # Deduplicate while preserving order.
+            seen = set()
+            salts = [s for s in salts if not (s in seen or seen.add(s))]
+
             with open(self.config_file, 'rb') as f:
                 encrypted = f.read()
-            
-            decrypted = fernet.decrypt(encrypted)
-            json_data = decrypted.decode()
-            return json.loads(json_data)
-            
+
+            last_error = None
+            for salt in salts:
+                try:
+                    key = self._derive_key(key_source, salt)
+                    fernet = Fernet(key)
+                    decrypted = fernet.decrypt(encrypted)
+                    return json.loads(decrypted.decode())
+                except Exception as e:  # InvalidToken or bad payload; try next salt
+                    last_error = e
+                    continue
+
+            raise last_error if last_error is not None else ValueError(
+                "decryption failed with all known salts"
+            )
+
         except Exception as e:
             self._log_security_event("decryption_error", {"error": str(e)})
             return None
-    
+
+    def _try_decrypt_token(self, token: bytes, key_source: str) -> Optional[bytes]:
+        """Decrypt a raw Fernet token, trying each known salt in turn.
+
+        Returns the plaintext bytes, or None if no salt decrypts it.
+        (The per-install salt first; the legacy static app-name salt
+        second, for data encrypted before per-install salts existed.)
+        """
+        salts = [self._stored_salt(), self._legacy_salt(self.app_name)]
+        salts = [s for s in salts if s is not None]
+        # Deduplicate while preserving order.
+        seen = set()
+        salts = [s for s in salts if not (s in seen or seen.add(s))]
+
+        last_error = None
+        for salt in salts:
+            try:
+                key = self._derive_key(key_source, salt)
+                return Fernet(key).decrypt(token)
+            except Exception as e:  # InvalidToken or bad payload; try next salt
+                last_error = e
+                continue
+
+        if last_error is not None:
+            self._log_security_event("decryption_error", {"error": str(last_error)})
+        return None
+
+    def encrypt_bytes(self, plaintext: bytes,
+                      password: Optional[str] = None) -> Optional[bytes]:
+        """
+        Encrypt arbitrary bytes to an encrypted blob.
+
+        General-purpose counterpart to encrypt_config(), which only
+        writes to this manager's own fixed config file: the caller
+        decides where the returned blob is stored (e.g. the cookie
+        cache). Format is ENCRYPTED_MAGIC + version byte + Fernet
+        token; see the module constants above. The key is derived
+        from the hardware ID (or *password* if given) plus the
+        per-install PBKDF2 salt, exactly as encrypt_config() does.
+
+        Returns the encrypted blob, or None if the cryptography
+        package is unavailable or encryption fails.
+        """
+        if not CRYPTO_AVAILABLE:
+            self._log_security_event(
+                "encryption_error",
+                {"error": "cryptography package is unavailable"},
+            )
+            return None
+
+        try:
+            key_source = password or self.get_hardware_id()
+            key = self._derive_key(key_source, self._get_or_create_salt())
+            token = Fernet(key).encrypt(bytes(plaintext))
+            return ENCRYPTED_MAGIC + bytes([ENCRYPTED_FORMAT_VERSION]) + token
+        except Exception as e:
+            self._log_security_event("encryption_error", {"error": str(e)})
+            return None
+
+    def decrypt_bytes(self, blob: bytes,
+                      password: Optional[str] = None) -> Optional[bytes]:
+        """
+        Decrypt a blob produced by encrypt_bytes().
+
+        Returns the plaintext bytes, or None when the blob is not in
+        the encrypted format (check is_encrypted_blob() first to tell
+        that case apart), its version is unsupported, the cryptography
+        package is unavailable, or no known salt decrypts it
+        (corrupt/truncated blob, or a blob from another install).
+        """
+        if not is_encrypted_blob(blob):
+            return None
+
+        if blob[len(ENCRYPTED_MAGIC)] != ENCRYPTED_FORMAT_VERSION:
+            self._log_security_event("decryption_error", {
+                "error": (
+                    "unsupported encrypted-blob version "
+                    f"{blob[len(ENCRYPTED_MAGIC)]}"
+                ),
+            })
+            return None
+
+        if not CRYPTO_AVAILABLE:
+            self._log_security_event(
+                "decryption_error",
+                {"error": "cryptography package is unavailable"},
+            )
+            return None
+
+        try:
+            key_source = password or self.get_hardware_id()
+            token = bytes(blob[_ENCRYPTED_HEADER_LEN:])
+            return self._try_decrypt_token(token, key_source)
+        except Exception as e:
+            self._log_security_event("decryption_error", {"error": str(e)})
+            return None
+
+    def encrypt_file(self, source_path, destination_path,
+                     password: Optional[str] = None) -> bool:
+        """
+        Encrypt a file's bytes to an explicit destination path.
+
+        Thin wrapper over encrypt_bytes(): reads *source_path*,
+        encrypts it, and writes the blob to *destination_path*.
+        The destination is only written after encryption succeeds,
+        so a failure never leaves plaintext (or a partial blob) at
+        the destination. Returns True on success, False on any
+        failure. File permissions on the destination are the caller's
+        job (e.g. 0o600 for session data).
+        """
+        try:
+            plaintext = Path(source_path).read_bytes()
+        except Exception as e:
+            self._log_security_event("encryption_error", {"error": str(e)})
+            return False
+
+        encrypted = self.encrypt_bytes(plaintext, password=password)
+        if encrypted is None:
+            return False
+
+        try:
+            Path(destination_path).write_bytes(encrypted)
+            return True
+        except Exception as e:
+            self._log_security_event("encryption_error", {"error": str(e)})
+            return False
+
+    def decrypt_file(self, source_path,
+                     password: Optional[str] = None) -> Optional[bytes]:
+        """
+        Decrypt a file written by encrypt_file() / encrypt_bytes().
+
+        Returns the plaintext bytes, or None if the file cannot be
+        read or decrypt_bytes() fails (see its docstring).
+        """
+        try:
+            blob = Path(source_path).read_bytes()
+        except Exception as e:
+            self._log_security_event("decryption_error", {"error": str(e)})
+            return None
+        return self.decrypt_bytes(blob, password=password)
+
     def calculate_file_checksum(self, file_path: str) -> str:
         """Calculate SHA-256 checksum of a file."""
         sha256 = hashlib.sha256()
@@ -297,27 +519,48 @@ class SecurityManager:
             if os.path.exists(file_path):
                 current_checksums[file_path] = self.calculate_file_checksum(file_path)
         
-        # Load stored checksums
+        # Load stored checksums (the baseline). The baseline is written
+        # ONLY on first run (when no integrity file exists yet). A stored
+        # baseline is never overwritten: if a file's checksum differs from
+        # the baseline it is reported as tampering, not silently adopted
+        # as the new baseline.
         stored_checksums = {}
-        if self.integrity_file.exists():
+        baseline_exists = self.integrity_file.exists()
+        baseline_unreadable = False
+        if baseline_exists:
             try:
                 with open(self.integrity_file, 'r') as f:
                     stored_checksums = json.load(f)
+                if not isinstance(stored_checksums, dict):
+                    raise ValueError("integrity baseline is not a JSON object")
             except Exception:
-                pass
-        
+                baseline_unreadable = True
+                stored_checksums = {}
+
         # Compare checksums
         for file_path, checksum in current_checksums.items():
             if file_path in stored_checksums:
                 if stored_checksums[file_path] != checksum:
                     modified_files.append(file_path)
-        
-        # Save current checksums
-        try:
-            with open(self.integrity_file, 'w') as f:
-                json.dump(current_checksums, f, indent=2)
-        except Exception:
-            pass
+
+        if baseline_unreadable:
+            # A baseline exists but cannot be trusted; do NOT rewrite it
+            # (that would adopt whatever is on disk as the new baseline).
+            self._log_security_event("integrity_baseline_unreadable", {})
+            return {
+                "verified": False,
+                "modified_files": modified_files,
+                "checked_files": len(current_checksums),
+                "error": "stored integrity baseline is unreadable",
+            }
+
+        if not baseline_exists:
+            # First run: establish the baseline.
+            try:
+                with open(self.integrity_file, 'w') as f:
+                    json.dump(current_checksums, f, indent=2)
+            except Exception:
+                pass
         
         if modified_files:
             self._log_security_event("integrity_check_failed", {
