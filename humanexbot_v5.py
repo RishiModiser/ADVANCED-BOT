@@ -33,7 +33,7 @@ try:
         QApplication, QMainWindow, QWidget, QVBoxLayout, QHBoxLayout,
         QPushButton, QLabel, QLineEdit, QTextEdit, QSpinBox, QDoubleSpinBox,
         QComboBox, QCheckBox, QTabWidget, QGroupBox, QListWidget,
-        QSplitter, QTableWidget, QTableWidgetItem, QHeaderView,
+        QSplitter,
         QMessageBox, QFileDialog, QScrollArea, QListWidgetItem, QFormLayout,
         QAbstractItemView, QRadioButton, QButtonGroup, QGridLayout, QStackedWidget,
         QSlider, QSizePolicy, QDialog
@@ -9118,6 +9118,9 @@ class AppGUI(QMainWindow):
             self.setGeometry(100, 100, 1600, 900)
             self.setMinimumSize(1200, 700)
         
+        # One app font (Round 9): Segoe UI on Windows, Qt falls back elsewhere.
+        QApplication.setFont(QFont('Segoe UI', 10))
+
         # Apply modern color scheme
         self.setStyleSheet("""
             QMainWindow {
@@ -9126,53 +9129,87 @@ class AppGUI(QMainWindow):
             QGroupBox {
                 font-weight: bold;
                 border: 1px solid #e5e7eb;
-                border-radius: 10px;
+                border-radius: 12px;
                 margin-top: 10px;
                 padding-top: 12px;
                 background-color: white;
             }
             QGroupBox::title {
                 subcontrol-origin: margin;
-                left: 10px;
+                left: 12px;
                 padding: 0 5px;
                 color: #1f2937;
                 font-size: 13px;
             }
             QPushButton {
+                background-color: #eef0f2;
+                color: #1f2937;
                 border: none;
                 border-radius: 8px;
                 padding: 10px 16px;
                 font-weight: bold;
             }
             QPushButton:hover {
-                background-color: #eef0f2;
+                background-color: #e2e5e8;
+            }
+            QPushButton:pressed {
+                background-color: #d7dbde;
             }
             QPushButton:disabled {
                 background-color: #e5e7eb;
                 color: #9ca3af;
             }
+            QPushButton[primary="true"] {
+                background-color: #0f766e;
+                color: white;
+            }
+            QPushButton[primary="true"]:hover {
+                background-color: #0d5c56;
+            }
+            QPushButton[primary="true"]:pressed {
+                background-color: #0b4f4a;
+            }
+            QPushButton[primary="true"]:disabled {
+                background-color: #e5e7eb;
+                color: #9ca3af;
+            }
+            QPushButton[danger="true"] {
+                background-color: #dc2626;
+                color: white;
+            }
+            QPushButton[danger="true"]:hover {
+                background-color: #b91c1c;
+            }
+            QPushButton[danger="true"]:pressed {
+                background-color: #991b1b;
+            }
+            QPushButton[danger="true"]:disabled {
+                background-color: #e5e7eb;
+                color: #9ca3af;
+            }
             QLineEdit, QTextEdit, QSpinBox, QDoubleSpinBox, QComboBox {
-                border: 1px solid #d0d0d0;
-                border-radius: 6px;
+                border: 1px solid #d1d5db;
+                border-radius: 8px;
                 padding: 8px 10px;
                 background-color: white;
                 color: #000000;
             }
             QLineEdit:focus, QTextEdit:focus, QSpinBox:focus, QDoubleSpinBox:focus, QComboBox:focus {
-                border: 2px solid #0f766e;
+                border: 1px solid #0f766e;
+                background-color: #f0fdfa;
             }
             QComboBox::drop-down {
                 subcontrol-origin: padding;
                 subcontrol-position: top right;
                 width: 25px;
-                border-left: 1px solid #d0d0d0;
-                border-top-right-radius: 4px;
-                border-bottom-right-radius: 4px;
-                background-color: #f0f0f0;
+                border-left: 1px solid #d1d5db;
+                border-top-right-radius: 8px;
+                border-bottom-right-radius: 8px;
+                background-color: #f7f8fa;
             }
             QComboBox::down-arrow {
                 image: none;
-                border: 2px solid #666;
+                border: 2px solid #6b7280;
                 width: 6px;
                 height: 6px;
                 border-width: 0 2px 2px 0;
@@ -9201,17 +9238,17 @@ class AppGUI(QMainWindow):
                 subcontrol-origin: border;
                 subcontrol-position: top right;
                 width: 20px;
-                border-left: 1px solid #d0d0d0;
-                border-bottom: 1px solid #d0d0d0;
-                border-top-right-radius: 4px;
-                background-color: #f0f0f0;
+                border-left: 1px solid #d1d5db;
+                border-bottom: 1px solid #d1d5db;
+                border-top-right-radius: 6px;
+                background-color: #f7f8fa;
             }
             QSpinBox::up-button:hover, QDoubleSpinBox::up-button:hover {
-                background-color: #e0e0e0;
+                background-color: #eef0f2;
             }
             QSpinBox::up-arrow, QDoubleSpinBox::up-arrow {
                 image: none;
-                border: 2px solid #666;
+                border: 2px solid #6b7280;
                 width: 6px;
                 height: 6px;
                 border-width: 2px 2px 0 0;
@@ -9220,20 +9257,89 @@ class AppGUI(QMainWindow):
                 subcontrol-origin: border;
                 subcontrol-position: bottom right;
                 width: 20px;
-                border-left: 1px solid #d0d0d0;
-                border-top: 1px solid #d0d0d0;
-                border-bottom-right-radius: 4px;
-                background-color: #f0f0f0;
+                border-left: 1px solid #d1d5db;
+                border-top: 1px solid #d1d5db;
+                border-bottom-right-radius: 6px;
+                background-color: #f7f8fa;
             }
             QSpinBox::down-button:hover, QDoubleSpinBox::down-button:hover {
-                background-color: #e0e0e0;
+                background-color: #eef0f2;
             }
             QSpinBox::down-arrow, QDoubleSpinBox::down-arrow {
                 image: none;
-                border: 2px solid #666;
+                border: 2px solid #6b7280;
                 width: 6px;
                 height: 6px;
                 border-width: 0 0 2px 2px;
+            }
+            QCheckBox {
+                spacing: 6px;
+            }
+            QCheckBox::indicator {
+                width: 16px;
+                height: 16px;
+                border: 1px solid #d1d5db;
+                border-radius: 4px;
+                background-color: white;
+            }
+            QCheckBox::indicator:checked {
+                background-color: #0f766e;
+                border: 1px solid #0f766e;
+            }
+            QCheckBox::indicator:disabled {
+                background-color: #e5e7eb;
+                border: 1px solid #d1d5db;
+            }
+            QRadioButton {
+                spacing: 6px;
+            }
+            QRadioButton::indicator {
+                width: 16px;
+                height: 16px;
+                border: 1px solid #d1d5db;
+                border-radius: 8px;
+                background-color: white;
+            }
+            QRadioButton::indicator:checked {
+                background-color: #0f766e;
+                border: 1px solid #0f766e;
+            }
+            QSlider::groove:horizontal {
+                height: 6px;
+                background: #e5e7eb;
+                border-radius: 3px;
+            }
+            QSlider::sub-page:horizontal {
+                background: #0f766e;
+                border-radius: 3px;
+            }
+            QSlider::handle:horizontal {
+                background: white;
+                border: 2px solid #0f766e;
+                width: 16px;
+                height: 16px;
+                margin: -5px 0;
+                border-radius: 8px;
+            }
+            QProgressBar {
+                border: 1px solid #d1d5db;
+                border-radius: 4px;
+                background-color: #eef0f2;
+                text-align: center;
+            }
+            QProgressBar::chunk {
+                background-color: #0f766e;
+                border-radius: 3px;
+            }
+            QListWidget::item:selected {
+                background-color: #0f766e;
+                color: white;
+            }
+            QMessageBox {
+                background-color: #f7f8fa;
+            }
+            QMessageBox QLabel {
+                color: #1f2937;
             }
             QScrollBar:vertical {
                 background: #eef0f2;
@@ -9314,11 +9420,7 @@ class AppGUI(QMainWindow):
         # with only a tooltip and no way forward.
         self.retry_browser_setup_btn = QPushButton('🔄 Retry browser setup')
         self.retry_browser_setup_btn.setVisible(False)
-        self.retry_browser_setup_btn.setStyleSheet(
-            'background-color: #0f766e; color: white; padding: 8px 14px; font-weight: bold; '
-            'border-radius: 6px;'
-            'QPushButton:hover { background-color: #0d5c56; }'
-        )
+        self.retry_browser_setup_btn.setProperty('primary', True)
         self.retry_browser_setup_btn.clicked.connect(self.retry_browser_setup)
         self.statusBar().addPermanentWidget(self.retry_browser_setup_btn)
     
@@ -9328,23 +9430,25 @@ class AppGUI(QMainWindow):
         sidebar.setFixedWidth(220)
         sidebar.setStyleSheet("""
             QWidget {
-                background-color: #2c3e50;
+                background-color: #1f2937;
             }
             QPushButton {
                 text-align: left;
-                padding: 15px 20px;
+                padding: 12px 16px;
                 color: white;
                 background-color: transparent;
                 border: none;
+                border-radius: 8px;
                 font-size: 14px;
                 border-left: 4px solid transparent;
+                margin: 4px 8px;
             }
             QPushButton:hover {
-                background-color: #3d566e;
+                background-color: rgba(255, 255, 255, 0.06);
                 border-left: 4px solid #2dd4bf;
             }
             QPushButton:checked {
-                background-color: #34495e;
+                background-color: #134e4a;
                 border-left: 4px solid #2dd4bf;
                 font-weight: bold;
             }
@@ -9371,7 +9475,7 @@ class AppGUI(QMainWindow):
         logo_pixmap = QPixmap(str(resource_path('assets', 'humanex_bot_v5.ico')))
         if not logo_pixmap.isNull():
             logo_label.setPixmap(
-                logo_pixmap.scaled(150, 150, Qt.KeepAspectRatio, Qt.SmoothTransformation)
+                logo_pixmap.scaled(96, 96, Qt.KeepAspectRatio, Qt.SmoothTransformation)
             )
         else:
             # Fallback to a compact text mark if the logo asset is missing.
@@ -9380,7 +9484,7 @@ class AppGUI(QMainWindow):
             logo_label.setStyleSheet('color: white; padding: 0;')
         title_layout.addWidget(logo_label)
 
-        title_widget.setStyleSheet('background-color: #1a252f; border-bottom: 1px solid #3a4b5c;')
+        title_widget.setStyleSheet('background-color: #111827; border-bottom: 1px solid #374151;')
         layout.addWidget(title_widget)
         
         # Navigation buttons
@@ -9468,18 +9572,19 @@ class AppGUI(QMainWindow):
         
         widget = QWidget()
         layout = QVBoxLayout(widget)
-        layout.setSpacing(15)
+        layout.setContentsMargins(20, 20, 20, 20)
+        layout.setSpacing(16)
         
         # Section Title
         section_title = QLabel('🔧 Website Traffic Configuration')
         section_title.setFont(QFont('Arial', 20, QFont.Bold))
-        section_title.setStyleSheet('color: #2c3e50; padding: 10px 0;')
+        section_title.setStyleSheet('color: #1f2937; padding: 0 0 4px 0;')
         layout.addWidget(section_title)
 
         # Website URL - Multiple URLs Support
         self.url_group = QGroupBox('🌍 Website Configuration')
         url_layout = QVBoxLayout()
-        url_layout.setSpacing(10)
+        url_layout.setSpacing(12)
         
         url_layout.addWidget(QLabel('Target URLs (one URL opens per browser):'))
         
@@ -9510,7 +9615,7 @@ class AppGUI(QMainWindow):
         # Visit Type Section (NEW FEATURE)
         visit_type_group = QGroupBox('🔍 Visit Type')
         visit_type_layout = QVBoxLayout()
-        visit_type_layout.setSpacing(10)
+        visit_type_layout.setSpacing(12)
         
         # Radio buttons for visit type
         self.visit_type_group = QButtonGroup()
@@ -9541,12 +9646,12 @@ class AppGUI(QMainWindow):
         # Referral Source Selector (ENHANCED UTM FEATURE)
         self.referral_group = QGroupBox('🔗 Advanced UTM Referral Traffic Generator')
         referral_layout = QVBoxLayout()
-        referral_layout.setSpacing(10)
+        referral_layout.setSpacing(12)
         
         # UTM Parameter Inputs
         utm_params_group = QGroupBox('📊 UTM Parameters')
         utm_params_layout = QFormLayout()
-        utm_params_layout.setSpacing(10)
+        utm_params_layout.setSpacing(12)
         
         # Campaign Name
         self.utm_campaign_input = QLineEdit()
@@ -9574,7 +9679,7 @@ class AppGUI(QMainWindow):
         # Social Platform Selector
         platform_selector_group = QGroupBox('🌐 Select Social Media Platforms')
         platform_grid = QGridLayout()
-        platform_grid.setSpacing(10)
+        platform_grid.setSpacing(12)
         
         platform_label = QLabel('Select platforms for referral traffic (multi-select):')
         platform_grid.addWidget(platform_label, 0, 0, 1, 3)
@@ -9626,7 +9731,7 @@ class AppGUI(QMainWindow):
         
         # Info label
         info_label = QLabel('ℹ️ UTM parameters will be automatically added to track referral traffic from selected platforms')
-        info_label.setStyleSheet('color: #666; font-style: italic; font-size: 10px;')
+        info_label.setStyleSheet('color: #6b7280; font-size: 12px;')
         info_label.setWordWrap(True)
         referral_layout.addWidget(info_label)
         
@@ -9637,7 +9742,7 @@ class AppGUI(QMainWindow):
         # Search Settings (ENHANCED FEATURE - Multi-Engine Support)
         self.search_group = QGroupBox('🔎 Search Settings')
         search_layout = QVBoxLayout()
-        search_layout.setSpacing(10)
+        search_layout.setSpacing(12)
         
         # Search Engine Selector
         search_layout.addWidget(QLabel('Search Engine:'))
@@ -9664,7 +9769,7 @@ class AppGUI(QMainWindow):
                            '5. Click on target domain if found\n'
                            '6. Perform scrolling behavior\n'
                            '📝 Note: Target URLs above are NOT needed for Search Visit')
-        info_label.setStyleSheet('color: #666; font-style: italic; font-size: 10px;')
+        info_label.setStyleSheet('color: #6b7280; font-size: 12px;')
         info_label.setWordWrap(True)
         search_layout.addWidget(info_label)
         
@@ -9675,7 +9780,7 @@ class AppGUI(QMainWindow):
         # HIGH CPC/CPM Mode Section
         self.high_cpc_group = QGroupBox('💰 HIGH CPC/CPM Mode Settings')
         high_cpc_layout = QVBoxLayout()
-        high_cpc_layout.setSpacing(10)
+        high_cpc_layout.setSpacing(12)
         
         # High CPC Website URL
         high_cpc_layout.addWidget(QLabel('High CPC Website URL:'))
@@ -9707,7 +9812,7 @@ class AppGUI(QMainWindow):
                            '2. Perform shopping interaction in Tab 4 (add to bag, checkout, form filling)\n'
                            '3. Open Target Domain in 5th tab with scrolling and clicks\n'
                            '4. Close all tabs after stay time completes')
-        info_label.setStyleSheet('color: #666; font-style: italic; font-size: 10px;')
+        info_label.setStyleSheet('color: #6b7280; font-size: 12px;')
         info_label.setWordWrap(True)
         high_cpc_layout.addWidget(info_label)
         
@@ -9718,7 +9823,7 @@ class AppGUI(QMainWindow):
         # Traffic Settings
         traffic_group = QGroupBox('📊 Traffic Settings')
         traffic_layout = QVBoxLayout()
-        traffic_layout.setSpacing(10)
+        traffic_layout.setSpacing(12)
         
         # Stay Time Settings
         traffic_layout.addWidget(QLabel('⏱️ Stay Time per Profile:'))
@@ -9771,7 +9876,7 @@ class AppGUI(QMainWindow):
         
         # Number of Browsers - horizontal slider (1–240)
         num_browsers_label = QLabel('Number of Browsers:')
-        num_browsers_label.setStyleSheet('color: #cc0000; font-weight: bold;')
+        num_browsers_label.setStyleSheet('color: #1f2937; font-weight: bold;')
         traffic_layout.addWidget(num_browsers_label)
 
         num_browsers_row = QHBoxLayout()
@@ -9782,13 +9887,8 @@ class AppGUI(QMainWindow):
             'Number of browser windows to launch simultaneously. '
             'Example: 20 = instantly opens 20 browser windows at once'
         )
-        self.number_of_browsers_slider.setStyleSheet(
-            'QSlider::groove:horizontal { height: 6px; background: #ffcccc; border-radius: 3px; }'
-            'QSlider::sub-page:horizontal { background: #cc0000; border-radius: 3px; }'
-            'QSlider::handle:horizontal { background: #cc0000; width: 16px; height: 16px; margin: -5px 0; border-radius: 8px; }'
-        )
         self.number_of_browsers_value_label = QLabel('1')
-        self.number_of_browsers_value_label.setStyleSheet('color: #cc0000; font-weight: bold; min-width: 30px;')
+        self.number_of_browsers_value_label.setStyleSheet('color: #1f2937; font-weight: bold; min-width: 30px;')
         self.number_of_browsers_slider.valueChanged.connect(
             lambda v: self.number_of_browsers_value_label.setText(str(v))
         )
@@ -9890,12 +9990,13 @@ class AppGUI(QMainWindow):
         
         widget = QWidget()
         layout = QVBoxLayout(widget)
-        layout.setSpacing(15)
+        layout.setContentsMargins(20, 20, 20, 20)
+        layout.setSpacing(16)
         
         # Section Title
         section_title = QLabel('🧠 Traffic Behaviour Configuration')
         section_title.setFont(QFont('Arial', 20, QFont.Bold))
-        section_title.setStyleSheet('color: #2c3e50; padding: 10px 0;')
+        section_title.setStyleSheet('color: #1f2937; padding: 0 0 4px 0;')
         layout.addWidget(section_title)
 
         platform_group = QGroupBox('Traffic Behaviour Platform')
@@ -9921,11 +10022,11 @@ class AppGUI(QMainWindow):
         # Browser Settings
         browser_group = QGroupBox('🌐 Browser Settings')
         browser_layout = QVBoxLayout()
-        browser_layout.setSpacing(10)
+        browser_layout.setSpacing(12)
         
         # Note: Browser always runs in visible mode (headless=False)
         info_label = QLabel('ℹ️ Browser always runs in visible mode for monitoring')
-        info_label.setStyleSheet('color: #666; font-style: italic;')
+        info_label.setStyleSheet('color: #6b7280; font-size: 12px;')
         browser_layout.addWidget(info_label)
         
         browser_group.setLayout(browser_layout)
@@ -9934,7 +10035,7 @@ class AppGUI(QMainWindow):
         # Human Behavior
         behavior_group = QGroupBox('🧠 Human Behavior')
         behavior_layout = QVBoxLayout()
-        behavior_layout.setSpacing(10)
+        behavior_layout.setSpacing(12)
         
         behavior_layout.addWidget(QLabel('Scroll Depth % (30-100):'))
         self.scroll_depth_input = QSpinBox()
@@ -9951,7 +10052,7 @@ class AppGUI(QMainWindow):
         behavior_layout.addWidget(self.enable_idle_pauses)
         
         idle_pauses_info = QLabel('ℹ️ Simulates natural reading pauses (2-5 seconds) to mimic human browsing patterns')
-        idle_pauses_info.setStyleSheet('color: #666; font-style: italic; font-size: 10px; padding-left: 25px;')
+        idle_pauses_info.setStyleSheet('color: #6b7280; font-size: 12px; padding-left: 25px;')
         idle_pauses_info.setWordWrap(True)
         behavior_layout.addWidget(idle_pauses_info)
         
@@ -9960,7 +10061,7 @@ class AppGUI(QMainWindow):
         behavior_layout.addWidget(self.enable_text_highlight)
         
         highlight_info = QLabel('ℹ️ Randomly highlights text like human reading behavior')
-        highlight_info.setStyleSheet('color: #666; font-style: italic; font-size: 10px;')
+        highlight_info.setStyleSheet('color: #6b7280; font-size: 12px;')
         highlight_info.setWordWrap(True)
         behavior_layout.addWidget(highlight_info)
         
@@ -9970,14 +10071,14 @@ class AppGUI(QMainWindow):
         # Interaction Settings (Simplified)
         interaction_group = QGroupBox('🔗 Interaction Settings')
         interaction_layout = QVBoxLayout()
-        interaction_layout.setSpacing(10)
+        interaction_layout.setSpacing(12)
         
         self.enable_interaction = QCheckBox('✅ Enable Interaction')
         self.enable_interaction.setChecked(False)
         interaction_layout.addWidget(self.enable_interaction)
         
         info_label = QLabel('ℹ️ Advanced human behavior: click posts, explore pages, follow links, natural scrolling')
-        info_label.setStyleSheet('color: #666; font-style: italic; font-size: 10px;')
+        info_label.setStyleSheet('color: #6b7280; font-size: 12px;')
         info_label.setWordWrap(True)
         interaction_layout.addWidget(info_label)
         
@@ -9987,7 +10088,7 @@ class AppGUI(QMainWindow):
         # Page Visit Settings (NEW FEATURE)
         page_visit_group = QGroupBox('📄 Page Visit Settings')
         page_visit_layout = QVBoxLayout()
-        page_visit_layout.setSpacing(10)
+        page_visit_layout.setSpacing(12)
         
         self.enable_extra_pages = QCheckBox('✅ Enable Extra Pages (navigate to other pages)')
         self.enable_extra_pages.setChecked(False)
@@ -10007,7 +10108,7 @@ class AppGUI(QMainWindow):
         # Consent Manager
         consent_group = QGroupBox('🍪 Consent & Popup Handler')
         consent_layout = QVBoxLayout()
-        consent_layout.setSpacing(10)
+        consent_layout.setSpacing(12)
         
         self.enable_consent = QCheckBox('✅ Auto-handle Cookie Banners')
         self.enable_consent.setChecked(True)
@@ -10022,42 +10123,30 @@ class AppGUI(QMainWindow):
         
         # ── Random Ad Click Settings ──────────────────────────────────────
         random_ad_group = QGroupBox('🎯 Random Ad Click Settings')
-        random_ad_group.setStyleSheet(
-            'QGroupBox { border: 2px solid #cc0000; border-radius: 6px; margin-top: 8px; }'
-            'QGroupBox::title { color: #cc0000; font-weight: bold; subcontrol-origin: margin; left: 10px; }'
-        )
         random_ad_layout = QVBoxLayout()
-        random_ad_layout.setSpacing(10)
+        random_ad_layout.setSpacing(12)
 
         # Section title label in red
         random_ad_title = QLabel('Random Ad Click Settings')
-        random_ad_title.setStyleSheet('color: #cc0000; font-weight: bold; font-size: 13px;')
+        random_ad_title.setStyleSheet('color: #1f2937; font-weight: bold; font-size: 13px;')
         random_ad_layout.addWidget(random_ad_title)
 
         # Single main toggle
         self.enable_random_ad_clicking = QCheckBox('✅ Enable Random Ad Clicking')
         self.enable_random_ad_clicking.setChecked(False)
-        self.enable_random_ad_clicking.setStyleSheet(
-            'QCheckBox::indicator:checked { background-color: #cc0000; border: 2px solid #cc0000; }'
-        )
         random_ad_layout.addWidget(self.enable_random_ad_clicking)
 
         # Click Ratio slider
         ratio_label = QLabel('Click Ratio % (1–100):')
-        ratio_label.setStyleSheet('color: #cc0000; font-weight: bold;')
+        ratio_label.setStyleSheet('color: #1f2937; font-weight: bold;')
         random_ad_layout.addWidget(ratio_label)
 
         ratio_row = QHBoxLayout()
         self.random_click_ratio_slider = QSlider(Qt.Horizontal)
         self.random_click_ratio_slider.setRange(1, 100)
         self.random_click_ratio_slider.setValue(50)
-        self.random_click_ratio_slider.setStyleSheet(
-            'QSlider::groove:horizontal { height: 6px; background: #ffcccc; border-radius: 3px; }'
-            'QSlider::sub-page:horizontal { background: #cc0000; border-radius: 3px; }'
-            'QSlider::handle:horizontal { background: #cc0000; width: 16px; height: 16px; margin: -5px 0; border-radius: 8px; }'
-        )
         self.random_click_ratio_label = QLabel('50%')
-        self.random_click_ratio_label.setStyleSheet('color: #cc0000; font-weight: bold; min-width: 40px;')
+        self.random_click_ratio_label.setStyleSheet('color: #1f2937; font-weight: bold; min-width: 40px;')
         self.random_click_ratio_slider.valueChanged.connect(
             lambda v: self.random_click_ratio_label.setText(f'{v}%')
         )
@@ -10067,7 +10156,7 @@ class AppGUI(QMainWindow):
 
         # ── Ad Selectors panel ────────────────────────────────────────────
         ad_sel_label = QLabel('Ad Selectors:')
-        ad_sel_label.setStyleSheet('color: #cc0000; font-weight: bold;')
+        ad_sel_label.setStyleSheet('color: #1f2937; font-weight: bold;')
         random_ad_layout.addWidget(ad_sel_label)
 
         # Scrollable checklist
@@ -10075,12 +10164,12 @@ class AppGUI(QMainWindow):
         self.ad_selectors_list.setSelectionMode(QListWidget.ExtendedSelection)
         self.ad_selectors_list.setMinimumHeight(180)
         self.ad_selectors_list.setStyleSheet(
-            'QListWidget { background: #1e1e1e; color: #ffffff; border: 1px solid #cc0000;'
-            '  border-radius: 4px; padding: 4px; }'
-            'QListWidget::item { padding: 3px 6px; border-radius: 3px; }'
-            'QListWidget::item:selected { background: #cc0000; color: #ffffff; }'
-            'QListWidget::indicator:checked { background: #cc0000; border: 2px solid #cc0000; border-radius: 2px; }'
-            'QListWidget::indicator:unchecked { background: #333; border: 2px solid #888; border-radius: 2px; }'
+            'QListWidget { background: #ffffff; color: #1f2937; border: 1px solid #e5e7eb;'
+            '  border-radius: 8px; padding: 4px; }'
+            'QListWidget::item { padding: 8px 10px; border-radius: 6px; }'
+            'QListWidget::item:selected { background: #0f766e; color: #ffffff; }'
+            'QListWidget::indicator:checked { background: #0f766e; border: 2px solid #0f766e; border-radius: 2px; }'
+            'QListWidget::indicator:unchecked { background: #ffffff; border: 2px solid #d1d5db; border-radius: 2px; }'
         )
         # Populate the list from the current in-memory selector data
         for entry in self._ad_selector_data:
@@ -10092,21 +10181,13 @@ class AppGUI(QMainWindow):
 
         # Bottom action buttons
         ad_btn_row = QHBoxLayout()
-        ad_btn_style = (
-            'QPushButton { background: #2a2a2a; color: #ffffff; border: 1px solid #cc0000;'
-            '  border-radius: 4px; padding: 5px 12px; font-weight: bold; }'
-            'QPushButton:hover { background: #cc0000; }'
-        )
         btn_add_sel = QPushButton('+ Add')
-        btn_add_sel.setStyleSheet(ad_btn_style)
         btn_add_sel.clicked.connect(self._ad_selector_add)
 
         btn_rem_sel = QPushButton('Remove')
-        btn_rem_sel.setStyleSheet(ad_btn_style)
         btn_rem_sel.clicked.connect(self._ad_selector_remove)
 
         btn_tog_sel = QPushButton('Toggle all')
-        btn_tog_sel.setStyleSheet(ad_btn_style)
         btn_tog_sel.clicked.connect(self._ad_selector_toggle_all)
 
         ad_btn_row.addWidget(btn_add_sel)
@@ -10126,7 +10207,7 @@ class AppGUI(QMainWindow):
         engine_info = QLabel(
             'Select one or more engines.  Sessions rotate between selected engines.'
         )
-        engine_info.setStyleSheet('color: #666; font-style: italic; font-size: 10px;')
+        engine_info.setStyleSheet('color: #6b7280; font-size: 12px;')
         engine_info.setWordWrap(True)
         browser_engine_layout.addWidget(engine_info)
 
@@ -10297,18 +10378,19 @@ class AppGUI(QMainWindow):
         
         widget = QWidget()
         layout = QVBoxLayout(widget)
-        layout.setSpacing(15)
+        layout.setContentsMargins(20, 20, 20, 20)
+        layout.setSpacing(16)
         
         # Section Title
         section_title = QLabel('🌐 Proxy Settings')
         section_title.setFont(QFont('Arial', 20, QFont.Bold))
-        section_title.setStyleSheet('color: #2c3e50; padding: 10px 0;')
+        section_title.setStyleSheet('color: #1f2937; padding: 0 0 4px 0;')
         layout.addWidget(section_title)
 
         # Enable Proxy
         proxy_enable_group = QGroupBox('🔧 Proxy Configuration')
         proxy_enable_layout = QVBoxLayout()
-        proxy_enable_layout.setSpacing(10)
+        proxy_enable_layout.setSpacing(12)
         
         self.proxy_enabled_check = QCheckBox('✅ Enable Proxy')
         self.proxy_enabled_check.setChecked(False)
@@ -10321,32 +10403,12 @@ class AppGUI(QMainWindow):
         # Proxy Type
         proxy_type_group = QGroupBox('⚙️ Proxy Type')
         proxy_type_layout = QVBoxLayout()
-        proxy_type_layout.setSpacing(10)
+        proxy_type_layout.setSpacing(12)
         
         proxy_type_layout.addWidget(QLabel('ℹ️ Default type for proxies without protocol prefix:'))
         self.proxy_type_combo = QComboBox()
         self.proxy_type_combo.addItems(['HTTP', 'HTTPS', 'SOCKS5'])
         self.proxy_type_combo.setEnabled(False)
-        # Fix color issue - ensure text is readable when enabled
-        self.proxy_type_combo.setStyleSheet("""
-            QComboBox {
-                color: #000000;
-                background-color: #ffffff;
-            }
-            QComboBox:disabled {
-                color: #999999;
-                background-color: #f0f0f0;
-            }
-            QComboBox::drop-down {
-                border: 0px;
-            }
-            QComboBox QAbstractItemView {
-                color: #000000;
-                background-color: #ffffff;
-                selection-background-color: #0f766e;
-                selection-color: #ffffff;
-            }
-        """)
         proxy_type_layout.addWidget(self.proxy_type_combo)
         
         proxy_type_group.setLayout(proxy_type_layout)
@@ -10355,7 +10417,7 @@ class AppGUI(QMainWindow):
         # Proxy List
         proxy_list_group = QGroupBox('📋 Proxy List')
         proxy_list_layout = QVBoxLayout()
-        proxy_list_layout.setSpacing(10)
+        proxy_list_layout.setSpacing(12)
         
         proxy_list_layout.addWidget(QLabel('Enter proxies (one per line):'))
         proxy_list_layout.addWidget(QLabel('Formats: ip:port, user:pass@ip:port, ip:port:user:pass, protocol://ip:port'))
@@ -10370,7 +10432,7 @@ class AppGUI(QMainWindow):
         
         # Proxy count label
         self.proxy_count_label = QLabel('📊 Proxies loaded: 0')
-        self.proxy_count_label.setStyleSheet('color: #27ae60; font-weight: bold; font-size: 12px;')
+        self.proxy_count_label.setStyleSheet('color: #15803d; font-weight: bold; font-size: 12px;')
         proxy_list_layout.addWidget(self.proxy_count_label)
         
         # Import from file button
@@ -10389,7 +10451,7 @@ class AppGUI(QMainWindow):
         info_layout.setSpacing(5)
         
         info_label = QLabel('• Timezone and fingerprints will be set according to proxy location\n• Each profile uses a unique proxy for maximum authenticity\n• Failed proxies are automatically skipped')
-        info_label.setStyleSheet('color: #666; font-style: italic; font-size: 10px;')
+        info_label.setStyleSheet('color: #6b7280; font-size: 12px;')
         info_label.setWordWrap(True)
         info_layout.addWidget(info_label)
         
@@ -10439,12 +10501,12 @@ class AppGUI(QMainWindow):
                 self.proxy_count_label.setText(f'📊 Proxies loaded: {count}')
 
             if count > 0 and invalid == 0:
-                self.proxy_count_label.setStyleSheet('color: #27ae60; font-weight: bold; font-size: 12px;')
+                self.proxy_count_label.setStyleSheet('color: #15803d; font-weight: bold; font-size: 12px;')
             else:
-                self.proxy_count_label.setStyleSheet('color: #e74c3c; font-weight: bold; font-size: 12px;')
+                self.proxy_count_label.setStyleSheet('color: #dc2626; font-weight: bold; font-size: 12px;')
         except Exception as e:
             self.proxy_count_label.setText(f'📊 Proxies loaded: 0 (Error parsing)')
-            self.proxy_count_label.setStyleSheet('color: #e74c3c; font-weight: bold; font-size: 12px;')
+            self.proxy_count_label.setStyleSheet('color: #dc2626; font-weight: bold; font-size: 12px;')
     
     def import_proxies_from_file(self):
         """Import proxies from a text file."""
@@ -10486,12 +10548,13 @@ class AppGUI(QMainWindow):
 
         widget = QWidget()
         layout = QVBoxLayout(widget)
-        layout.setSpacing(15)
+        layout.setContentsMargins(20, 20, 20, 20)
+        layout.setSpacing(16)
 
         # Section Title
         section_title = QLabel('⬇️ Downloads')
         section_title.setFont(QFont('Arial', 20, QFont.Bold))
-        section_title.setStyleSheet('color: #2c3e50; padding: 10px 0;')
+        section_title.setStyleSheet('color: #1f2937; padding: 0 0 4px 0;')
         layout.addWidget(section_title)
 
         info = QLabel(
@@ -10525,11 +10588,13 @@ class AppGUI(QMainWindow):
         
         widget = QWidget()
         main_layout = QVBoxLayout(widget)
+        main_layout.setContentsMargins(20, 20, 20, 20)
+        main_layout.setSpacing(16)
         
         # Section Title
         section_title = QLabel('🧩 RPA Script Creator')
         section_title.setFont(QFont('Arial', 20, QFont.Bold))
-        section_title.setStyleSheet('color: #2c3e50; padding: 10px 0;')
+        section_title.setStyleSheet('color: #1f2937; padding: 0 0 4px 0;')
         main_layout.addWidget(section_title)
         
         # Tab widget for Visual Builder and JSON Editor
@@ -10548,7 +10613,7 @@ class AppGUI(QMainWindow):
             QLabel {
                 font-weight: bold;
                 font-size: 14px;
-                color: #2c3e50;
+                color: #1f2937;
                 padding: 5px 0;
             }
         """)
@@ -10561,22 +10626,22 @@ class AppGUI(QMainWindow):
         self.action_toolbox.setSizePolicy(QSizePolicy.Preferred, QSizePolicy.Expanding)
         self.action_toolbox.setStyleSheet("""
             QListWidget {
-                background-color: #f8f9fa;
-                border: 1px solid #dee2e6;
-                border-radius: 5px;
+                background-color: #ffffff;
+                border: 1px solid #e5e7eb;
+                border-radius: 8px;
                 padding: 5px;
             }
             QListWidget::item {
-                padding: 8px;
+                padding: 10px;
                 margin: 2px;
-                border-radius: 3px;
+                border-radius: 6px;
                 background-color: white;
             }
             QListWidget::item:hover {
-                background-color: #e9ecef;
+                background-color: #f0fdfa;
             }
             QListWidget::item:selected {
-                background-color: #007bff;
+                background-color: #0f766e;
                 color: white;
             }
         """)
@@ -10615,7 +10680,7 @@ class AppGUI(QMainWindow):
             QLabel {
                 font-weight: bold;
                 font-size: 14px;
-                color: #2c3e50;
+                color: #1f2937;
                 padding: 5px 0;
             }
         """)
@@ -10626,22 +10691,22 @@ class AppGUI(QMainWindow):
         self.workflow_list.model().rowsMoved.connect(self.sync_visual_to_json)
         self.workflow_list.setStyleSheet("""
             QListWidget {
-                background-color: #f8f9fa;
-                border: 1px solid #dee2e6;
-                border-radius: 5px;
+                background-color: #ffffff;
+                border: 1px solid #e5e7eb;
+                border-radius: 8px;
                 padding: 5px;
             }
             QListWidget::item {
-                padding: 8px;
+                padding: 10px;
                 margin: 2px;
-                border-radius: 3px;
+                border-radius: 6px;
                 background-color: white;
             }
             QListWidget::item:hover {
-                background-color: #e9ecef;
+                background-color: #f0fdfa;
             }
             QListWidget::item:selected {
-                background-color: #007bff;
+                background-color: #0f766e;
                 color: white;
             }
         """)
@@ -10675,7 +10740,7 @@ class AppGUI(QMainWindow):
             QLabel {
                 font-weight: bold;
                 font-size: 14px;
-                color: #2c3e50;
+                color: #1f2937;
                 padding: 5px 0;
             }
         """)
@@ -10689,18 +10754,18 @@ class AppGUI(QMainWindow):
             QComboBox {
                 background-color: white;
                 color: black;
-                border: 1px solid #ccc;
-                border-radius: 3px;
+                border: 1px solid #d1d5db;
+                border-radius: 8px;
                 padding: 5px;
                 min-height: 25px;
             }
             QComboBox::drop-down {
                 border: none;
-                background-color: #f0f0f0;
+                background-color: #f7f8fa;
             }
             QComboBox::down-arrow {
                 image: none;
-                border: 2px solid #666;
+                border: 2px solid #6b7280;
                 width: 6px;
                 height: 6px;
                 border-width: 0 2px 2px 0;
@@ -10710,13 +10775,13 @@ class AppGUI(QMainWindow):
                 color: black;
                 selection-background-color: #0f766e;
                 selection-color: white;
-                border: 1px solid #ccc;
+                border: 1px solid #d1d5db;
             }
             QLineEdit, QSpinBox, QDoubleSpinBox {
                 background-color: white;
                 color: black;
-                border: 1px solid #ccc;
-                border-radius: 3px;
+                border: 1px solid #d1d5db;
+                border-radius: 8px;
                 padding: 5px;
                 min-height: 25px;
             }
@@ -10742,7 +10807,7 @@ class AppGUI(QMainWindow):
             QLabel {
                 font-weight: bold;
                 font-size: 14px;
-                color: #2c3e50;
+                color: #1f2937;
                 padding: 5px 0;
             }
         """)
@@ -10798,7 +10863,7 @@ class AppGUI(QMainWindow):
         # RPA Mode Configuration (MOVED FROM BEHAVIOR TAB)
         rpa_mode_group = QGroupBox('🧩 RPA Mode Configuration')
         rpa_mode_layout = QVBoxLayout()
-        rpa_mode_layout.setSpacing(10)
+        rpa_mode_layout.setSpacing(12)
         
         self.enable_rpa_mode = QCheckBox('✅ Enable RPA Mode Only')
         self.enable_rpa_mode.setChecked(False)
@@ -10809,7 +10874,7 @@ class AppGUI(QMainWindow):
                          '✓ Consent & Popup Handler will be automatically enabled\n'
                          '✓ Platform selection will be automatically enabled\n'
                          '✗ HIGH CPC/CPM Visit mode will be automatically disabled')
-        rpa_info.setStyleSheet('color: #666; font-style: italic; font-size: 10px;')
+        rpa_info.setStyleSheet('color: #6b7280; font-size: 12px;')
         rpa_info.setWordWrap(True)
         rpa_mode_layout.addWidget(rpa_info)
         
@@ -10831,43 +10896,35 @@ class AppGUI(QMainWindow):
 
         widget = QWidget()
         layout = QVBoxLayout(widget)
-        layout.setSpacing(20)
+        layout.setSpacing(16)
         layout.setContentsMargins(20, 20, 20, 20)
         
         # Section Title
         section_title = QLabel('🎮 Automation Control')
         section_title.setFont(QFont('Arial', 20, QFont.Bold))
-        section_title.setStyleSheet('color: #2c3e50; padding: 10px 0;')
+        section_title.setStyleSheet('color: #1f2937; padding: 0 0 4px 0;')
         layout.addWidget(section_title)
         
         # Control Panel Group
         control_group = QGroupBox('Control Panel')
         control_layout = QVBoxLayout()
-        control_layout.setSpacing(15)
+        control_layout.setSpacing(12)
         
         # Control buttons
         control_btn_layout = QHBoxLayout()
         
         self.start_btn = QPushButton('▶️ Start Automation')
         self.start_btn.clicked.connect(self.start_automation)
-        self.start_btn.setStyleSheet(
-            'background-color: #4CAF50; color: white; padding: 15px; font-weight: bold; '
-            'font-size: 14px; border-radius: 8px;'
-            'QPushButton:hover { background-color: #43a047; }'
-            'QPushButton:disabled { background-color: #e5e7eb; color: #9ca3af; }'
-        )
+        self.start_btn.setProperty('primary', True)
+        self.start_btn.setFont(QFont('Segoe UI', 12, QFont.Bold))
         self.start_btn.setMinimumHeight(50)
         control_btn_layout.addWidget(self.start_btn)
 
         self.stop_btn = QPushButton('⛔ Stop')
         self.stop_btn.clicked.connect(self.stop_automation)
         self.stop_btn.setEnabled(False)
-        self.stop_btn.setStyleSheet(
-            'background-color: #f44336; color: white; padding: 15px; font-weight: bold; '
-            'font-size: 14px; border-radius: 8px;'
-            'QPushButton:hover { background-color: #e53935; }'
-            'QPushButton:disabled { background-color: #e5e7eb; color: #9ca3af; }'
-        )
+        self.stop_btn.setProperty('danger', True)
+        self.stop_btn.setFont(QFont('Segoe UI', 12, QFont.Bold))
         self.stop_btn.setMinimumHeight(50)
         control_btn_layout.addWidget(self.stop_btn)
         
@@ -10877,7 +10934,7 @@ class AppGUI(QMainWindow):
         status_layout = QVBoxLayout()
         status_layout.addWidget(QLabel('Current Status:'))
         self.status_label = QLabel('📊 Status: Ready')
-        self.status_label.setStyleSheet('padding: 15px; background-color: #e0e0e0; border-radius: 5px; font-weight: bold; font-size: 14px;')
+        self.status_label.setStyleSheet('padding: 12px 16px; background-color: #e5e7eb; color: #374151; border-radius: 8px; font-weight: bold; font-size: 14px;')
         self.status_label.setMinimumHeight(50)
         status_layout.addWidget(self.status_label)
         control_layout.addLayout(status_layout)
@@ -10888,37 +10945,36 @@ class AppGUI(QMainWindow):
         # Import Settings Group
         import_group = QGroupBox('📥 Import Settings')
         import_layout = QVBoxLayout()
-        import_layout.setSpacing(15)
+        import_layout.setSpacing(12)
         
         # Import Useragents
         useragent_layout = QHBoxLayout()
         useragent_layout.addWidget(QLabel('User Agents:'))
         self.useragent_file_label = QLabel('No file selected')
-        self.useragent_file_label.setStyleSheet('color: #666; font-style: italic;')
+        self.useragent_file_label.setStyleSheet('color: #6b7280; font-size: 12px;')
         useragent_layout.addWidget(self.useragent_file_label)
         useragent_layout.addStretch()
         import_useragent_btn = QPushButton('📁 Import User Agents')
         import_useragent_btn.clicked.connect(self.import_useragents)
-        import_useragent_btn.setStyleSheet('background-color: #2196F3; color: white; padding: 10px; font-weight: bold;')
+        import_useragent_btn.setProperty('primary', True)
         useragent_layout.addWidget(import_useragent_btn)
         import_layout.addLayout(useragent_layout)
         
         # Clear Useragents button
         clear_useragent_btn = QPushButton('🗑️ Clear User Agents')
         clear_useragent_btn.clicked.connect(self.clear_useragents)
-        clear_useragent_btn.setStyleSheet('background-color: #9E9E9E; color: white; padding: 8px;')
         import_layout.addWidget(clear_useragent_btn)
         
         # Import Cookies
         cookies_layout = QHBoxLayout()
         cookies_layout.addWidget(QLabel('Cookies:'))
         self.cookies_file_label = QLabel('No file selected')
-        self.cookies_file_label.setStyleSheet('color: #666; font-style: italic;')
+        self.cookies_file_label.setStyleSheet('color: #6b7280; font-size: 12px;')
         cookies_layout.addWidget(self.cookies_file_label)
         cookies_layout.addStretch()
         import_cookies_btn = QPushButton('📁 Import Cookies')
         import_cookies_btn.clicked.connect(self.import_cookies)
-        import_cookies_btn.setStyleSheet('background-color: #FF9800; color: white; padding: 10px; font-weight: bold;')
+        import_cookies_btn.setProperty('primary', True)
         cookies_layout.addWidget(import_cookies_btn)
         import_layout.addLayout(cookies_layout)
         
@@ -10926,22 +10982,21 @@ class AppGUI(QMainWindow):
         clear_cookies_btn = QPushButton('🗑️ Clear Cookies')
         clear_cookies_btn.clicked.connect(self.clear_cookies)
         clear_cookies_btn.setMinimumHeight(36)
-        clear_cookies_btn.setStyleSheet('background-color: #9E9E9E; color: white; padding: 8px;')
 
         download_cookies_btn = QPushButton('💾 Download Cookies')
         download_cookies_btn.clicked.connect(self.download_cookies)
         download_cookies_btn.setMinimumHeight(36)
-        download_cookies_btn.setStyleSheet('background-color: #4CAF50; color: white; padding: 8px;')
+        download_cookies_btn.setProperty('primary', True)
 
         cookie_actions_layout = QHBoxLayout()
-        cookie_actions_layout.setSpacing(10)
+        cookie_actions_layout.setSpacing(12)
         cookie_actions_layout.addWidget(clear_cookies_btn)
         cookie_actions_layout.addWidget(download_cookies_btn)
         import_layout.addLayout(cookie_actions_layout)
         
         # Info label
         info_label = QLabel('ℹ️ Imported user agents and cookies will be used across all instances and proxies')
-        info_label.setStyleSheet('color: #666; font-style: italic; font-size: 10px;')
+        info_label.setStyleSheet('color: #6b7280; font-size: 12px;')
         info_label.setWordWrap(True)
         import_layout.addWidget(info_label)
         
@@ -10981,13 +11036,13 @@ class AppGUI(QMainWindow):
 
         widget = QWidget()
         layout = QVBoxLayout(widget)
-        layout.setSpacing(15)
+        layout.setSpacing(16)
         layout.setContentsMargins(20, 20, 20, 20)
         
         # Section Title
         section_title = QLabel('📋 Live Logs')
         section_title.setFont(QFont('Arial', 20, QFont.Bold))
-        section_title.setStyleSheet('color: #2c3e50; padding: 10px 0;')
+        section_title.setStyleSheet('color: #1f2937; padding: 0 0 4px 0;')
         layout.addWidget(section_title)
         
         # Logs display
@@ -11008,7 +11063,7 @@ class AppGUI(QMainWindow):
             ' background-color: #ffffff;'
             ' color: #222222;'
             ' border: 1px solid #d0d0d0;'
-            ' border-radius: 6px;'
+            ' border-radius: 8px;'
             ' padding: 10px;'
             ' selection-background-color: #0f766e;'
             ' selection-color: #ffffff;'
@@ -11024,11 +11079,6 @@ class AppGUI(QMainWindow):
         log_actions.addStretch()
         clear_btn = QPushButton('🧹 Clear Logs')
         clear_btn.clicked.connect(self.clear_logs)
-        clear_btn.setStyleSheet(
-            'QPushButton { background-color: #3498db; color: white; '
-            'padding: 8px 16px; font-weight: bold; }'
-            'QPushButton:hover { background-color: #5dade2; }'
-        )
         log_actions.addWidget(clear_btn)
         logs_layout.addLayout(log_actions)
         
@@ -11056,7 +11106,7 @@ class AppGUI(QMainWindow):
             logo_text = QLabel(f'HUMANEX BOT v{load_app_version()}')
             logo_text.setFont(QFont('Arial', 16, QFont.Bold))
             logo_text.setAlignment(Qt.AlignCenter)
-            logo_text.setStyleSheet('color: #2c3e50; padding: 10px;')
+            logo_text.setStyleSheet('color: #1f2937; padding: 10px;')
             logo_layout.addWidget(logo_text)
             
             subtitle_text = QLabel('Advanced Human Behaviour Simulation')
@@ -11067,7 +11117,6 @@ class AppGUI(QMainWindow):
         else:
             logo_layout.addWidget(logo_label)
         
-        logo_widget.setStyleSheet('background-color: #f8f9fa; border-radius: 5px;')
         layout.addWidget(logo_widget)
         
         scroll_area.setWidget(widget)
@@ -11097,10 +11146,7 @@ class AppGUI(QMainWindow):
 
         close_btn = QPushButton('Close')
         close_btn.clicked.connect(dialog.accept)
-        close_btn.setStyleSheet(
-            'background-color: #0f766e; color: white; padding: 10px 16px; '
-            'font-weight: bold; border-radius: 8px;'
-        )
+        close_btn.setProperty('primary', True)
         button_row = QHBoxLayout()
         button_row.addStretch()
         button_row.addWidget(close_btn)
@@ -11441,7 +11487,7 @@ class AppGUI(QMainWindow):
             self.start_btn.setEnabled(False)
             self.stop_btn.setEnabled(True)
             self.status_label.setText('📊 Status: Running...')
-            self.status_label.setStyleSheet('padding: 10px; background-color: #4CAF50; color: white; border-radius: 5px; font-weight: bold;')
+            self.status_label.setStyleSheet('padding: 12px 16px; background-color: #0f766e; color: white; border-radius: 8px; font-weight: bold; font-size: 14px;')
             
             # Create and start worker thread
             self.automation_thread = QThread()
@@ -11534,20 +11580,20 @@ class AppGUI(QMainWindow):
                 'WARNING',
             )
             self.status_label.setText('📊 Status: Stop timed out — restart the app')
-            self.status_label.setStyleSheet('padding: 10px; background-color: #b7791f; color: white; border-radius: 5px; font-weight: bold;')
+            self.status_label.setStyleSheet('padding: 12px 16px; background-color: #b45309; color: white; border-radius: 8px; font-weight: bold; font-size: 14px;')
             return
         self._stop_timeout_attempts = 0
         self.start_btn.setEnabled(True)
         self.stop_btn.setEnabled(False)
         self.status_label.setText('📊 Status: Ready')
-        self.status_label.setStyleSheet('padding: 10px; background-color: #e0e0e0; border-radius: 5px; font-weight: bold;')
+        self.status_label.setStyleSheet('padding: 12px 16px; background-color: #e5e7eb; color: #374151; border-radius: 8px; font-weight: bold; font-size: 14px;')
 
     def automation_finished(self):
         """Handle automation completion."""
         self.start_btn.setEnabled(True)
         self.stop_btn.setEnabled(False)
         self.status_label.setText('📊 Status: Ready')
-        self.status_label.setStyleSheet('padding: 10px; background-color: #e0e0e0; border-radius: 5px; font-weight: bold;')
+        self.status_label.setStyleSheet('padding: 12px 16px; background-color: #e5e7eb; color: #374151; border-radius: 8px; font-weight: bold; font-size: 14px;')
 
         if self.automation_thread:
             self.automation_thread.quit()
@@ -12208,7 +12254,7 @@ class AppGUI(QMainWindow):
                 if useragents:
                     self.imported_useragents = useragents
                     self.useragent_file_label.setText(f'{len(useragents)} user agents loaded')
-                    self.useragent_file_label.setStyleSheet('color: #4CAF50; font-weight: bold;')
+                    self.useragent_file_label.setStyleSheet('color: #15803d; font-weight: bold;')
                     self.log_manager.log(f'✓ Imported {len(useragents)} user agents from {file_path}')
                     QMessageBox.information(self, 'Success', f'Successfully imported {len(useragents)} user agents!')
                 else:
@@ -12230,7 +12276,7 @@ class AppGUI(QMainWindow):
             if reply == QMessageBox.Yes:
                 self.imported_useragents = []
                 self.useragent_file_label.setText('No file selected')
-                self.useragent_file_label.setStyleSheet('color: #666; font-style: italic;')
+                self.useragent_file_label.setStyleSheet('color: #6b7280; font-size: 12px;')
                 self.log_manager.log('✓ Cleared imported user agents')
                 QMessageBox.information(self, 'Success', 'User agents cleared successfully!')
         else:
@@ -12369,9 +12415,9 @@ class AppGUI(QMainWindow):
         """Update cookies file label styling."""
         self.cookies_file_label.setText(text)
         if loaded:
-            self.cookies_file_label.setStyleSheet('color: #4CAF50; font-weight: bold;')
+            self.cookies_file_label.setStyleSheet('color: #15803d; font-weight: bold;')
         else:
-            self.cookies_file_label.setStyleSheet('color: #666; font-style: italic;')
+            self.cookies_file_label.setStyleSheet('color: #6b7280; font-size: 12px;')
 
     def _cache_imported_cookies(self):
         """Cache cookies on disk (encrypted) for automatic restore.
