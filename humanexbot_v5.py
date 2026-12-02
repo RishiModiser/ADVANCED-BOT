@@ -3318,6 +3318,32 @@ class BrowserManager:
             self.log_manager.log(f'Playwright initialization error: {error_msg}', 'ERROR')
             return False
     
+    async def _inject_cookies(self, context, cookies):
+        """Inject cookies into a browser context.
+
+        Tries the whole batch first (fast path). If Playwright rejects
+        the batch (e.g. one expired or malformed cookie), retries
+        cookie-by-cookie so one bad cookie cannot drop the rest.
+        Returns (injected_count, failed_count). Adding a cookie that is
+        already present overwrites it, so a partial batch followed by
+        the per-cookie retry cannot double-count.
+        """
+        try:
+            await context.add_cookies(cookies)
+            return len(cookies), 0
+        except Exception:
+            pass
+        injected = 0
+        failed = 0
+        for cookie in cookies:
+            try:
+                await context.add_cookies([cookie])
+                injected += 1
+            except Exception:
+                failed += 1
+        return injected, failed
+
+
     async def create_context(
         self,
         platform: str = 'windows',
@@ -3618,10 +3644,12 @@ class BrowserManager:
             context._proxy_location = proxy_location
             context._proxy_config = proxy_config  # Store for proxy-retry tracking
             
-            # Inject imported cookies if available
-            # M1: validate cookies first (name/value + domain or url
-            # required) — one malformed cookie must not fail the whole
-            # injection; drop invalid entries with a log line.
+            # Inject imported cookies if available.
+            # The shared list (AppGUI.imported_cookies, updated in place
+            # on import/clear/cache-load) is what the worker passed to
+            # this manager at Start — so an import applies to EVERY
+            # browser created after it, in all modes. One malformed or
+            # rejected cookie must not fail the whole injection.
             if self.imported_cookies:
                 valid_cookies = []
                 dropped_cookies = 0
@@ -3641,11 +3669,20 @@ class BrowserManager:
                         'WARNING',
                     )
                 if valid_cookies:
-                    try:
-                        await context.add_cookies(valid_cookies)
-                        self.log_manager.log(f'✓ Injected {len(valid_cookies)} imported cookies')
-                    except Exception as cookie_error:
-                        self.log_manager.log(f'⚠ Failed to inject cookies: {cookie_error}', 'WARNING')
+                    injected, failed = await self._inject_cookies(context, valid_cookies)
+                    domains = _cookie_domains(valid_cookies)
+                    domain_text = ', '.join(domains[:8])
+                    if len(domains) > 8:
+                        domain_text += f', +{len(domains) - 8} more'
+                    self.log_manager.log(
+                        f'✓ Injected {injected}/{len(valid_cookies)} imported cookies '
+                        f'into {engine} browser ({profile.key}) — {len(domains)} domain(s): {domain_text}'
+                    )
+                    if failed:
+                        self.log_manager.log(
+                            f'⚠ {failed} imported cookie(s) were rejected by the browser',
+                            'WARNING',
+                        )
                 else:
                     self.log_manager.log('⚠ No valid imported cookies to inject', 'WARNING')
             
@@ -8151,14 +8188,25 @@ def normalize_playwright_cookies(raw_cookies: Any) -> tuple[List[Dict[str, Any]]
 
         if 'expires' in cookie:
             expires_value = cookie.get('expires')
+            expires_parsed = None
             if isinstance(expires_value, (int, float)):
-                normalized_cookie['expires'] = float(expires_value)
+                expires_parsed = float(expires_value)
             else:
                 try:
-                    normalized_cookie['expires'] = float(str(expires_value))
+                    expires_parsed = float(str(expires_value))
                 except (TypeError, ValueError):
-                    pass
-
+                    expires_parsed = None
+            if expires_parsed is not None and math.isfinite(expires_parsed):
+                if expires_parsed > 0 and expires_parsed <= time.time():
+                    # Expired cookie: the browser would drop it (or
+                    # Playwright would reject the whole batch) — skip it
+                    # here with a count instead of losing every cookie.
+                    skipped += 1
+                    continue
+                if expires_parsed > 0:
+                    normalized_cookie['expires'] = expires_parsed
+                # expires <= 0 means "session cookie" in most exporters —
+                # keep the cookie without an expiry.
         for bool_key in ('httpOnly', 'secure'):
             bool_value = cookie.get(bool_key)
             if bool_value is None:
@@ -8189,6 +8237,98 @@ def normalize_playwright_cookies(raw_cookies: Any) -> tuple[List[Dict[str, Any]]
 
 
 # ============================================================================
+def parse_netscape_cookies(text: str) -> tuple[List[Dict[str, Any]], int]:
+    """Parse a Netscape cookies.txt file into raw cookie dicts.
+
+    Netscape format (one cookie per line, tab-separated, 7 fields):
+    domain, flag, path, secure, expires, name, value. A leading
+    '#HttpOnly_' on the domain marks the cookie httpOnly. Comment
+    lines (starting with '#', except '#HttpOnly_') are skipped.
+    Returns (raw_cookies, skipped_count); the dicts are fed through
+    normalize_playwright_cookies(), so expiry/sameSite rules apply
+    there too.
+    """
+    raw_cookies: List[Dict[str, Any]] = []
+    skipped = 0
+    for line in text.splitlines():
+        stripped = line.strip()
+        if not stripped:
+            continue
+        http_only = False
+        if stripped.startswith('#HttpOnly_'):
+            http_only = True
+            stripped = stripped[len('#HttpOnly_'):]
+        elif stripped.startswith('#'):
+            continue
+        parts = stripped.split('\t')
+        if len(parts) < 7:
+            # Some exporters separate fields with spaces instead of tabs.
+            parts = stripped.split()
+        if len(parts) < 7:
+            skipped += 1
+            continue
+        domain, _flag, path, secure, expires_raw, name = parts[:6]
+        value = parts[6]
+        if len(parts) > 7:
+            value = '\t'.join(parts[6:]) if '\t' in line else ' '.join(parts[6:])
+        try:
+            expires = float(expires_raw)
+        except (TypeError, ValueError):
+            expires = 0
+        cookie: Dict[str, Any] = {
+            'domain': domain,
+            'path': path or '/',
+            'secure': secure.strip().upper() == 'TRUE',
+            'expires': expires,
+            'name': name,
+            'value': value,
+        }
+        if http_only:
+            cookie['httpOnly'] = True
+        raw_cookies.append(cookie)
+    return raw_cookies, skipped
+
+
+def _looks_like_netscape_cookies(text: str) -> bool:
+    """True when the text looks like a Netscape cookies.txt file."""
+    for line in text.splitlines():
+        stripped = line.strip()
+        if not stripped:
+            continue
+        if stripped.startswith('# Netscape') or stripped.startswith('#HttpOnly_'):
+            return True
+        parts = stripped.split('\t')
+        if len(parts) >= 7:
+            try:
+                float(parts[4])
+                return True
+            except (TypeError, ValueError):
+                pass
+    return False
+
+
+def _cookie_domains(cookies: List[Dict[str, Any]]) -> List[str]:
+    """Sorted unique domains of a cookie list (for logging only).
+
+    Never includes cookie names or values — domains only.
+    """
+    from urllib.parse import urlparse
+    domains = set()
+    for cookie in cookies:
+        if not isinstance(cookie, dict):
+            continue
+        domain = (cookie.get('domain') or '').strip().lstrip('.')
+        if not domain and cookie.get('url'):
+            try:
+                domain = urlparse(cookie['url']).netloc or ''
+            except Exception:
+                domain = ''
+        if domain:
+            domains.add(domain)
+    return sorted(domains)
+
+
+
 # MAIN GUI APPLICATION
 # ============================================================================
 
@@ -11416,27 +11556,61 @@ class AppGUI(QMainWindow):
             QMessageBox.information(self, 'Info', 'No user agents to clear.')
     
     def import_cookies(self):
-        """Import cookies from a JSON file."""
+        """Import cookies from a JSON file or a Netscape cookies.txt file.
+
+        The imported cookies are stored in the SHARED list (updated in
+        place, never rebound) — the automation worker and every browser
+        context read that same list object, so an import applies to
+        every browser started after the import, in all modes. Invalid
+        or expired entries are skipped with a count, never a crash.
+        """
         try:
             file_path, _ = QFileDialog.getOpenFileName(
                 self,
                 'Import Cookies',
                 '',
-                'JSON Files (*.json);;All Files (*)'
+                'JSON Files (*.json);;Netscape Cookies (*.txt);;All Files (*)'
             )
-            
+
             if file_path:
                 with open(file_path, 'r', encoding='utf-8') as f:
-                    raw_cookies = json.load(f)
+                    raw_text = f.read()
 
-                cookies, skipped = normalize_playwright_cookies(raw_cookies)
+                skipped = 0
+                if _looks_like_netscape_cookies(raw_text):
+                    raw_cookies, netscape_skipped = parse_netscape_cookies(raw_text)
+                    cookies, skipped = normalize_playwright_cookies(raw_cookies)
+                    skipped += netscape_skipped
+                else:
+                    raw_cookies = json.loads(raw_text)
+                    cookies, skipped = normalize_playwright_cookies(raw_cookies)
+
                 if cookies:
-                    self.imported_cookies = cookies
-                    self._set_cookies_file_label(f'{len(cookies)} cookies loaded', loaded=True)
+                    # Update IN PLACE: the worker/browser manager hold a
+                    # reference to this same list object, so the new
+                    # cookies are visible to every browser started after
+                    # this import. Rebinding (self.imported_cookies = ...)
+                    # would leave the manager pointing at the old list.
+                    self.imported_cookies[:] = cookies
+                    domains = _cookie_domains(cookies)
+                    self._set_cookies_file_label(
+                        f'{len(cookies)} cookies loaded ({len(domains)} domain(s))',
+                        loaded=True,
+                    )
                     self._cache_imported_cookies()
-                    skipped_msg = f' ({skipped} invalid skipped)' if skipped else ''
-                    self.log_manager.log(f'✓ Imported {len(cookies)} cookies from {file_path}{skipped_msg}')
-                    QMessageBox.information(self, 'Success', f'Successfully imported {len(cookies)} cookies{skipped_msg}!')
+                    skipped_msg = f' ({skipped} invalid/expired skipped)' if skipped else ''
+                    self.log_manager.log(
+                        f'✓ Imported {len(cookies)} cookies from {file_path} '
+                        f'for {len(domains)} domain(s){skipped_msg} — they '
+                        'will be applied to every browser started from now on'
+                    )
+                    QMessageBox.information(
+                        self, 'Success',
+                        f'Successfully imported {len(cookies)} cookies '
+                        f'for {len(domains)} domain(s){skipped_msg}!\n\n'
+                        'They will be applied to every browser the bot '
+                        'starts from now on.'
+                    )
                 else:
                     QMessageBox.warning(self, 'Invalid Format', 'No valid cookies found in selected file.')
         except json.JSONDecodeError as e:
@@ -11445,7 +11619,6 @@ class AppGUI(QMainWindow):
         except Exception as e:
             QMessageBox.critical(self, 'Error', f'Failed to import cookies: {str(e)}')
             self.log_manager.log(f'Failed to import cookies: {str(e)}', 'ERROR')
-    
     def clear_cookies(self):
         """Clear imported cookies."""
         if self.imported_cookies:
@@ -11457,10 +11630,10 @@ class AppGUI(QMainWindow):
             )
             
             if reply == QMessageBox.Yes:
-                self.imported_cookies = []
+                del self.imported_cookies[:]
                 self._set_cookies_file_label('No file selected', loaded=False)
                 self._cache_imported_cookies()
-                self.log_manager.log('✓ Cleared imported cookies')
+                self.log_manager.log('✓ Cleared imported cookies — browsers started from now on will run without them')
                 QMessageBox.information(self, 'Success', 'Cookies cleared successfully!')
         else:
             QMessageBox.information(self, 'Info', 'No cookies to clear.')
@@ -11497,8 +11670,16 @@ class AppGUI(QMainWindow):
             with open(file_path, 'w', encoding='utf-8') as f:
                 json.dump(self.imported_cookies, f, indent=2, ensure_ascii=False)
 
-            self.log_manager.log(f'✓ Downloaded {len(self.imported_cookies)} cookies to {file_path}')
-            QMessageBox.information(self, 'Success', f'Cookies downloaded successfully to:\n{file_path}')
+            domains = _cookie_domains(self.imported_cookies)
+            self.log_manager.log(
+                f'✓ Downloaded {len(self.imported_cookies)} cookies '
+                f'for {len(domains)} domain(s) to {file_path}'
+            )
+            QMessageBox.information(
+                self, 'Success',
+                f'Cookies downloaded successfully to:\n{file_path}\n\n'
+                f'{len(self.imported_cookies)} cookies for {len(domains)} domain(s).'
+            )
         except Exception as e:
             QMessageBox.critical(self, 'Error', f'Failed to download cookies: {str(e)}')
             self.log_manager.log(f'Failed to download cookies: {str(e)}', 'ERROR')
@@ -11577,13 +11758,13 @@ class AppGUI(QMainWindow):
             with _COOKIES_CACHE_FILE.open('rb') as f:
                 raw = f.read()
         except Exception as e:
-            self.imported_cookies = []
+            self.imported_cookies[:] = []
             self._set_cookies_file_label('No file selected', loaded=False)
             self.log_manager.log(f'Cached cookies load warning: {str(e)}', 'WARNING')
             return
 
         if not raw:
-            self.imported_cookies = []
+            self.imported_cookies[:] = []
             self._set_cookies_file_label('No file selected', loaded=False)
             self.log_manager.log(
                 'Cached cookies load warning: cache file is empty; ignoring',
@@ -11600,7 +11781,7 @@ class AppGUI(QMainWindow):
                     # Truncated, corrupted, or encrypted on another
                     # install (key is HWID + per-install salt):
                     # unrecoverable, so drop it.
-                    self.imported_cookies = []
+                    self.imported_cookies[:] = []
                     self._set_cookies_file_label('No file selected', loaded=False)
                     self.log_manager.log(
                         'Cached cookies load warning: encrypted cache could '
@@ -11614,7 +11795,7 @@ class AppGUI(QMainWindow):
                 # Cannot decrypt right now; leave the file in place so
                 # a later run with the security manager / cryptography
                 # available can still read it.
-                self.imported_cookies = []
+                self.imported_cookies[:] = []
                 self._set_cookies_file_label('No file selected', loaded=False)
                 self.log_manager.log(
                     'Cached cookies load warning: encrypted cache cannot be '
@@ -11633,14 +11814,14 @@ class AppGUI(QMainWindow):
             raw_cookies = json.loads(plaintext)
             cookies, skipped = normalize_playwright_cookies(raw_cookies)
         except Exception as e:
-            self.imported_cookies = []
+            self.imported_cookies[:] = []
             self._set_cookies_file_label('No file selected', loaded=False)
             self.log_manager.log(f'Cached cookies load warning: {str(e)}', 'WARNING')
             _COOKIES_CACHE_FILE.unlink(missing_ok=True)
             return
 
         if cookies:
-            self.imported_cookies = cookies
+            self.imported_cookies[:] = cookies
             self._set_cookies_file_label(f'{len(cookies)} cookies loaded (cache)', loaded=True)
             skipped_msg = f' ({skipped} invalid skipped)' if skipped else ''
             self.log_manager.log(f'✓ Loaded {len(cookies)} cached cookies{skipped_msg}')
@@ -11654,7 +11835,7 @@ class AppGUI(QMainWindow):
                         'Migrated legacy plaintext cookie cache to encrypted format'
                     )
         else:
-            self.imported_cookies = []
+            self.imported_cookies[:] = []
             self._set_cookies_file_label('No file selected', loaded=False)
             _COOKIES_CACHE_FILE.unlink(missing_ok=True)
     
