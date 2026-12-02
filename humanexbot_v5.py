@@ -40,6 +40,7 @@ try:
     )
     from PySide6.QtCore import Qt, QThread, Signal, Slot, QObject
     from PySide6.QtGui import QFont, QColor, QPalette, QPixmap, QIcon
+    from shiboken6 import isValid
 except ImportError as exc:
     raise RuntimeError(
         "PySide6 is not installed. "
@@ -12628,6 +12629,8 @@ class AppGUI(QMainWindow):
         container.setMaximumHeight(list_widget.maximumHeight())
 
         def _refresh_hint(*_args):
+            if not isValid(list_widget) or not isValid(hint):
+                return  # view already destroyed during teardown; nothing to update
             hint.setVisible(list_widget.count() == 0)
 
         model = list_widget.model()
