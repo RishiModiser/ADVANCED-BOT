@@ -3,11 +3,12 @@
 from __future__ import annotations
 
 import json
+import re
 import sys
 from pathlib import Path
 from typing import Optional
 
-from PySide6.QtCore import QObject, QThread, Qt, Signal, Slot
+from PySide6.QtCore import QObject, QThread, Qt, Signal, Slot, QTimer
 from PySide6.QtGui import QIcon, QPixmap
 from PySide6.QtWidgets import (
     QDialog,
@@ -70,9 +71,18 @@ class ActivationDialog(QDialog):
         self.setWindowTitle(f"HumanexBot v{_load_app_version()} - Activation Required")
         self.setWindowIcon(QIcon(str(icon_path))) if icon_path and icon_path.exists() else None
         self.setModal(True)
-        self.setFixedSize(460, 430)
+        self.setFixedSize(460, 520)
         self._thread: Optional[QThread] = None
         self._worker: Optional[_VerificationWorker] = None
+        # Expiry of the last verified key (D2, P2): main() reads this
+        # to show "Licensed until ..." on the sidebar chip.
+        self.verified_expires_at = None
+        # Set when the user asks for a different key while a
+        # verification is in flight — its result is then ignored.
+        self._ignore_verification = False
+        # True while the "✓ Verified" success state is on screen
+        # (700ms window before accept) — blocks a re-verify click.
+        self._success_shown = False
         self._store = SecureActivationStore()
         self._client: Optional[LicenseClient] = None
         self._build_ui(logo_path)
@@ -99,7 +109,7 @@ class ActivationDialog(QDialog):
                 background: #ffffff; color: #1a1d21; border: 1px solid #d0d0d0;
                 border-radius: 10px; padding: 13px; font-size: 14px;
             }
-            QLineEdit:focus { border: 2px solid #0f766e; }
+            QLineEdit:focus { border: 1px solid #0f766e; background: #f0fdfa; }
             QPushButton {
                 background: #0f766e; color: #ffffff; border: 0; border-radius: 10px;
                 padding: 12px 18px; font-weight: 700; min-width: 100px;
@@ -118,7 +128,7 @@ class ActivationDialog(QDialog):
         layout.setSpacing(14)
         if logo_path and logo_path.exists():
             logo = QLabel()
-            logo.setPixmap(QPixmap(str(logo_path)).scaled(84, 84, Qt.KeepAspectRatio, Qt.SmoothTransformation))
+            logo.setPixmap(QPixmap(str(logo_path)).scaled(96, 96, Qt.KeepAspectRatio, Qt.SmoothTransformation))
             logo.setAlignment(Qt.AlignCenter)
             layout.addWidget(logo)
         eyebrow = QLabel(f"HUMANEXBOT  •  VERSION {_load_app_version()}")
@@ -160,6 +170,25 @@ class ActivationDialog(QDialog):
         self.progress.setTextVisible(False)
         self.progress.setVisible(False)
         layout.addWidget(self.progress)
+        # DPAPI footer (D11): says where the key lives, so the
+        # auto-activate on the next launch is not a mystery.
+        storage_info = QLabel(
+            'Key stored encrypted on this device (Windows DPAPI) — '
+            'it is only sent to the license server to verify.'
+        )
+        storage_info.setAlignment(Qt.AlignCenter)
+        storage_info.setWordWrap(True)
+        storage_info.setStyleSheet('color: #6b7280; font-size: 11px;')
+        layout.addWidget(storage_info)
+        # "Use a different key" (D11): stops any in-flight
+        # verification, clears the saved key and returns to a fresh
+        # entry — the saved activation never silently re-verifies
+        # after the user asks for a different key.
+        self.different_key_button = QPushButton('Use a different key')
+        self.different_key_button.setObjectName('toggle')
+        self.different_key_button.setVisible(False)
+        self.different_key_button.clicked.connect(self._use_different_key)
+        layout.addWidget(self.different_key_button, alignment=Qt.AlignCenter)
         layout.addStretch(1)
         self._update_button()
 
@@ -169,7 +198,11 @@ class ActivationDialog(QDialog):
         self.toggle_button.setText("Show" if visible else "Hide")
 
     def _update_button(self) -> None:
-        enabled = bool(self.key_input.text().strip()) and self._thread is None
+        enabled = (
+            bool(self.key_input.text().strip())
+            and self._thread is None
+            and not getattr(self, '_success_shown', False)
+        )
         self.activate_button.setEnabled(enabled)
         self.retry_button.setEnabled(enabled)
 
@@ -200,6 +233,8 @@ class ActivationDialog(QDialog):
     def _activate(self) -> None:
         if self._client is None or self._thread is not None:
             return
+        if getattr(self, '_success_shown', False):
+            return
         key = self.key_input.text().strip()
         if not key:
             self._set_error("Enter a license key.")
@@ -221,6 +256,13 @@ class ActivationDialog(QDialog):
 
     @Slot(object)
     def _verification_finished(self, result: LicenseResult) -> None:
+        if getattr(self, '_ignore_verification', False):
+            # The user pressed "Use a different key" while this
+            # verification was in flight — consume the flag and do
+            # nothing with the stale result (it must not re-accept).
+            self._ignore_verification = False
+            self._set_busy(False)
+            return
         if result.status == "valid":
             try:
                 self._store.save({
@@ -232,8 +274,26 @@ class ActivationDialog(QDialog):
                 self._set_error("License was verified, but could not be saved securely. Please retry.")
                 self._set_busy(False)
                 return
-            self._set_status(result.message, error=False)
-            self.accept()
+            self._set_busy(False)
+            # Remember the expiry for the sidebar chip (D2) and show
+            # the verification instead of vanishing instantly (D11).
+            # A missing/odd expiry shows the check line without a date.
+            self.verified_expires_at = result.expires_at
+            self._success_shown = True
+            self.activate_button.setEnabled(False)
+            self.activate_button.setText('✓ Verified')
+            self.different_key_button.setVisible(True)
+            expiry_text = ''
+            if result.expires_at:
+                _match = re.match(r"(\d{4}-\d{2}-\d{2})", str(result.expires_at).strip())
+                if _match:
+                    expiry_text = f'\nValid until {_match.group(1)}'
+            self._set_status(f'✓ License verified{expiry_text}', error=False)
+            self.status_label.setStyleSheet('color: #15803d; font-weight: bold;')
+            self._success_timer = QTimer(self)
+            self._success_timer.setSingleShot(True)
+            self._success_timer.timeout.connect(self.accept)
+            self._success_timer.start(700)
         elif result.status == "invalid":
             self._store.clear()
             self._set_error(result.message)
@@ -241,6 +301,35 @@ class ActivationDialog(QDialog):
         else:
             self._set_error(result.message, retry=True)
             self._set_busy(False)
+
+    def _use_different_key(self) -> None:
+        """Clear the saved key and return to fresh entry (D11).
+
+        Stops any in-flight verification (its result is then ignored
+        in _verification_finished) and any pending success timer,
+        clears the stored activation, and resets the dialog to a
+        fresh key entry. License validation itself is untouched.
+        """
+        timer = getattr(self, '_success_timer', None)
+        if timer is not None and timer.isActive():
+            timer.stop()
+        self._success_shown = False
+        thread = self._thread
+        if thread is not None and thread.isRunning():
+            self._ignore_verification = True
+            thread.quit()
+            thread.wait(1000)
+        self._store.clear()
+        self.verified_expires_at = None
+        self.key_input.clear()
+        self.key_input.setEnabled(True)
+        self.activate_button.setEnabled(False)
+        self.activate_button.setText('Activate')
+        self.progress.setVisible(False)
+        self.different_key_button.setVisible(False)
+        self.status_label.setStyleSheet('')
+        self.status_label.setText('Enter your license key to continue.')
+        self._update_button()
 
     @Slot()
     def _verification_thread_finished(self) -> None:

@@ -258,6 +258,7 @@ class _DownloadRow(QWidget):
 
     def __init__(self, name: str, action, parent=None) -> None:
         super().__init__(parent)
+        self.setObjectName('downloadRow')
         self._action = action
         outer = QVBoxLayout(self)
         outer.setContentsMargins(0, 0, 0, 0)
@@ -291,6 +292,7 @@ class _DownloadRow(QWidget):
         return self._button
 
     def set_status(self, status: RequirementStatus) -> None:
+        self._current_status = status.status
         detail = f" ({status.detail})" if status.detail else ""
         if status.status in _INSTALLED_LIKE:
             self._state.setText(f"\u2713 {status.status}")
@@ -315,9 +317,9 @@ class _DownloadRow(QWidget):
         # old code offered Repair on every healthy row, which is why
         # users asked "repair q ha?". A missing item offers Download.
         if self._action is None:
-            self._button.setText("View Details")
-            self._button.setEnabled(False)
-            self._button.setVisible(True)
+            # Dead button (D8): Python Runtime has no detail view —
+            # hiding the control is better than a greyed-out one.
+            self._button.setVisible(False)
         elif status.status in _INSTALLED_LIKE:
             self._button.setVisible(False)
         elif status.status == "Not applicable":
@@ -419,6 +421,15 @@ class SystemRequirementsPanel(QGroupBox):
         self._refreshers: dict[str, Callable[[], RequirementStatus]] = {}
         layout = QVBoxLayout(self)
         layout.setSpacing(10)
+        # Summary pill (D8, P2): "N of M ready" — computed in
+        # refresh() from the statuses already gathered there.
+        self.summary_label = QLabel('')
+        self.summary_label.setAlignment(Qt.AlignCenter)
+        self.summary_label.setStyleSheet(
+            'color: #0f766e; font-weight: bold; font-size: 12px; '
+            'background-color: #f0fdfa; border-radius: 8px; padding: 6px 10px;'
+        )
+        layout.addWidget(self.summary_label)
         self._add_row(layout, "Chromium Browser",
                       lambda cb, b="chromium": self._install_browser(b, cb),
                       lambda: self._browser_status("Chromium Browser", "chromium"))
@@ -590,6 +601,19 @@ class SystemRequirementsPanel(QGroupBox):
             self._workers.remove(worker)
         self.refresh()
 
+    def _update_summary(self) -> None:
+        """Update the "N of M ready" pill (D8, P2).
+
+        Computed from the rows refresh() just updated, so it never
+        disagrees with the rows below it.
+        """
+        rows = list(getattr(self, '_rows', {}).values())
+        ready = sum(
+            1 for row in rows
+            if getattr(row, '_current_status', None) in _INSTALLED_LIKE
+        )
+        self.summary_label.setText(f'{ready} of {len(rows)} ready')
+
     def refresh(self) -> None:
         for name, row in self._rows.items():
             row.set_status(self._refreshers[name]())
@@ -597,6 +621,7 @@ class SystemRequirementsPanel(QGroupBox):
         self.all_installed_changed.emit(
             all(state == "installed" for state in health.values())
         )
+        self._update_summary()
 
 
 class BrowserComponentsPanel(QGroupBox):
