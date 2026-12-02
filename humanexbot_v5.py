@@ -658,6 +658,10 @@ class FingerprintManager:
         self.timezone = None
         self.locale = None
         self.hardware_concurrency = None
+        self.device_memory = None
+        self.canvas_seed = None
+        self.webgl_vendor = None
+        self.webgl_renderer = None
     
     def generate_fingerprint(self, proxy_location: Optional[Dict[str, str]] = None) -> Dict[str, Any]:
         """Generate a realistic browser fingerprint.
@@ -704,14 +708,46 @@ class FingerprintManager:
             self.timezone = None
             self.locale = self._system_locale()
         
-        self.hardware_concurrency = random.choice([4, 8, 12, 16])
-        
+        # Per-device hardware values (GoLogin screenshot: desktop 4
+        # cores / 8 GB). A random hardwareConcurrency was inconsistent
+        # with the device the UA claims; consistency with the claimed
+        # device beats random variety on whoer.net. platform here is
+        # the profile key ('desktop' / 'android' / 'tablet'), set by
+        # create_context before generate_fingerprint runs.
+        if self.platform == 'android':
+            # Pixel 7 / Tensor G2: octa-core, 8 GB, Mali-G710 GPU.
+            self.hardware_concurrency = 8
+            self.device_memory = 8
+            self.webgl_vendor = 'Google Inc. (ARM)'
+            self.webgl_renderer = 'ANGLE (ARM, Mali-G710, OpenGL ES 3.2)'
+        elif self.platform == 'tablet':
+            # SM-X700 / Snapdragon 8 Gen 1: octa-core, 8 GB, Adreno 730.
+            self.hardware_concurrency = 8
+            self.device_memory = 8
+            self.webgl_vendor = 'Google Inc. (Qualcomm)'
+            self.webgl_renderer = 'ANGLE (Qualcomm, Adreno (TM) 730, OpenGL ES 3.2)'
+        else:
+            # Desktop: 4 cores / 8 GB, NVIDIA RTX 4070 (verbatim from
+            # the user's GoLogin screenshot).
+            self.hardware_concurrency = 4
+            self.device_memory = 8
+            self.webgl_vendor = 'Google Inc. (NVIDIA)'
+            self.webgl_renderer = 'ANGLE (NVIDIA, NVIDIA GeForce RTX 4070 (0x00002786) Direct3D11 vs_5_0 ps_5_0, D3D11)'
+        # Per-session seed for the deterministic fingerprint noise
+        # (canvas / WebGL / audio / client rects): stable within this
+        # profile's run, different across runs.
+        self.canvas_seed = random.randint(0, 2**31 - 1)
+
         return {
             'user_agent': self.user_agent,
             'viewport': self.viewport,
             'timezone': self.timezone,
             'locale': self.locale,
-            'hardware_concurrency': self.hardware_concurrency
+            'hardware_concurrency': self.hardware_concurrency,
+            'device_memory': self.device_memory,
+            'canvas_seed': self.canvas_seed,
+            'webgl_vendor': self.webgl_vendor,
+            'webgl_renderer': self.webgl_renderer
         }
     
     @staticmethod
@@ -3311,7 +3347,9 @@ class ProxyGeolocation:
                     'ip': 'unknown',
                     'country': 'Unknown',
                     'city': 'Unknown',
-                    'timezone': None
+                    'timezone': None,
+                    'lat': None,
+                    'lon': None
                 }
 
             # Resolve hostname to IP if needed
@@ -3349,7 +3387,9 @@ class ProxyGeolocation:
                 'country': 'Unknown',
                 'countryCode': '',
                 'city': 'Unknown',
-                'timezone': None
+                'timezone': None,
+                'lat': None,
+                'lon': None
             }
 
     async def _fetch_location_with_retry(self, ip: str, cache_key: str) -> Dict[str, str]:
@@ -3381,7 +3421,13 @@ class ProxyGeolocation:
                                         'country': data.get('country', 'Unknown'),
                                         'countryCode': data.get('countryCode', ''),  # 2-letter country code; '' = unknown, never guess
                                         'city': data.get('city', 'Unknown'),
-                                        'timezone': data.get('timezone')
+                                        'timezone': data.get('timezone'),
+                                        # Same ip-api.com response, same
+                                        # request — lat/lon fill the
+                                        # browser geolocation (G1). May be
+                                        # None; never guess.
+                                        'lat': data.get('lat'),
+                                        'lon': data.get('lon')
                                     }
                                     # Cache the successful result
                                     self._cache_put(cache_key, location_info)
@@ -3406,7 +3452,9 @@ class ProxyGeolocation:
             'country': 'Unknown',
             'countryCode': '',
             'city': 'Unknown',
-            'timezone': None
+            'timezone': None,
+            'lat': None,
+            'lon': None
         }
 
 
@@ -3618,6 +3666,333 @@ WEBRTC_GUARD_JS = """
     if (window.webkitRTCPeerConnection) { window.webkitRTCPeerConnection = wrapPC; }
 })();
 """
+
+
+def _fingerprint_guard_js(fingerprint: Dict[str, Any]) -> str:
+    """GoLogin-style fingerprint protections (Round 11), injected via
+    the SAME add_init_script call as WEBRTC_GUARD_JS — one injection
+    point for all fingerprint overrides. Values come from
+    FingerprintManager.generate_fingerprint (per device).
+
+    Everything is deterministic from the per-session canvas_seed
+    (stable within a run, different across runs). Every wrapper is
+    guarded so Firefox never breaks. Deliberately NOT implemented:
+    fonts-list masking (Chromium exposes no API to mask the installed
+    font list — see PR body), window.screen override (the real monitor
+    is already consistent), DoNotTrack (already off by default).
+    """
+    _seed = int(fingerprint.get('canvas_seed') or 0)
+    _vendor = json.dumps(fingerprint.get('webgl_vendor') or 'Google Inc. (NVIDIA)')
+    _renderer = json.dumps(fingerprint.get('webgl_renderer') or '')
+    _device_memory = int(fingerprint.get('device_memory') or 8)
+    _locale = fingerprint.get('locale') or 'en-US'
+    _languages = json.dumps([_locale] if _locale == 'en' else [_locale, 'en'])
+    return f"""
+(function () {{
+    // Deterministic PRNG from the per-session seed (integer hash).
+    // Same seed -> same noise within a run; a new profile gets a new
+    // seed, so the fingerprint differs across runs.
+    var _fpSeed = {_seed};
+    function _fpRand(n) {{
+        var x = (_fpSeed ^ Math.imul(n + 1, 2654435761)) >>> 0;
+        x = (x ^ (x >>> 13)) >>> 0;
+        x = Math.imul(x, 1597334677) >>> 0;
+        x = (x ^ (x >>> 16)) >>> 0;
+        return x / 4294967296;
+    }}
+    function _fpNoise(n) {{ return Math.floor(_fpRand(n) * 3) - 1; }}  // -1, 0 or 1
+    function _clampByte(v) {{ return Math.max(0, Math.min(255, v)); }}
+    // F1 - Canvas noise. NOTE: GoLogin's screenshot had Canvas "Off"
+    // (real fingerprint); this implements Noise instead, so the canvas
+    // fingerprint is stable within a run but differs across runs and
+    // cannot track the profile across sessions.
+    try {{
+        if (window.HTMLCanvasElement && HTMLCanvasElement.prototype.toDataURL) {{
+            var _origToDataURL = HTMLCanvasElement.prototype.toDataURL;
+            HTMLCanvasElement.prototype.toDataURL = function () {{
+                try {{
+                    var w = this.width, h = this.height;
+                    if (w && h) {{
+                        var off = document.createElement('canvas');
+                        off.width = w; off.height = h;
+                        var octx = off.getContext('2d');
+                        if (octx) {{
+                            octx.drawImage(this, 0, 0);
+                            var img = octx.getImageData(0, 0, w, h);
+                            var d = img.data;
+                            for (var i = 0; i < d.length; i += 4) {{
+                                if (_fpRand(i) < 0.02) {{
+                                    d[i] = _clampByte(d[i] + _fpNoise(i));
+                                    d[i + 1] = _clampByte(d[i + 1] + _fpNoise(i + 1));
+                                    d[i + 2] = _clampByte(d[i + 2] + _fpNoise(i + 2));
+                                }}
+                            }}
+                            octx.putImageData(img, 0, 0);
+                            return _origToDataURL.apply(off, arguments);
+                        }}
+                    }}
+                }} catch (e) {{ /* fall through to the original */ }}
+                return _origToDataURL.apply(this, arguments);
+            }};
+        }}
+    }} catch (e) {{}}
+    try {{
+        if (window.CanvasRenderingContext2D && CanvasRenderingContext2D.prototype.getImageData) {{
+            var _origGetImageData = CanvasRenderingContext2D.prototype.getImageData;
+            CanvasRenderingContext2D.prototype.getImageData = function () {{
+                var img = _origGetImageData.apply(this, arguments);
+                try {{
+                    var d = img.data;
+                    for (var i = 0; i < d.length; i += 4) {{
+                        if (_fpRand(i) < 0.02) {{
+                            d[i] = _clampByte(d[i] + _fpNoise(i));
+                            d[i + 1] = _clampByte(d[i + 1] + _fpNoise(i + 1));
+                            d[i + 2] = _clampByte(d[i + 2] + _fpNoise(i + 2));
+                        }}
+                    }}
+                }} catch (e) {{}}
+                return img;
+            }};
+        }}
+    }} catch (e) {{}}
+    // F2 - WebGL metadata mask: vendor/renderer consistent with the
+    // claimed device (desktop NVIDIA RTX 4070 / Pixel 7 Mali-G710 /
+    // SM-X700 Adreno 730). Everything else passes through. The
+    // WEBGL_debug_renderer_info extension object itself is untouched.
+    try {{
+        var _fpVendor = {_vendor};
+        var _fpRenderer = {_renderer};
+        function _wrapGetParameter(proto) {{
+            if (!proto || !proto.getParameter) {{ return; }}
+            var _orig = proto.getParameter;
+            proto.getParameter = function (pname) {{
+                if (pname === 37445) {{ return _fpVendor; }}   // UNMASKED_VENDOR_WEBGL
+                if (pname === 37446) {{ return _fpRenderer; }} // UNMASKED_RENDERER_WEBGL
+                return _orig.apply(this, arguments);
+            }};
+        }}
+        if (window.WebGLRenderingContext) {{ _wrapGetParameter(WebGLRenderingContext.prototype); }}
+        if (window.WebGL2RenderingContext) {{ _wrapGetParameter(WebGL2RenderingContext.prototype); }}
+    }} catch (e) {{}}
+    // F3 - WebGL image noise (readPixels +-1 on a deterministic 2% of
+    // byte pixels; float pixel data is left alone). toDataURL on a
+    // WebGL canvas is already covered by F1.
+    try {{
+        function _wrapReadPixels(proto) {{
+            if (!proto || !proto.readPixels) {{ return; }}
+            var _orig = proto.readPixels;
+            proto.readPixels = function (x, y, width, height, format, type, pixels) {{
+                var result = _orig.apply(this, arguments);
+                try {{
+                    var arr = pixels;
+                    if (arr && (arr instanceof Uint8Array || arr instanceof Uint8ClampedArray)) {{
+                        for (var i = 0; i < arr.length; i++) {{
+                            if (_fpRand(i) < 0.02 && arr[i] > 0 && arr[i] < 255) {{
+                                arr[i] = arr[i] + _fpNoise(i);
+                            }}
+                        }}
+                    }}
+                }} catch (e) {{}}
+                return result;
+            }};
+        }}
+        if (window.WebGLRenderingContext) {{ _wrapReadPixels(WebGLRenderingContext.prototype); }}
+        if (window.WebGL2RenderingContext) {{ _wrapReadPixels(WebGL2RenderingContext.prototype); }}
+    }} catch (e) {{}}
+    // F4 - Audio Context noise: +-1e-7 on a deterministic 2% of
+    // samples. Inaudible, but the audio fingerprint differs per run.
+    try {{
+        if (window.AudioBuffer && AudioBuffer.prototype.getChannelData) {{
+            var _origGetChannelData = AudioBuffer.prototype.getChannelData;
+            AudioBuffer.prototype.getChannelData = function () {{
+                var data = _origGetChannelData.apply(this, arguments);
+                try {{
+                    for (var i = 0; i < data.length; i++) {{
+                        if (_fpRand(i) < 0.02) {{ data[i] = data[i] + _fpNoise(i) * 1e-7; }}
+                    }}
+                }} catch (e) {{}}
+                return data;
+            }};
+        }}
+    }} catch (e) {{}}
+    try {{
+        if (window.AnalyserNode) {{
+            if (AnalyserNode.prototype.getFloatFrequencyData) {{
+                var _origFloatFreq = AnalyserNode.prototype.getFloatFrequencyData;
+                AnalyserNode.prototype.getFloatFrequencyData = function (array) {{
+                    var r = _origFloatFreq.apply(this, arguments);
+                    try {{
+                        for (var i = 0; i < array.length; i++) {{
+                            array[i] = array[i] + _fpNoise(i) * 1e-7;
+                        }}
+                    }} catch (e) {{}}
+                    return r;
+                }};
+            }}
+            if (AnalyserNode.prototype.getByteFrequencyData) {{
+                var _origByteFreq = AnalyserNode.prototype.getByteFrequencyData;
+                AnalyserNode.prototype.getByteFrequencyData = function (array) {{
+                    var r = _origByteFreq.apply(this, arguments);
+                    try {{
+                        for (var i = 0; i < array.length; i++) {{
+                            if (array[i] > 0 && array[i] < 255) {{ array[i] = array[i] + _fpNoise(i); }}
+                        }}
+                    }} catch (e) {{}}
+                    return r;
+                }};
+            }}
+        }}
+    }} catch (e) {{}}
+    // F5 - Client Rects noise: a uniform sub-pixel offset (at most
+    // +-0.05 px, derived from the session seed) applied to every rect
+    // on the page. Relative layout is preserved exactly, so the RPA
+    // click vetting (bounding boxes, centre clicks) is unaffected;
+    // the noise stays far below 1 px and width/height never collapse.
+    try {{
+        if (window.Element && Element.prototype.getBoundingClientRect) {{
+            var _rectDx = (_fpRand(101) - 0.5) * 0.1;
+            var _rectDy = (_fpRand(102) - 0.5) * 0.1;
+            var _rectDw = (_fpRand(103) - 0.5) * 0.1;
+            var _rectDh = (_fpRand(104) - 0.5) * 0.1;
+            function _noiseRect(r) {{
+                var left = r.left + _rectDx;
+                var top = r.top + _rectDy;
+                var width = Math.max(0, r.width + _rectDw);
+                var height = Math.max(0, r.height + _rectDh);
+                return {{
+                    x: left, y: top, left: left, top: top,
+                    width: width, height: height,
+                    right: left + width, bottom: top + height,
+                    toJSON: function () {{ return {{ x: this.x, y: this.y, width: this.width, height: this.height, top: this.top, right: this.right, bottom: this.bottom, left: this.left }}; }}
+                }};
+            }}
+            var _origRect = Element.prototype.getBoundingClientRect;
+            Element.prototype.getBoundingClientRect = function () {{
+                try {{ return _noiseRect(_origRect.apply(this, arguments)); }} catch (e) {{ return _origRect.apply(this, arguments); }}
+            }};
+            if (Element.prototype.getClientRects) {{
+                var _origRects = Element.prototype.getClientRects;
+                Element.prototype.getClientRects = function () {{
+                    try {{
+                        var list = _origRects.apply(this, arguments);
+                        var out = [];
+                        for (var i = 0; i < list.length; i++) {{ out.push(_noiseRect(list[i])); }}
+                        return out;
+                    }} catch (e) {{ return _origRects.apply(this, arguments); }}
+                }};
+            }}
+        }}
+    }} catch (e) {{}}
+    // F6 - Media Devices mask (GoLogin: 1 video / 1 audio-in /
+    // 1 audio-out). getUserMedia is NOT touched (real permission flow).
+    try {{
+        if (navigator.mediaDevices && navigator.mediaDevices.enumerateDevices) {{
+            navigator.mediaDevices.enumerateDevices = function () {{
+                return Promise.resolve([
+                    {{ deviceId: 'default-video', kind: 'videoinput', label: 'Integrated Camera', groupId: '' }},
+                    {{ deviceId: 'default-audio-in', kind: 'audioinput', label: 'Microphone', groupId: '' }},
+                    {{ deviceId: 'default-audio-out', kind: 'audiooutput', label: 'Speakers', groupId: '' }}
+                ]);
+            }};
+        }}
+    }} catch (e) {{}}
+    // F7 - deviceMemory, per device (8 GB on all three profiles).
+    // hardwareConcurrency keeps its existing override above - it now
+    // reads the per-device value from generate_fingerprint.
+    try {{
+        Object.defineProperty(navigator, 'deviceMemory', {{
+            get: function () {{ return {_device_memory}; }}
+        }});
+    }} catch (e) {{}}
+    // F8 - Plugins spoof: Chrome PDF Viewer + Chromium PDF Viewer
+    // only (this is Chrome - no Edge/Safari-only entries).
+    try {{
+        function _makePlugin(name, filename, description) {{
+            var p;
+            try {{ p = Object.create(Plugin.prototype); }} catch (e) {{ p = {{}}; }}
+            // defineProperty (not assignment): the prototype exposes
+            // these as getter-only, so plain assignment would silently
+            // fail and leave the fields undefined.
+            Object.defineProperty(p, 'name', {{ value: name }});
+            Object.defineProperty(p, 'filename', {{ value: filename }});
+            Object.defineProperty(p, 'description', {{ value: description }});
+            Object.defineProperty(p, 'length', {{ value: 0 }});
+            return p;
+        }}
+        var _pdfViewer = _makePlugin('Chrome PDF Viewer', 'internal-pdf-viewer', 'Portable Document Format');
+        var _chromiumPdfViewer = _makePlugin('Chromium PDF Viewer', 'mhjfbmdgcfjbbpaeojofohoefgiehjai', 'Portable Document Format');
+        var _fpPlugins = [_pdfViewer, _chromiumPdfViewer];
+        var _pluginArray = {{
+            length: 2,
+            item: function (i) {{ return _fpPlugins[i] || null; }},
+            namedItem: function (name) {{
+                for (var i = 0; i < _fpPlugins.length; i++) {{
+                    if (_fpPlugins[i].name === name) {{ return _fpPlugins[i]; }}
+                }}
+                return null;
+            }}
+        }};
+        _pluginArray[0] = _pdfViewer;
+        _pluginArray[1] = _chromiumPdfViewer;
+        _pluginArray[Symbol.iterator] = function () {{
+            var i = 0;
+            return {{ next: function () {{
+                return i < _fpPlugins.length
+                    ? {{ value: _fpPlugins[i++], done: false }}
+                    : {{ done: true }};
+            }} }};
+        }};
+        Object.defineProperty(navigator, 'plugins', {{ get: function () {{ return _pluginArray; }} }});
+        function _makeMimeType(type, description, suffixes, plugin) {{
+            var m;
+            try {{ m = Object.create(MimeType.prototype); }} catch (e) {{ m = {{}}; }}
+            Object.defineProperty(m, 'type', {{ value: type }});
+            Object.defineProperty(m, 'description', {{ value: description }});
+            Object.defineProperty(m, 'suffixes', {{ value: suffixes }});
+            Object.defineProperty(m, 'enabledPlugin', {{ value: plugin }});
+            return m;
+        }}
+        var _fpMimeTypes = [
+            _makeMimeType('application/pdf', 'Portable Document Format', 'pdf', _pdfViewer),
+            _makeMimeType('application/x-google-chrome-pdf', 'Portable Document Format', 'pdf', _pdfViewer)
+        ];
+        var _mimeArray = {{
+            length: 2,
+            item: function (i) {{ return _fpMimeTypes[i] || null; }},
+            namedItem: function (name) {{
+                for (var i = 0; i < _fpMimeTypes.length; i++) {{
+                    if (_fpMimeTypes[i].type === name) {{ return _fpMimeTypes[i]; }}
+                }}
+                return null;
+            }}
+        }};
+        _mimeArray[0] = _fpMimeTypes[0];
+        _mimeArray[1] = _fpMimeTypes[1];
+        _mimeArray[Symbol.iterator] = function () {{
+            var i = 0;
+            return {{ next: function () {{
+                return i < _fpMimeTypes.length
+                    ? {{ value: _fpMimeTypes[i++], done: false }}
+                    : {{ done: true }};
+            }} }};
+        }};
+        Object.defineProperty(navigator, 'mimeTypes', {{ get: function () {{ return _mimeArray; }} }});
+    }} catch (e) {{}}
+    // F9 - Languages explicit (the context locale already sets this;
+    // one line for determinism).
+    try {{
+        Object.defineProperty(navigator, 'languages', {{
+            get: function () {{ return {_languages}; }}
+        }});
+    }} catch (e) {{}}
+    // Deliberately NOT implemented: fonts-list masking (F10 -
+    // Chromium exposes no API to mask the installed font list;
+    // intercepting measureText breaks layout and is itself
+    // detectable), window.screen override (F11 - the real monitor is
+    // already consistent), DoNotTrack (F12 - already off by default).
+}})();
+"""
+
 
 class BrowserManager:
     """Manages Playwright browser instances using persistent contexts."""
@@ -3882,7 +4257,34 @@ class BrowserManager:
             )
             if proxy_location:
                 self.log_manager.log(f'✓ Fingerprint MATCHED to proxy location: {proxy_location["country"]}')
-            
+
+            # G1: fill the browser geolocation from the SAME proxy geo
+            # lookup (ip-api also returns lat/lon — captured in S1).
+            # Best-effort only: missing or invalid coordinates warn and
+            # skip, but the profile CONTINUES — the timezone is the hard
+            # requirement (abort above); coordinates are not. Never fall
+            # back to the system location, never invent coordinates.
+            # Per profile: proxy_location is fetched fresh per
+            # create_context call, so a different proxy means different
+            # coordinates automatically, on all 4 launch paths.
+            geo_coords = None
+            if proxy_location:
+                try:
+                    _lat = float(proxy_location.get('lat'))
+                    _lon = float(proxy_location.get('lon'))
+                    if -90.0 <= _lat <= 90.0 and -180.0 <= _lon <= 180.0:
+                        geo_coords = {'latitude': _lat, 'longitude': _lon}
+                        # City-level only, 2 decimals — never full
+                        # precision, never street level.
+                        self.log_manager.log(
+                            f"✓ Geolocation filled: {proxy_location.get('city', 'Unknown')}, "
+                            f"{proxy_location.get('countryCode', '?')} (lat {_lat:.2f}, lon {_lon:.2f})"
+                        )
+                    else:
+                        self.log_manager.log('⚠ Proxy geolocation coordinates out of range — skipping geolocation fill (timezone still applied)', 'WARNING')
+                except (TypeError, ValueError):
+                    self.log_manager.log('⚠ No usable proxy geolocation coordinates — skipping geolocation fill (timezone still applied)', 'WARNING')
+
             viewport_width = None
             viewport_height = None
             # Grid bounds apply to every profile (desktop, android,
@@ -3920,6 +4322,13 @@ class BrowserManager:
                     context_options['timezone_id'] = fingerprint['timezone']
                 # else: omit timezone_id — Playwright uses the system
                 # timezone (no proxy, or proxy geo unknown).
+                if geo_coords:
+                    # G2: grant + fill — behaves as GoLogin "Allow"
+                    # with proxy-filled coordinates. Playwright has no
+                    # real "Prompt" state (ungranted prompts auto-deny
+                    # in automation), so no real prompt is claimed.
+                    context_options['geolocation'] = geo_coords
+                    context_options['permissions'] = ['geolocation']
                 if profile.key == 'desktop':
                     context_options['viewport'] = viewport
                 if proxy_config:
@@ -3957,6 +4366,13 @@ class BrowserManager:
                     context_options['timezone_id'] = fingerprint['timezone']
                 # else: omit timezone_id — Playwright uses the system
                 # timezone (no proxy, or proxy geo unknown).
+                if geo_coords:
+                    # G2: grant + fill — behaves as GoLogin "Allow"
+                    # with proxy-filled coordinates. Playwright has no
+                    # real "Prompt" state (ungranted prompts auto-deny
+                    # in automation), so no real prompt is claimed.
+                    context_options['geolocation'] = geo_coords
+                    context_options['permissions'] = ['geolocation']
                 context_options.update({
                     'is_mobile': profile.is_mobile,
                     'has_touch': profile.has_touch,
@@ -4094,13 +4510,33 @@ class BrowserManager:
                         }};
                     }}
                 }} catch (e) {{ /* userAgentData not available on this engine */ }}
-            """)
+            """
+                # Round 11: GoLogin-style fingerprint protections
+                # (canvas/WebGL/audio/client-rects noise, WebGL metadata
+                # mask, media devices 1/1/1, deviceMemory, plugins,
+                # languages) — same single injection point, appended
+                # after the platform block.
+                + _fingerprint_guard_js(fingerprint)
+            )
             self.log_manager.log(
                 f'Platform override (from UA): navigator.platform={_platform_js}, '
                 f'userAgentData.platform={_ua_data_platform_js}'
             )
             self.log_manager.log(
                 '✓ WebRTC JS guard injected (relay-only ICE, host/srflx candidates blocked)'
+            )
+            # Round 11: one line per profile so the user can verify on
+            # whoer.net what was actually applied. Short GPU name only
+            # (vendor + short GPU name, not the full ANGLE string).
+            _webgl_short = {
+                'desktop': 'NVIDIA RTX 4070',
+                'android': 'ARM Mali-G710',
+                'tablet': 'Qualcomm Adreno 730',
+            }.get(platform, 'default')
+            self.log_manager.log(
+                f"✓ Fingerprint protections: canvas noise, WebGL mask ({_webgl_short}), audio noise, "
+                f"client-rects noise, media devices 1/1/1, deviceMemory {fingerprint.get('device_memory')}, "
+                f"plugins spoof, languages {fingerprint.get('locale')}"
             )
             
             # Store proxy location for later use (e.g., displaying in browser)
