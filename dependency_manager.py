@@ -141,9 +141,9 @@ class _DownloadRow(QWidget):
         self._bar.setVisible(False)
         self._bar.setTextVisible(True)
         self._bar.setStyleSheet(
-            "QProgressBar { border: 1px solid #d1d5db; border-radius: 4px; "
+            "QProgressBar { border: 1px solid #d1d5db; border-radius: 6px; "
             "height: 14px; text-align: center; font-size: 11px; }"
-            "QProgressBar::chunk { background-color: #0f766e; border-radius: 3px; }"
+            "QProgressBar::chunk { background-color: #0f766e; border-radius: 4px; }"
         )
         outer.addWidget(self._bar)
 
@@ -162,7 +162,7 @@ class _DownloadRow(QWidget):
             self._state.setStyleSheet("color: #15803d; font-weight: bold;")
         elif status.status == "Missing" or status.status.endswith(" Missing"):
             self._state.setText(status.status)
-            self._state.setStyleSheet("color: #b91c1c; font-weight: bold;")
+            self._state.setStyleSheet("color: #dc2626; font-weight: bold;")
         elif status.status == "Not applicable":
             self._state.setText("Not applicable")
             self._state.setStyleSheet("color: #6b7280;")
@@ -198,7 +198,7 @@ class _DownloadRow(QWidget):
         self._bar.setVisible(False)
         if not ok:
             self._state.setText(f"Failed: {message[:80]}")
-            self._state.setStyleSheet("color: #b91c1c; font-weight: bold;")
+            self._state.setStyleSheet("color: #dc2626; font-weight: bold;")
 
 
 class _InstallWorker(QObject):
