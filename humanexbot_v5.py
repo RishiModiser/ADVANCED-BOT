@@ -4859,7 +4859,7 @@ class BrowserManager:
                 "$root = '" + profiles_root.replace("'", "''") + "'; "
                 "$procs = Get-CimInstance Win32_Process -Filter "
                 "\"Name='chrome.exe' OR Name='firefox.exe'\" | "
-                "Where-Object { $_.CommandLine -and $_.CommandLine.Contains($root) }; "
+                "Where-Object { $_.CommandLine -and $_.CommandLine.IndexOf($root, [System.StringComparison]::OrdinalIgnoreCase) -ge 0 }; "
                 "$procs | ForEach-Object { Stop-Process -Id $_.ProcessId -Force "
                 "-ErrorAction SilentlyContinue }; "
                 "$procs.Count"
@@ -13996,6 +13996,26 @@ def main():
         )
         return
     app.aboutToQuit.connect(instance_lock.release)
+    # Round 17: close browsers orphaned by a previous run BEFORE
+    # anything user-facing appears. Round 14 placed this after the
+    # license dialog, so orphans stayed visible for the whole dialog
+    # lifetime — seconds with a saved key, indefinitely without one —
+    # and looked like the new process had opened Chromes before the
+    # GUI. Best-effort, never raises; the user's own Chrome is never
+    # touched (the killer only matches the bot's own profiles folder
+    # in the command line). The count is captured here; the status-bar
+    # message after AppGUI() is built still uses it.
+    orphaned = 0
+    try:
+        orphaned = BrowserManager.close_orphaned_browsers()
+    except Exception:
+        orphaned = 0
+    logging.info("startup_lock_acquired=true")
+    if orphaned:
+        logging.info("startup_orphan_cleanup_closed=%d", orphaned)
+    else:
+        logging.info("startup_orphan_cleanup_closed=0")
+
     # Authorization is the first user-facing gate. No browser check,
     # dashboard construction, or automation object is created before it.
     activation = ActivationDialog(
@@ -14013,24 +14033,6 @@ def main():
     # activation was still logged as a successful startup.
     log_startup_status(True, True)
 
-    # Round 14: close browsers orphaned by a previous run BEFORE the
-    # GUI appears. The cleanup already existed but was only called
-    # after Start — so leftovers from a force-killed/crashed run sat
-    # on screen across launches and looked like the new process had
-    # opened 5-6 Chromes before the GUI. Best-effort, never raises;
-    # the user's own Chrome is never touched (the killer only matches
-    # the bot's own profiles folder in the command line).
-    orphaned = 0
-    try:
-        orphaned = BrowserManager.close_orphaned_browsers()
-    except Exception:
-        orphaned = 0
-    logging.info("startup_lock_acquired=true")
-    if orphaned:
-        logging.info("startup_orphan_cleanup_closed=%d", orphaned)
-    else:
-        logging.info("startup_orphan_cleanup_closed=0")
-    
     # Set application style
     app.setStyle('Fusion')
     
