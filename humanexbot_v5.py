@@ -36,7 +36,7 @@ try:
         QSplitter,
         QMessageBox, QFileDialog, QScrollArea, QListWidgetItem, QFormLayout,
         QAbstractItemView, QRadioButton, QButtonGroup, QGridLayout, QStackedWidget,
-        QSlider, QSizePolicy, QDialog
+        QStackedLayout, QFrame, QSlider, QSizePolicy, QDialog
     )
     from PySide6.QtCore import Qt, QThread, Signal, Slot, QObject
     from PySide6.QtGui import QFont, QColor, QPalette, QPixmap, QIcon
@@ -471,7 +471,7 @@ class DragDropTextEdit(QTextEdit):
                         file_size = os.path.getsize(file_path)
                         if file_size > self.MAX_DROP_FILE_SIZE:
                             QMessageBox.warning(
-                                self, 'File too large',
+                            self, 'Check input',
                                 f"'{os.path.basename(file_path)}' is "
                                 f"{file_size / (1024 * 1024):.1f} MB; "
                                 "only .txt files up to 1 MB can be dropped here."
@@ -492,8 +492,8 @@ class DragDropTextEdit(QTextEdit):
                             self.setPlainText(content)
                     except OSError as e:
                         QMessageBox.warning(
-                            self, 'Could not read file',
-                            f"Could not read '{os.path.basename(file_path)}': {e}"
+                            self, 'Error',
+                            f"Could not read '{os.path.basename(file_path)}': {e}\n\nCheck the file and try again."
                         )
             event.acceptProposedAction()
         else:
@@ -9830,11 +9830,33 @@ def _cookie_domains(cookies: List[Dict[str, Any]]) -> List[str]:
 # MAIN GUI APPLICATION
 # ============================================================================
 
+
+def _format_license_expiry(expires_at):
+    """Return a YYYY-MM-DD date from a license expiry string, else None.
+
+    The license server's expires_at format was never observed live, so
+    only a leading ISO date is trusted; anything else shows no date
+    rather than a garbled one (D2/D11).
+    """
+    if not expires_at:
+        return None
+    match = re.match(r"(\d{4}-\d{2}-\d{2})", str(expires_at).strip())
+    return match.group(1) if match else None
+
+
 class AppGUI(QMainWindow):
     """Main application GUI."""
     
-    def __init__(self):
+    def __init__(self, license_expires_at=None):
         super().__init__()
+        # License expiry (D2, P2): the activation dialog knows it;
+        # main() passes it through so the sidebar can show
+        # "Licensed until ...". None (or an unparseable value) means
+        # the chip shows just "Licensed".
+        self._license_expires_at = license_expires_at
+        # Stored log lines for the Logs-tab level filter (D7, P2).
+        self._log_entries = []
+        self._log_filter = 'ALL'
         
         # Initialize security manager
         self.security_manager = None
@@ -9871,6 +9893,7 @@ class AppGUI(QMainWindow):
         if panel is not None:
             panel.refresh()
         if success:
+            self._set_missing_components_banner(False)
             self.retry_browser_setup_btn.setVisible(False)
             self.start_btn.setEnabled(True)
             self.start_btn.setToolTip("")
@@ -9885,6 +9908,7 @@ class AppGUI(QMainWindow):
                 15000,
             )
             self.start_btn.setToolTip(message)
+            self._set_missing_components_banner(True)
 
     def retry_browser_setup(self) -> None:
         """Re-run browser provisioning without restarting the app."""
@@ -10005,12 +10029,28 @@ class AppGUI(QMainWindow):
                 background-color: #e5e7eb;
                 color: #9ca3af;
             }
+            QPushButton[danger-outline="true"] {
+                background-color: white;
+                color: #dc2626;
+                border: 1px solid #dc2626;
+            }
+            QPushButton[danger-outline="true"]:hover {
+                background-color: #fef2f2;
+            }
+            QPushButton[danger-outline="true"]:pressed {
+                background-color: #fee2e2;
+            }
+            QPushButton[danger-outline="true"]:disabled {
+                background-color: #e5e7eb;
+                color: #9ca3af;
+                border: 1px solid #e5e7eb;
+            }
             QLineEdit, QTextEdit, QSpinBox, QDoubleSpinBox, QComboBox {
                 border: 1px solid #d1d5db;
                 border-radius: 8px;
                 padding: 8px 10px;
                 background-color: white;
-                color: #000000;
+                color: #1f2937;
             }
             QLineEdit:focus, QTextEdit:focus, QSpinBox:focus, QDoubleSpinBox:focus, QComboBox:focus {
                 border: 1px solid #0f766e;
@@ -10034,7 +10074,7 @@ class AppGUI(QMainWindow):
             }
             QComboBox QAbstractItemView {
                 background-color: white;
-                color: #000000;
+                color: #1f2937;
                 selection-background-color: #0f766e;
                 selection-color: white;
                 border: 1px solid #d0d0d0;
@@ -10149,9 +10189,76 @@ class AppGUI(QMainWindow):
                 background-color: #0f766e;
                 border-radius: 3px;
             }
+            QListWidget {
+                background-color: #ffffff;
+                border: 1px solid #e5e7eb;
+                border-radius: 8px;
+                padding: 5px;
+            }
+            QListWidget::item {
+                padding: 10px;
+                margin: 2px;
+                border-radius: 6px;
+                background-color: white;
+            }
+            QListWidget::item:hover {
+                background-color: #f0fdfa;
+            }
             QListWidget::item:selected {
                 background-color: #0f766e;
                 color: white;
+            }
+            QListWidget::indicator:checked {
+                background-color: #0f766e;
+                border: 2px solid #0f766e;
+                border-radius: 2px;
+            }
+            QListWidget::indicator:unchecked {
+                background-color: #ffffff;
+                border: 2px solid #d1d5db;
+                border-radius: 2px;
+            }
+            QTabWidget::pane {
+                border-top: 1px solid #e5e7eb;
+                background: transparent;
+            }
+            QTabBar::tab {
+                padding: 10px 16px;
+                color: #6b7280;
+                background: transparent;
+                border: none;
+            }
+            QTabBar::tab:selected {
+                color: #0f766e;
+                border-bottom: 2px solid #0f766e;
+            }
+            QTabBar::tab:hover {
+                background-color: #f0fdfa;
+            }
+            QLabel#statusPill {
+                padding: 12px 16px;
+                border-radius: 8px;
+                font-weight: bold;
+                font-size: 14px;
+            }
+            QLabel#statusPill[status="ready"] {
+                background-color: #e5e7eb;
+                color: #374151;
+            }
+            QLabel#statusPill[status="running"] {
+                background-color: #0f766e;
+                color: white;
+            }
+            QLabel#statusPill[status="stopped"] {
+                background-color: #475569;
+                color: white;
+            }
+            QLabel#statusPill[status="error"] {
+                background-color: #b45309;
+                color: white;
+            }
+            QWidget#downloadRow {
+                border-bottom: 1px solid #f0f0f0;
             }
             QMessageBox {
                 background-color: #f7f8fa;
@@ -10298,7 +10405,7 @@ class AppGUI(QMainWindow):
         else:
             # Fallback to a compact text mark if the logo asset is missing.
             logo_label.setText('HUMANEX v5')
-            logo_label.setFont(QFont('Arial', 18, QFont.Bold))
+            logo_label.setFont(QFont('Segoe UI', 18, QFont.Bold))
             logo_label.setStyleSheet('color: white; padding: 0;')
         title_layout.addWidget(logo_label)
 
@@ -10319,7 +10426,15 @@ class AppGUI(QMainWindow):
             ('⬇️ Downloads', 6)
         ]
         
+        section_labels = {0: 'SETUP', 4: 'RUN', 6: 'SYSTEM'}
         for text, idx in nav_items:
+            if idx in section_labels:
+                group_label = QLabel(section_labels[idx])
+                group_font = QFont('Segoe UI', 9, QFont.Bold)
+                group_font.setLetterSpacing(QFont.PercentageSpacing, 150)
+                group_label.setFont(group_font)
+                group_label.setStyleSheet('color: #8fa3b0; padding: 12px 16px 4px 16px;')
+                layout.addWidget(group_label)
             btn = QPushButton(text)
             btn.setCheckable(True)
             self.nav_button_group.addButton(btn, idx)
@@ -10343,6 +10458,18 @@ class AppGUI(QMainWindow):
         version_label.setAlignment(Qt.AlignCenter)
         version_label.setStyleSheet('color: #8fa3b0; font-size: 11px;')
         footer_layout.addWidget(version_label)
+        
+        # License state chip (D2): the main window previously showed
+        # no license state at all. Text only unless main() passed an
+        # expiry through (D2, P2).
+        license_text = '✓ Licensed'
+        _expiry = _format_license_expiry(getattr(self, '_license_expires_at', None))
+        if _expiry:
+            license_text = f'✓ Licensed until {_expiry}'
+        self.license_chip = QLabel(license_text)
+        self.license_chip.setAlignment(Qt.AlignCenter)
+        self.license_chip.setStyleSheet('color: #2dd4bf; font-size: 11px;')
+        footer_layout.addWidget(self.license_chip)
         
         credit_label = QLabel('Made with <a href="https://humanexbot.com" style="color: #2dd4bf; text-decoration: none;">HumanexBot</a>')
         credit_label.setAlignment(Qt.AlignCenter)
@@ -10409,9 +10536,13 @@ class AppGUI(QMainWindow):
         
         # Section Title
         section_title = QLabel('🔧 Website Traffic Configuration')
-        section_title.setFont(QFont('Arial', 20, QFont.Bold))
+        section_title.setFont(QFont('Segoe UI', 20, QFont.Bold))
         section_title.setStyleSheet('color: #1f2937; padding: 0 0 4px 0;')
         layout.addWidget(section_title)
+        section_subtitle = QLabel('Add target URLs and choose how each visit behaves.')
+        section_subtitle.setStyleSheet('color: #6b7280; font-size: 12px; padding: 0 0 8px 0;')
+        section_subtitle.setWordWrap(True)
+        layout.addWidget(section_subtitle)
 
         # Website URL - Multiple URLs Support
         self.url_group = QGroupBox('🌍 Website Configuration')
@@ -10434,11 +10565,16 @@ class AppGUI(QMainWindow):
         # URL list widget
         self.url_list_widget = QListWidget()
         self.url_list_widget.setMaximumHeight(100)
-        url_layout.addWidget(self.url_list_widget)
+        url_layout.addWidget(
+            self._wrap_list_with_empty_state(
+                self.url_list_widget, 'No URLs added yet — add one above.'
+            )
+        )
         
         # Remove URL button
         remove_url_btn = QPushButton('🗑 Remove Selected URL')
         remove_url_btn.clicked.connect(self.remove_url_from_list)
+        remove_url_btn.setProperty('danger-outline', True)
         url_layout.addWidget(remove_url_btn)
         
         url_layout.addStretch()
@@ -10813,7 +10949,7 @@ class AppGUI(QMainWindow):
             
             # Basic URL validation
             if '.' not in url or len(url) < 10:
-                QMessageBox.warning(self, 'Invalid URL', 'Please enter a valid URL')
+                QMessageBox.warning(self, 'Check input', 'Please enter a valid URL (e.g. https://example.com), then press Add URL.')
                 return
             
             self.url_list_widget.addItem(url)
@@ -10843,9 +10979,13 @@ class AppGUI(QMainWindow):
         
         # Section Title
         section_title = QLabel('🧠 Traffic Behaviour Configuration')
-        section_title.setFont(QFont('Arial', 20, QFont.Bold))
+        section_title.setFont(QFont('Segoe UI', 20, QFont.Bold))
         section_title.setStyleSheet('color: #1f2937; padding: 0 0 4px 0;')
         layout.addWidget(section_title)
+        section_subtitle = QLabel('How the bot acts human — scrolling, pauses, clicks and devices.')
+        section_subtitle.setStyleSheet('color: #6b7280; font-size: 12px; padding: 0 0 8px 0;')
+        section_subtitle.setWordWrap(True)
+        layout.addWidget(section_subtitle)
 
         platform_group = QGroupBox('Traffic Behaviour Platform')
         platform_layout = QFormLayout()
@@ -11014,21 +11154,18 @@ class AppGUI(QMainWindow):
         self.ad_selectors_list = QListWidget()
         self.ad_selectors_list.setSelectionMode(QListWidget.ExtendedSelection)
         self.ad_selectors_list.setMinimumHeight(180)
-        self.ad_selectors_list.setStyleSheet(
-            'QListWidget { background: #ffffff; color: #1f2937; border: 1px solid #e5e7eb;'
-            '  border-radius: 8px; padding: 4px; }'
-            'QListWidget::item { padding: 8px 10px; border-radius: 6px; }'
-            'QListWidget::item:selected { background: #0f766e; color: #ffffff; }'
-            'QListWidget::indicator:checked { background: #0f766e; border: 2px solid #0f766e; border-radius: 2px; }'
-            'QListWidget::indicator:unchecked { background: #ffffff; border: 2px solid #d1d5db; border-radius: 2px; }'
-        )
+        # (List styling now comes from the global QListWidget rules.)
         # Populate the list from the current in-memory selector data
         for entry in self._ad_selector_data:
             item = QListWidgetItem(entry['selector'])
             item.setFlags(item.flags() | Qt.ItemIsUserCheckable)
             item.setCheckState(Qt.Checked if entry['enabled'] else Qt.Unchecked)
             self.ad_selectors_list.addItem(item)
-        random_ad_layout.addWidget(self.ad_selectors_list)
+        random_ad_layout.addWidget(
+            self._wrap_list_with_empty_state(
+                self.ad_selectors_list, 'No selectors — add one to target ads.'
+            )
+        )
 
         # Bottom action buttons
         ad_btn_row = QHBoxLayout()
@@ -11254,9 +11391,13 @@ class AppGUI(QMainWindow):
         
         # Section Title
         section_title = QLabel('🌐 Proxy Settings')
-        section_title.setFont(QFont('Arial', 20, QFont.Bold))
+        section_title.setFont(QFont('Segoe UI', 20, QFont.Bold))
         section_title.setStyleSheet('color: #1f2937; padding: 0 0 4px 0;')
         layout.addWidget(section_title)
+        section_subtitle = QLabel('Proxies are auto-detected — paste any HTTP, HTTPS or SOCKS5 proxy.')
+        section_subtitle.setStyleSheet('color: #6b7280; font-size: 12px; padding: 0 0 8px 0;')
+        section_subtitle.setWordWrap(True)
+        layout.addWidget(section_subtitle)
 
         # Enable Proxy
         proxy_enable_group = QGroupBox('🔧 Proxy Configuration')
@@ -11390,7 +11531,7 @@ class AppGUI(QMainWindow):
                 self.update_proxy_count()
                 self.log_manager.log(f'Imported proxies from {file_path}')
             except Exception as e:
-                QMessageBox.warning(self, 'Error', f'Failed to import proxies: {str(e)}')
+                QMessageBox.warning(self, 'Error', f'Failed to import proxies: {str(e)}\n\nCheck the file format (one proxy per line) and try again.')
     
     def create_downloads_tab(self) -> QWidget:
         """Create the Downloads section — the single home for downloads.
@@ -11415,9 +11556,13 @@ class AppGUI(QMainWindow):
 
         # Section Title
         section_title = QLabel('⬇️ Downloads')
-        section_title.setFont(QFont('Arial', 20, QFont.Bold))
+        section_title.setFont(QFont('Segoe UI', 20, QFont.Bold))
         section_title.setStyleSheet('color: #1f2937; padding: 0 0 4px 0;')
         layout.addWidget(section_title)
+        section_subtitle = QLabel('Install once — the bot remembers what is installed.')
+        section_subtitle.setStyleSheet('color: #6b7280; font-size: 12px; padding: 0 0 8px 0;')
+        section_subtitle.setWordWrap(True)
+        layout.addWidget(section_subtitle)
 
         info = QLabel(
             'Download and install everything the bot needs — browsers, '
@@ -11465,9 +11610,13 @@ class AppGUI(QMainWindow):
         
         # Section Title
         section_title = QLabel('🧩 RPA Script Creator')
-        section_title.setFont(QFont('Arial', 20, QFont.Bold))
+        section_title.setFont(QFont('Segoe UI', 20, QFont.Bold))
         section_title.setStyleSheet('color: #1f2937; padding: 0 0 4px 0;')
         main_layout.addWidget(section_title)
+        section_subtitle = QLabel('Build a flow by dragging actions, or edit the JSON directly.')
+        section_subtitle.setStyleSheet('color: #6b7280; font-size: 12px; padding: 0 0 8px 0;')
+        section_subtitle.setWordWrap(True)
+        main_layout.addWidget(section_subtitle)
         
         # Tab widget for Visual Builder and JSON Editor
         script_tabs = QTabWidget()
@@ -11496,27 +11645,7 @@ class AppGUI(QMainWindow):
         self.action_toolbox.setMinimumWidth(140)
         self.action_toolbox.setMaximumWidth(220)
         self.action_toolbox.setSizePolicy(QSizePolicy.Preferred, QSizePolicy.Expanding)
-        self.action_toolbox.setStyleSheet("""
-            QListWidget {
-                background-color: #ffffff;
-                border: 1px solid #e5e7eb;
-                border-radius: 8px;
-                padding: 5px;
-            }
-            QListWidget::item {
-                padding: 10px;
-                margin: 2px;
-                border-radius: 6px;
-                background-color: white;
-            }
-            QListWidget::item:hover {
-                background-color: #f0fdfa;
-            }
-            QListWidget::item:selected {
-                background-color: #0f766e;
-                color: white;
-            }
-        """)
+        # (List styling now comes from the global QListWidget rules.)
         
         # Add action items with emojis - UPDATED NAMES
         actions = [
@@ -11562,29 +11691,13 @@ class AppGUI(QMainWindow):
         self.workflow_list = WorkflowListWidget(self)
         self.workflow_list.itemClicked.connect(self.on_workflow_item_clicked)
         self.workflow_list.model().rowsMoved.connect(self.sync_visual_to_json)
-        self.workflow_list.setStyleSheet("""
-            QListWidget {
-                background-color: #ffffff;
-                border: 1px solid #e5e7eb;
-                border-radius: 8px;
-                padding: 5px;
-            }
-            QListWidget::item {
-                padding: 10px;
-                margin: 2px;
-                border-radius: 6px;
-                background-color: white;
-            }
-            QListWidget::item:hover {
-                background-color: #f0fdfa;
-            }
-            QListWidget::item:selected {
-                background-color: #0f766e;
-                color: white;
-            }
-        """)
+        # (List styling now comes from the global QListWidget rules.)
         
-        workflow_layout.addWidget(self.workflow_list)
+        workflow_layout.addWidget(
+            self._wrap_list_with_empty_state(
+                self.workflow_list, 'No steps yet — drag an action from the toolbox.'
+            )
+        )
         
         # Workflow buttons
         workflow_btn_layout = QHBoxLayout()
@@ -11784,9 +11897,35 @@ class AppGUI(QMainWindow):
         
         # Section Title
         section_title = QLabel('🎮 Automation Control')
-        section_title.setFont(QFont('Arial', 20, QFont.Bold))
+        section_title.setFont(QFont('Segoe UI', 20, QFont.Bold))
         section_title.setStyleSheet('color: #1f2937; padding: 0 0 4px 0;')
         layout.addWidget(section_title)
+        section_subtitle = QLabel('Start, stop and monitor the current run.')
+        section_subtitle.setStyleSheet('color: #6b7280; font-size: 12px; padding: 0 0 8px 0;')
+        section_subtitle.setWordWrap(True)
+        layout.addWidget(section_subtitle)
+        
+        # Missing-components banner (D10): an inline explanation when
+        # Start is disabled because browsers are missing — a tooltip
+        # alone is too easy to miss. Visibility is driven by
+        # handle_browser_setup / _on_browser_components_changed.
+        self.missing_components_banner = QFrame()
+        self.missing_components_banner.setStyleSheet(
+            'QFrame { background-color: #fffbeb; border: 1px solid #f59e0b; '
+            'border-radius: 8px; }'
+        )
+        banner_layout = QHBoxLayout(self.missing_components_banner)
+        banner_layout.setContentsMargins(12, 10, 12, 10)
+        banner_label = QLabel('Some browsers are missing — download them to enable Start.')
+        banner_label.setStyleSheet('color: #92400e; font-size: 12px;')
+        banner_label.setWordWrap(True)
+        banner_layout.addWidget(banner_label, 1)
+        banner_btn = QPushButton('Go to Downloads')
+        banner_btn.setProperty('primary', True)
+        banner_btn.clicked.connect(self._go_to_downloads)
+        banner_layout.addWidget(banner_btn)
+        self.missing_components_banner.setVisible(False)
+        layout.addWidget(self.missing_components_banner)
         
         # Control Panel Group
         control_group = QGroupBox('Control Panel')
@@ -11816,8 +11955,9 @@ class AppGUI(QMainWindow):
         # Status
         status_layout = QVBoxLayout()
         status_layout.addWidget(QLabel('Current Status:'))
-        self.status_label = QLabel('📊 Status: Ready')
-        self.status_label.setStyleSheet('padding: 12px 16px; background-color: #e5e7eb; color: #374151; border-radius: 8px; font-weight: bold; font-size: 14px;')
+        self.status_label = QLabel('● Ready')
+        self.status_label.setObjectName('statusPill')
+        self.status_label.setProperty('status', 'ready')
         self.status_label.setMinimumHeight(50)
         status_layout.addWidget(self.status_label)
         status_layout.addStretch()
@@ -11841,13 +11981,13 @@ class AppGUI(QMainWindow):
         useragent_layout.addStretch()
         import_useragent_btn = QPushButton('📁 Import User Agents')
         import_useragent_btn.clicked.connect(self.import_useragents)
-        import_useragent_btn.setProperty('primary', True)
         useragent_layout.addWidget(import_useragent_btn)
         import_layout.addLayout(useragent_layout)
         
         # Clear Useragents button
         clear_useragent_btn = QPushButton('🗑️ Clear User Agents')
         clear_useragent_btn.clicked.connect(self.clear_useragents)
+        clear_useragent_btn.setProperty('danger-outline', True)
         import_layout.addWidget(clear_useragent_btn)
         
         # Import Cookies
@@ -11859,13 +11999,13 @@ class AppGUI(QMainWindow):
         cookies_layout.addStretch()
         import_cookies_btn = QPushButton('📁 Import Cookies')
         import_cookies_btn.clicked.connect(self.import_cookies)
-        import_cookies_btn.setProperty('primary', True)
         cookies_layout.addWidget(import_cookies_btn)
         import_layout.addLayout(cookies_layout)
         
         # Clear Cookies button
         clear_cookies_btn = QPushButton('🗑️ Clear Cookies')
         clear_cookies_btn.clicked.connect(self.clear_cookies)
+        clear_cookies_btn.setProperty('danger-outline', True)
         clear_cookies_btn.setMinimumHeight(36)
 
         download_cookies_btn = QPushButton('💾 Download Cookies')
@@ -11932,9 +12072,13 @@ class AppGUI(QMainWindow):
         
         # Section Title
         section_title = QLabel('📋 Live Logs')
-        section_title.setFont(QFont('Arial', 20, QFont.Bold))
+        section_title.setFont(QFont('Segoe UI', 20, QFont.Bold))
         section_title.setStyleSheet('color: #1f2937; padding: 0 0 4px 0;')
         layout.addWidget(section_title)
+        section_subtitle = QLabel('Live activity from every browser, as it happens.')
+        section_subtitle.setStyleSheet('color: #6b7280; font-size: 12px; padding: 0 0 8px 0;')
+        section_subtitle.setWordWrap(True)
+        layout.addWidget(section_subtitle)
         
         # Logs display
         logs_group = QGroupBox('Activity Logs')
@@ -11963,6 +12107,25 @@ class AppGUI(QMainWindow):
             '}'
         )
         self.log_display.setMinimumHeight(260)
+        # Level filter (D7, P2): All / Info / Warning / Error — filters
+        # the displayed lines by their level prefix; append_log stores
+        # every entry so a toggle re-renders from the stored list.
+        filter_row = QHBoxLayout()
+        filter_row.addWidget(QLabel('Show:'))
+        self.log_filter_group = QButtonGroup(self)
+        self.log_filter_group.setExclusive(True)
+        for _label, _level in (('All', 'ALL'), ('Info', 'INFO'), ('Warning', 'WARNING'), ('Error', 'ERROR')):
+            _btn = QPushButton(_label)
+            _btn.setCheckable(True)
+            _btn.setChecked(_level == 'ALL')
+            if _level == 'ALL':
+                _btn.setProperty('primary', True)
+            _btn.clicked.connect(lambda _checked=False, _lv=_level: self._set_log_filter(_lv))
+            self.log_filter_group.addButton(_btn)
+            filter_row.addWidget(_btn)
+        filter_row.addStretch()
+        logs_layout.addLayout(filter_row)
+
         logs_layout.addWidget(self.log_display)
         
         # Clear logs button
@@ -11970,6 +12133,7 @@ class AppGUI(QMainWindow):
         log_actions.addStretch()
         clear_btn = QPushButton('🧹 Clear Logs')
         clear_btn.clicked.connect(self.clear_logs)
+        clear_btn.setProperty('danger-outline', True)
         log_actions.addWidget(clear_btn)
         logs_layout.addLayout(log_actions)
         
@@ -11977,39 +12141,6 @@ class AppGUI(QMainWindow):
         logs_group.setLayout(logs_layout)
         layout.addWidget(logs_group)
         
-        # HumanEx Logo
-        logo_widget = QWidget()
-        logo_layout = QVBoxLayout(logo_widget)
-        logo_layout.setContentsMargins(20, 20, 20, 10)
-        logo_layout.setSpacing(8)
-        
-        # Logo image label
-        logo_label = QLabel()
-        
-        try:
-            # Use the supplied v5 logo in both source and packaged builds.
-            logo_path = resource_path('assets', 'humanex_bot_v5.svg')
-            if logo_path.exists():
-                pixmap = QPixmap(str(logo_path)).scaledToWidth(300, Qt.SmoothTransformation)
-                logo_label.setPixmap(pixmap)
-                logo_label.setAlignment(Qt.AlignCenter)
-        except Exception as e:
-            # Fallback to text-based logo if the supplied asset is unavailable.
-            logo_text = QLabel(f'HUMANEX BOT v{load_app_version()}')
-            logo_text.setFont(QFont('Arial', 16, QFont.Bold))
-            logo_text.setAlignment(Qt.AlignCenter)
-            logo_text.setStyleSheet('color: #1f2937; padding: 10px;')
-            logo_layout.addWidget(logo_text)
-            
-            subtitle_text = QLabel('Advanced Human Behaviour Simulation')
-            subtitle_text.setFont(QFont('Arial', 10))
-            subtitle_text.setAlignment(Qt.AlignCenter)
-            subtitle_text.setStyleSheet('color: #7f8c8d;')
-            logo_layout.addWidget(subtitle_text)
-        else:
-            logo_layout.addWidget(logo_label)
-        
-        layout.addWidget(logo_widget)
         
         layout.addStretch(1)
         
@@ -12038,11 +12169,15 @@ class AppGUI(QMainWindow):
 
         layout.addWidget(BrowserComponentsPanel(dialog, include_orbita='orbita' in missing))
 
+        open_btn = QPushButton('Open Downloads')
+        open_btn.clicked.connect(dialog.accept)
+        open_btn.clicked.connect(self._go_to_downloads)
+        open_btn.setProperty('primary', True)
         close_btn = QPushButton('Close')
         close_btn.clicked.connect(dialog.accept)
-        close_btn.setProperty('primary', True)
         button_row = QHBoxLayout()
         button_row.addStretch()
+        button_row.addWidget(open_btn)
         button_row.addWidget(close_btn)
         layout.addLayout(button_row)
         dialog.exec()
@@ -12058,12 +12193,15 @@ class AppGUI(QMainWindow):
         if start_btn is None:
             return
         if all_installed:
+            self._set_missing_components_banner(False)
             start_btn.setEnabled(True)
             start_btn.setToolTip('')
             retry_btn = getattr(self, 'retry_browser_setup_btn', None)
             if retry_btn is not None:
                 retry_btn.setVisible(False)
             self.statusBar().showMessage('Browser components ready.', 5000)
+        else:
+            self._set_missing_components_banner(True)
 
     def start_automation(self):
         """Start the automation process."""
@@ -12106,7 +12244,7 @@ class AppGUI(QMainWindow):
                     wait_time = int(self.rate_limiter.get_wait_time())
                     QMessageBox.warning(
                         self,
-                        'Rate Limit Exceeded',
+                        'Warning',
                         f"Too many automation starts. Please wait {wait_time} seconds before trying again.\n\n"
                         "This limit helps protect against abuse and ensures system stability."
                     )
@@ -12200,7 +12338,7 @@ class AppGUI(QMainWindow):
                 
                 rpa_script_text = self.script_editor.toPlainText().strip()
                 if not rpa_script_text:
-                    QMessageBox.warning(self, 'Input Error', 'RPA Mode is enabled but no RPA script is provided.\n\nPlease add actions to workflow steps in the RPA Script Creator tab or enter a script in the JSON Editor.')
+                    QMessageBox.warning(self, 'Check input', 'RPA Mode is enabled but no RPA script is provided.\n\nPlease add actions to workflow steps in the RPA Script Creator tab or enter a script in the JSON Editor.')
                     return
                 
                 # Validate and normalize RPA script JSON
@@ -12211,15 +12349,15 @@ class AppGUI(QMainWindow):
                     rpa_script = normalize_rpa_script(raw_script)
                     
                     if 'steps' not in rpa_script or not isinstance(rpa_script['steps'], list):
-                        QMessageBox.warning(self, 'Invalid Script', 'RPA script must contain a "steps" array')
+                        QMessageBox.warning(self, 'Check input', 'RPA script must contain a "steps" array.\n\nAdd a "steps" array to the script, then try again.')
                         return
                     
                     if len(rpa_script['steps']) == 0:
-                        QMessageBox.warning(self, 'Empty Script', 'RPA script has no steps to execute')
+                        QMessageBox.warning(self, 'Check input', 'RPA script has no steps to execute.\n\nAdd at least one step in the RPA Script Creator, then try again.')
                         return
                         
                 except json.JSONDecodeError as e:
-                    QMessageBox.warning(self, 'Invalid JSON', f'RPA script has invalid JSON syntax: {str(e)}')
+                    QMessageBox.warning(self, 'Check input', f'RPA script has invalid JSON syntax: {str(e)}\n\nFix the JSON syntax, then try again.')
                     return
                 
                 # RPA mode inherits every shared key from base_config and
@@ -12255,10 +12393,10 @@ class AppGUI(QMainWindow):
                     target_domain = self.target_domain_input.text().strip()
                     search_engine = self.search_engine_combo.currentText()  # Get selected search engine
                     if not keyword:
-                        QMessageBox.warning(self, 'Input Error', 'Please enter a search keyword for Search Visit type')
+                        QMessageBox.warning(self, 'Check input', 'Please enter a search keyword for Search Visit type')
                         return
                     if not target_domain:
-                        QMessageBox.warning(self, 'Input Error', 'Please enter a target domain for Search Visit type')
+                        QMessageBox.warning(self, 'Check input', 'Please enter a target domain for Search Visit type')
                         return
                     # For search visits, we don't need target URLs since we use keyword + target domain
                     url_list = [target_domain]  # Use target domain as the URL list
@@ -12267,10 +12405,10 @@ class AppGUI(QMainWindow):
                     high_cpc_url = self.high_cpc_url_input.text().strip()
                     high_cpc_target = self.high_cpc_target_input.text().strip()
                     if not high_cpc_url:
-                        QMessageBox.warning(self, 'Input Error', 'Please enter a High CPC Website URL for HIGH CPC/CPM Visit type')
+                        QMessageBox.warning(self, 'Check input', 'Please enter a High CPC Website URL for HIGH CPC/CPM Visit type')
                         return
                     if not high_cpc_target:
-                        QMessageBox.warning(self, 'Input Error', 'Please enter a Target Domain URL for HIGH CPC/CPM Visit type')
+                        QMessageBox.warning(self, 'Check input', 'Please enter a Target Domain URL for HIGH CPC/CPM Visit type')
                         return
                     # For HIGH CPC/CPM Mode, we don't need target URLs since we use HIGH CPC settings
                     # The target domain is provided in HIGH CPC settings instead
@@ -12293,7 +12431,7 @@ class AppGUI(QMainWindow):
                             url_list.append(url)
                     
                     if not url_list:
-                        QMessageBox.warning(self, 'Input Error', 'Please enter at least one target URL')
+                        QMessageBox.warning(self, 'Check input', 'Please enter at least one target URL')
                         return
                 
                 # Collect referral sources if referral type is selected
@@ -12345,7 +12483,7 @@ class AppGUI(QMainWindow):
                         referral_sources.append('line')
                     
                     if not referral_sources:
-                        QMessageBox.warning(self, 'Input Error', 'Please select at least one referral source')
+                        QMessageBox.warning(self, 'Check input', 'Please select at least one referral source')
                         return
                     
                     # Collect UTM parameters
@@ -12386,8 +12524,7 @@ class AppGUI(QMainWindow):
             # Update UI
             self.start_btn.setEnabled(False)
             self.stop_btn.setEnabled(True)
-            self.status_label.setText('📊 Status: Running...')
-            self.status_label.setStyleSheet('padding: 12px 16px; background-color: #0f766e; color: white; border-radius: 8px; font-weight: bold; font-size: 14px;')
+            self._set_status_pill('running', '● Running…')
             
             # Create and start worker thread
             self.automation_thread = QThread()
@@ -12398,7 +12535,7 @@ class AppGUI(QMainWindow):
                 if not config['proxy_list'].strip():
                     self.log_manager.log('✗ Cannot start: proxy is enabled but the Proxy List is empty — add proxies (one per line, ip:port) or uncheck "Enable Proxy".', 'ERROR')
                     QMessageBox.warning(
-                        self, 'No proxies',
+                        self, 'Check input',
                         'Proxy is enabled but the Proxy List is empty.\n\nAdd proxies (one per line, e.g. 127.0.0.1:8080) or uncheck "Enable Proxy".',
                     )
                     self.automation_finished()
@@ -12416,7 +12553,7 @@ class AppGUI(QMainWindow):
                 if proxy_count == 0:
                     self.log_manager.log('✗ Cannot start: proxy is enabled but no valid proxies parsed from the Proxy List — check the format (ip:port, one per line). The counter above the list shows how many lines were rejected.', 'ERROR')
                     QMessageBox.warning(
-                        self, 'No valid proxies',
+                        self, 'Check input',
                         'Proxy is enabled but none of the lines in the Proxy List could be parsed.\n\nCheck the format (ip:port, one per line) or uncheck "Enable Proxy".',
                     )
                     self.automation_finished()
@@ -12438,9 +12575,91 @@ class AppGUI(QMainWindow):
             self.log_manager.log('Automation started from GUI')
             
         except Exception as e:
-            QMessageBox.critical(self, 'Error', f'Failed to start automation: {e}')
+            QMessageBox.critical(self, 'Error', f'Failed to start automation: {e}\n\nCheck the Logs tab for details, then try again.')
             self.automation_finished()
     
+    def _set_status_pill(self, state: str, text: str) -> None:
+        """Set the status pill state + text (D5, property-driven QSS).
+
+        The QSS block keys off the dynamic 'status' property; a
+        property change needs an unpolish/polish cycle to repaint.
+        """
+        self.status_label.setProperty('status', state)
+        self.status_label.style().unpolish(self.status_label)
+        self.status_label.style().polish(self.status_label)
+        self.status_label.setText(text)
+
+    def _set_missing_components_banner(self, visible: bool) -> None:
+        """Show/hide the Control-tab missing-components banner (D10)."""
+        banner = getattr(self, 'missing_components_banner', None)
+        if banner is not None:
+            banner.setVisible(visible)
+
+    def _go_to_downloads(self) -> None:
+        """Switch the main window to the Downloads tab (D9/D10)."""
+        self.switch_content(6)
+        nav_button = self.nav_button_group.button(6)
+        if nav_button is not None:
+            nav_button.setChecked(True)
+
+    def _wrap_list_with_empty_state(self, list_widget, hint_text: str):
+        """Wrap a QListWidget with a centred empty-state hint (D6).
+
+        The hint overlays the list while it is empty and hides on the
+        first item; model signals cover every mutation path (add,
+        remove, clear, import). The hint ignores mouse events so
+        drag-and-drop onto the (empty) workflow list still reaches
+        the list underneath.
+        """
+        hint = QLabel(hint_text)
+        hint.setAlignment(Qt.AlignCenter)
+        hint.setWordWrap(True)
+        hint.setStyleSheet('color: #9ca3af; font-style: italic; font-size: 12px;')
+        hint.setAttribute(Qt.WA_TransparentForMouseEvents)
+        stack = QStackedLayout()
+        stack.setContentsMargins(0, 0, 0, 0)
+        stack.setStackingMode(QStackedLayout.StackAll)
+        stack.addWidget(list_widget)
+        stack.addWidget(hint)
+        container = QWidget()
+        container.setLayout(stack)
+        container.setSizePolicy(list_widget.sizePolicy())
+        container.setMinimumHeight(list_widget.minimumHeight())
+        container.setMaximumHeight(list_widget.maximumHeight())
+
+        def _refresh_hint(*_args):
+            hint.setVisible(list_widget.count() == 0)
+
+        model = list_widget.model()
+        model.rowsInserted.connect(_refresh_hint)
+        model.rowsRemoved.connect(_refresh_hint)
+        model.modelReset.connect(_refresh_hint)
+        _refresh_hint()
+        return container
+
+    def _log_level_visible(self, level: str) -> bool:
+        """Whether a log level passes the Logs-tab filter (D7)."""
+        current = getattr(self, '_log_filter', 'ALL')
+        if current == 'ALL':
+            return True
+        if current == 'INFO':
+            return level in ('INFO', 'DEBUG')
+        return level == current
+
+    def _set_log_filter(self, level: str) -> None:
+        """Switch the Logs-tab level filter and re-render (D7)."""
+        self._log_filter = level
+        for button in self.log_filter_group.buttons():
+            button.setProperty('primary', button.isChecked())
+            button.style().unpolish(button)
+            button.style().polish(button)
+        self.log_display.clear()
+        for entry_level, entry_html in getattr(self, '_log_entries', []):
+            if self._log_level_visible(entry_level):
+                self.log_display.append(entry_html)
+        scrollbar = self.log_display.verticalScrollBar()
+        scrollbar.setValue(scrollbar.maximum())
+
     def stop_automation(self):
         """Stop the automation process."""
         if self.automation_worker:
@@ -12449,6 +12668,7 @@ class AppGUI(QMainWindow):
             # If the worker never finishes, automation_finished never fires
             # and Start would stay disabled forever — arm a fallback (P3-7).
             self._stop_timeout_attempts = 0
+            self._stop_armed_thread = self.automation_thread
             from PySide6.QtCore import QTimer
             QTimer.singleShot(5000, self._on_stop_timeout)
 
@@ -12462,6 +12682,11 @@ class AppGUI(QMainWindow):
         restart the app rather than risk a duplicate run.
         """
         thread = getattr(self, 'automation_thread', None)
+        armed = getattr(self, '_stop_armed_thread', None)
+        if thread is not None and thread is not armed:
+            # A new run started after this timeout was armed — the
+            # timer is stale; the new run owns the pill now.
+            return
         if thread is not None and thread.isRunning():
             attempts = getattr(self, '_stop_timeout_attempts', 0) + 1
             self._stop_timeout_attempts = attempts
@@ -12478,21 +12703,18 @@ class AppGUI(QMainWindow):
                 'Restart the app before starting again; Start stays disabled to avoid a duplicate run.',
                 'WARNING',
             )
-            self.status_label.setText('📊 Status: Stop timed out — restart the app')
-            self.status_label.setStyleSheet('padding: 12px 16px; background-color: #b45309; color: white; border-radius: 8px; font-weight: bold; font-size: 14px;')
+            self._set_status_pill('error', '● Stop timed out — restart the app')
             return
         self._stop_timeout_attempts = 0
         self.start_btn.setEnabled(True)
         self.stop_btn.setEnabled(False)
-        self.status_label.setText('📊 Status: Ready')
-        self.status_label.setStyleSheet('padding: 12px 16px; background-color: #e5e7eb; color: #374151; border-radius: 8px; font-weight: bold; font-size: 14px;')
+        self._set_status_pill('stopped', '● Stopped')
 
     def automation_finished(self):
         """Handle automation completion."""
         self.start_btn.setEnabled(True)
         self.stop_btn.setEnabled(False)
-        self.status_label.setText('📊 Status: Ready')
-        self.status_label.setStyleSheet('padding: 12px 16px; background-color: #e5e7eb; color: #374151; border-radius: 8px; font-weight: bold; font-size: 14px;')
+        self._set_status_pill('ready', '● Ready')
 
         if self.automation_thread:
             self.automation_thread.quit()
@@ -12547,6 +12769,16 @@ class AppGUI(QMainWindow):
             f'<span style="color: {level_colors[level]};">'
             f'{escaped_entry}</span>'
         )
+        # Keep the entry for the Logs-tab level filter (D7): a filter
+        # toggle re-renders from this list instead of re-reading the UI.
+        entries = getattr(self, '_log_entries', None)
+        if entries is None:
+            entries = self._log_entries = []
+        entries.append((level, colored_log))
+        if len(entries) > 5000:
+            del entries[:len(entries) - 5000]
+        if not self._log_level_visible(level):
+            return
         scrollbar = self.log_display.verticalScrollBar()
         should_follow = scrollbar.value() >= scrollbar.maximum() - 12
         self.log_display.append(colored_log)
@@ -12557,6 +12789,7 @@ class AppGUI(QMainWindow):
     def clear_logs(self):
         """Clear log display."""
         self.log_display.clear()
+        self._log_entries = []
         self.log_manager.clear_logs()
     
     def save_script(self):
@@ -12564,7 +12797,7 @@ class AppGUI(QMainWindow):
         try:
             script_text = self.script_editor.toPlainText()
             if not script_text:
-                QMessageBox.warning(self, 'Warning', 'No script to save')
+                QMessageBox.warning(self, 'Warning', 'No script to save.\n\nAdd steps in the RPA Script Creator first, then save.')
                 return
             
             # Validate JSON and the basic script shape before writing it.
@@ -12582,12 +12815,12 @@ class AppGUI(QMainWindow):
             if file_path:
                 with open(file_path, 'w') as f:
                     f.write(script_text)
-                QMessageBox.information(self, 'Success', 'Script saved successfully')
+                QMessageBox.information(self, 'Done', 'Script saved successfully')
                 
         except json.JSONDecodeError as e:
-            QMessageBox.critical(self, 'Error', f'Invalid JSON: {e}')
+            QMessageBox.critical(self, 'Check input', f'Invalid JSON: {e}\n\nFix the JSON syntax, then save again.')
         except Exception as e:
-            QMessageBox.critical(self, 'Error', f'Failed to save script: {e}')
+            QMessageBox.critical(self, 'Error', f'Failed to save script: {e}\n\nCheck the file location and try again.')
     
     def load_script(self):
         """Load RPA script from file with normalization support."""
@@ -12614,14 +12847,14 @@ class AppGUI(QMainWindow):
                 # Set the normalized JSON text (this will trigger sync_json_to_visual via textChanged signal)
                 self.script_editor.setPlainText(normalized_text)
                 
-                QMessageBox.information(self, 'Success', 
+                QMessageBox.information(self, 'Done', 
                     f'Script loaded and normalized successfully!\n'
                     f'Loaded {len(normalized_script["steps"])} action(s) into workflow.')
                 
         except json.JSONDecodeError as e:
-            QMessageBox.critical(self, 'Error', f'Invalid JSON: {e}')
+            QMessageBox.critical(self, 'Check input', f'Invalid JSON: {e}\n\nFix the JSON syntax, then load again.')
         except Exception as e:
-            QMessageBox.critical(self, 'Error', f'Failed to load script: {e}')
+            QMessageBox.critical(self, 'Error', f'Failed to load script: {e}\n\nCheck the file and try again.')
     
     # ========================================================================
     # VISUAL BUILDER METHODS
@@ -13073,7 +13306,7 @@ class AppGUI(QMainWindow):
         """Force synchronization from visual builder to JSON editor."""
         # Sync visual to JSON
         self.sync_visual_to_json()
-        QMessageBox.information(self, 'Sync Complete', 'Visual builder synced to JSON editor')
+        QMessageBox.information(self, 'Done', 'Visual builder synced to JSON editor')
     
     def action_to_step_type(self, action_name: str) -> str:
         """Convert action name to step type. Handles both old and new action names."""
@@ -13155,11 +13388,11 @@ class AppGUI(QMainWindow):
                     self.useragent_file_label.setText(f'{len(useragents)} user agents loaded')
                     self.useragent_file_label.setStyleSheet('color: #15803d; font-weight: bold;')
                     self.log_manager.log(f'✓ Imported {len(useragents)} user agents from {file_path}')
-                    QMessageBox.information(self, 'Success', f'Successfully imported {len(useragents)} user agents!')
+                    QMessageBox.information(self, 'Done', f'Successfully imported {len(useragents)} user agents!')
                 else:
-                    QMessageBox.warning(self, 'Empty File', 'The selected file contains no user agents.')
+                    QMessageBox.warning(self, 'Check input', 'The selected file contains no user agents.\n\nChoose a file with at least one user agent.')
         except Exception as e:
-            QMessageBox.critical(self, 'Error', f'Failed to import user agents: {str(e)}')
+            QMessageBox.critical(self, 'Error', f'Failed to import user agents: {str(e)}\n\nCheck the file and try again.')
             self.log_manager.log(f'Failed to import user agents: {str(e)}', 'ERROR')
     
     def clear_useragents(self):
@@ -13177,7 +13410,7 @@ class AppGUI(QMainWindow):
                 self.useragent_file_label.setText('No file selected')
                 self.useragent_file_label.setStyleSheet('color: #6b7280; font-size: 12px;')
                 self.log_manager.log('✓ Cleared imported user agents')
-                QMessageBox.information(self, 'Success', 'User agents cleared successfully!')
+                QMessageBox.information(self, 'Done', 'User agents cleared successfully!')
         else:
             QMessageBox.information(self, 'Info', 'No user agents to clear.')
     
@@ -13231,19 +13464,19 @@ class AppGUI(QMainWindow):
                         'will be applied to every browser started from now on'
                     )
                     QMessageBox.information(
-                        self, 'Success',
+                        self, 'Done',
                         f'Successfully imported {len(cookies)} cookies '
                         f'for {len(domains)} domain(s){skipped_msg}!\n\n'
                         'They will be applied to every browser the bot '
                         'starts from now on.'
                     )
                 else:
-                    QMessageBox.warning(self, 'Invalid Format', 'No valid cookies found in selected file.')
+                    QMessageBox.warning(self, 'Check input', 'No valid cookies found in selected file.\n\nChoose a file with valid cookies.')
         except json.JSONDecodeError as e:
-            QMessageBox.critical(self, 'Error', f'Invalid JSON format: {str(e)}')
+            QMessageBox.critical(self, 'Check input', f'Invalid JSON format: {str(e)}\n\nFix the file format, then try again.')
             self.log_manager.log(f'Failed to import cookies (invalid JSON): {str(e)}', 'ERROR')
         except Exception as e:
-            QMessageBox.critical(self, 'Error', f'Failed to import cookies: {str(e)}')
+            QMessageBox.critical(self, 'Error', f'Failed to import cookies: {str(e)}\n\nCheck the file and try again.')
             self.log_manager.log(f'Failed to import cookies: {str(e)}', 'ERROR')
     def clear_cookies(self):
         """Clear imported cookies."""
@@ -13260,14 +13493,14 @@ class AppGUI(QMainWindow):
                 self._set_cookies_file_label('No file selected', loaded=False)
                 self._cache_imported_cookies()
                 self.log_manager.log('✓ Cleared imported cookies — browsers started from now on will run without them')
-                QMessageBox.information(self, 'Success', 'Cookies cleared successfully!')
+                QMessageBox.information(self, 'Done', 'Cookies cleared successfully!')
         else:
             QMessageBox.information(self, 'Info', 'No cookies to clear.')
 
     def download_cookies(self):
         """Download currently loaded cookies as JSON."""
         if not self.imported_cookies:
-            QMessageBox.information(self, 'Info', 'No cookies available to download.')
+            QMessageBox.information(self, 'Warning', 'No cookies available to download.\n\nImport cookies first, then try downloading.')
             return
 
         try:
@@ -13302,12 +13535,12 @@ class AppGUI(QMainWindow):
                 f'for {len(domains)} domain(s) to {file_path}'
             )
             QMessageBox.information(
-                self, 'Success',
+                self, 'Done',
                 f'Cookies downloaded successfully to:\n{file_path}\n\n'
                 f'{len(self.imported_cookies)} cookies for {len(domains)} domain(s).'
             )
         except Exception as e:
-            QMessageBox.critical(self, 'Error', f'Failed to download cookies: {str(e)}')
+            QMessageBox.critical(self, 'Error', f'Failed to download cookies: {str(e)}\n\nTry choosing a different location.')
             self.log_manager.log(f'Failed to download cookies: {str(e)}', 'ERROR')
 
     def _set_cookies_file_label(self, text: str, loaded: bool):
@@ -13670,7 +13903,7 @@ class AppGUI(QMainWindow):
         # Check for duplicates
         for i in range(self.ad_selectors_list.count()):
             if self.ad_selectors_list.item(i).text() == selector:
-                QMessageBox.information(self, 'Duplicate', 'This selector already exists.')
+                QMessageBox.information(self, 'Check input', 'This selector already exists.\n\nUse a different selector or edit the existing one.')
                 return
         item = QListWidgetItem(selector)
         item.setFlags(item.flags() | Qt.ItemIsUserCheckable)
@@ -13755,8 +13988,8 @@ def main():
         logging.info("startup_lock_acquired=false")
         QMessageBox.warning(
             None,
-            "HumanexBot is already running",
-            "Only one HumanexBot window can run at a time.",
+            "Warning",
+            "HumanexBot is already running.\n\nOnly one HumanexBot window can run at a time.",
         )
         return
     app.aboutToQuit.connect(instance_lock.release)
@@ -13820,7 +14053,9 @@ def main():
     app.setPalette(palette)
     
     # Create and show main window
-    window = AppGUI()
+    window = AppGUI(
+        license_expires_at=getattr(activation, 'verified_expires_at', None)
+    )
     window.show()
     if orphaned:
         window.statusBar().showMessage(
