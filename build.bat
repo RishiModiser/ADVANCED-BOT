@@ -37,10 +37,13 @@ if errorlevel 1 (
   exit /b 1
 )
 
-echo [HumanexBot] Provisioning managed Chromium and Firefox...
-set "PLAYWRIGHT_BROWSERS_PATH=%CD%\playwright-browsers"
-"%PYTHON%" -m playwright install chromium firefox
-if errorlevel 1 exit /b 1
+rem GoLogin model: browsers are NOT provisioned or bundled here anymore.
+rem They are large (~150-170 MB Chromium, ~90 MB Firefox) and are
+rem downloaded on first run from the app's Downloads section (always
+rem the revision matching the pinned Playwright). A local copy for
+rem source-mode testing can still be made manually with:
+rem   "%PYTHON%" -m playwright install chromium firefox
+rem (it lands in %%APPDATA%%\HumanexBot\playwright-browsers).
 
 if exist build rmdir /s /q build
 if exist dist rmdir /s /q dist

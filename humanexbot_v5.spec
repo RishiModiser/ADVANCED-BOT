@@ -1,10 +1,15 @@
 # -*- mode: python ; coding: utf-8 -*-
-from pathlib import Path
 
-browser_data = []
-if Path('playwright-browsers').exists():
-    browser_data.append(('playwright-browsers', 'playwright-browsers'))
-
+# GoLogin model: Playwright browsers are NOT bundled into the exe.
+# They are large (~150-170 MB Chromium, ~90 MB Firefox) and versioned
+# with Playwright, so they are downloaded on first run from the
+# Downloads section instead (always the revision matching the pinned
+# Playwright). Bundling them also broke installs: a bundled browser
+# lives in PyInstaller's onefile temp dir (_MEIPASS), which is deleted
+# on exit — so a browser installed at runtime vanished on restart and
+# had to be re-downloaded every launch. The installer is ~200 MB
+# smaller without them, and browser installs now persist in the
+# per-user app-data folder (see app_runtime.browser_root).
 a = Analysis(
     ['humanexbot_v5.py'],
     pathex=[],
@@ -14,7 +19,6 @@ a = Analysis(
         ('assets/humanex_bot_v5.ico', 'assets'),
         ('version.json', '.'),
         ('requirements.txt', '.'),
-        *browser_data,
     ],
     hiddenimports=[
         'PySide6.QtCore',
