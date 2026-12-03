@@ -12461,6 +12461,10 @@ class AppGUI(QMainWindow):
                 background-color: #f1f5f9;
                 border: 1px solid #cbd5e1;
             }
+            QPushButton:focus {
+                border: 1px solid #0f766e;
+                outline: none;
+            }
             QPushButton:disabled {
                 background-color: #f1f5f9;
                 color: #94a3b8;
@@ -12544,6 +12548,11 @@ class AppGUI(QMainWindow):
             QLineEdit:focus, QTextEdit:focus, QSpinBox:focus, QDoubleSpinBox:focus, QComboBox:focus {
                 border: 1px solid #0f766e;
                 background-color: #f0fdfa;
+            }
+            QLineEdit:disabled, QTextEdit:disabled, QSpinBox:disabled, QDoubleSpinBox:disabled, QComboBox:disabled {
+                background-color: #f1f5f9;
+                color: #94a3b8;
+                border: 1px solid #e2e8f0;
             }
             QComboBox::drop-down {
                 subcontrol-origin: padding;
@@ -12637,6 +12646,9 @@ class AppGUI(QMainWindow):
                 background-color: #f1f5f9;
                 border: 1px solid #cbd5e1;
             }
+            QCheckBox:disabled, QRadioButton:disabled {
+                color: #94a3b8;
+            }
             QRadioButton {
                 spacing: 6px;
             }
@@ -12668,6 +12680,12 @@ class AppGUI(QMainWindow):
                 margin: -5px 0;
                 border-radius: 8px;
             }
+            QSlider:disabled::groove:horizontal {
+                background: #f1f5f9;
+            }
+            QSlider:disabled::handle:horizontal {
+                border: 2px solid #cbd5e1;
+            }
             QSlider[accentRed="true"]::groove:horizontal {
                 height: 8px;
                 background: #e2e8f0;
@@ -12690,6 +12708,9 @@ class AppGUI(QMainWindow):
                 border-radius: 4px;
                 background-color: #f1f5f9;
                 text-align: center;
+                min-height: 18px;
+                font-size: 12px;
+                color: #1f2937;
             }
             QProgressBar::chunk {
                 background-color: #0f766e;
@@ -12737,9 +12758,11 @@ class AppGUI(QMainWindow):
             QTabBar::tab:selected {
                 color: #0f766e;
                 border-bottom: 2px solid #0f766e;
+                font-weight: bold;
             }
             QTabBar::tab:hover {
                 background-color: #f0fdfa;
+                color: #0f766e;
             }
             QLabel#statusPill {
                 padding: 12px 16px;
@@ -12848,6 +12871,34 @@ class AppGUI(QMainWindow):
                 font-weight: bold;
                 font-size: 13px;
                 padding: 5px 0;
+            }
+            QLabel#valueLabel {
+                color: #1f2937;
+                font-weight: bold;
+            }
+            QScrollArea {
+                border: none;
+                background: transparent;
+            }
+            QMenu {
+                background-color: white;
+                border: 1px solid #e2e8f0;
+                border-radius: 8px;
+                padding: 4px;
+            }
+            QMenu::item {
+                padding: 8px 16px;
+                border-radius: 6px;
+                color: #1f2937;
+            }
+            QMenu::item:selected {
+                background-color: #f0fdfa;
+                color: #0f766e;
+            }
+            QMenu::separator {
+                height: 1px;
+                background: #e2e8f0;
+                margin: 4px 8px;
             }
         """)
         
@@ -12990,6 +13041,9 @@ class AppGUI(QMainWindow):
         
         # Footer with credit
         footer_widget = QWidget()
+        # SaaS polish: a hairline above the footer separates the
+        # version / license block from the navigation above it.
+        footer_widget.setStyleSheet('QWidget { border-top: 1px solid #374151; }')
         footer_layout = QVBoxLayout(footer_widget)
         footer_layout.setContentsMargins(15, 15, 15, 15)
         footer_layout.setSpacing(5)
@@ -13414,7 +13468,7 @@ class AppGUI(QMainWindow):
         
         # Number of Browsers - horizontal slider (1–240)
         num_browsers_label = QLabel('Number of Browsers:')
-        num_browsers_label.setStyleSheet('color: #1f2937; font-weight: bold;')
+        num_browsers_label.setObjectName('panelLabel')
         traffic_layout.addWidget(num_browsers_label)
 
         num_browsers_row = QHBoxLayout()
@@ -13429,7 +13483,8 @@ class AppGUI(QMainWindow):
             'Example: 20 = instantly opens 20 browser windows at once'
         )
         self.number_of_browsers_value_label = QLabel('1')
-        self.number_of_browsers_value_label.setStyleSheet('color: #1f2937; font-weight: bold; min-width: 30px;')
+        self.number_of_browsers_value_label.setObjectName('valueLabel')
+        self.number_of_browsers_value_label.setMinimumWidth(30)
         self.number_of_browsers_slider.valueChanged.connect(
             lambda v: self.number_of_browsers_value_label.setText(str(v))
         )
@@ -13471,7 +13526,12 @@ class AppGUI(QMainWindow):
         self.content_ratio_input.setRange(0, 100)
         self.content_ratio_input.setValue(85)
         self.content_ratio_input.setToolTip('Chance each browsing loop interacts with page content (text highlight / scroll back) instead of just scrolling.')
-        traffic_layout.addWidget(self.content_ratio_input)
+        # Same row treatment as the other spinners in this group —
+        # a bare spinbox in a VBox stretches full-width.
+        content_ratio_row = QHBoxLayout()
+        content_ratio_row.addWidget(self.content_ratio_input)
+        content_ratio_row.addStretch()
+        traffic_layout.addLayout(content_ratio_row)
         
         traffic_layout.addStretch()
         traffic_group.setLayout(traffic_layout)
@@ -13631,7 +13691,12 @@ class AppGUI(QMainWindow):
         self.scroll_depth_input.setRange(30, 100)
         self.scroll_depth_input.setValue(70)
         self.scroll_depth_input.setToolTip('How far down the page each visit scrolls (percent of page height).')
-        behavior_layout.addWidget(self.scroll_depth_input)
+        # Same row treatment as the other spinners — a bare spinbox
+        # in a VBox stretches full-width.
+        scroll_depth_row = QHBoxLayout()
+        scroll_depth_row.addWidget(self.scroll_depth_input)
+        scroll_depth_row.addStretch()
+        behavior_layout.addLayout(scroll_depth_row)
         
         self.enable_mouse_movement = QCheckBox('🖱 Enable Mouse Movement Simulation')
         self.enable_mouse_movement.setChecked(True)
@@ -13655,6 +13720,7 @@ class AppGUI(QMainWindow):
         
         highlight_info = QLabel('ℹ️ Randomly highlights text like human reading behavior')
         highlight_info.setObjectName('hintLabel')
+        highlight_info.setStyleSheet('padding-left: 25px;')
         highlight_info.setWordWrap(True)
         behavior_layout.addWidget(highlight_info)
         
@@ -13695,7 +13761,12 @@ class AppGUI(QMainWindow):
         self.max_pages_input.setRange(1, 100)  # Increased range from 50 to 100
         self.max_pages_input.setValue(5)
         self.max_pages_input.setEnabled(False)
-        page_visit_layout.addWidget(self.max_pages_input)
+        # Same row treatment as the other spinners — a bare spinbox
+        # in a VBox stretches full-width.
+        max_pages_row = QHBoxLayout()
+        max_pages_row.addWidget(self.max_pages_input)
+        max_pages_row.addStretch()
+        page_visit_layout.addLayout(max_pages_row)
         
         page_visit_layout.addStretch()
         page_visit_group.setLayout(page_visit_layout)
@@ -13719,6 +13790,9 @@ class AppGUI(QMainWindow):
         layout.addWidget(consent_group)
         
         # ── Random Ad Click Settings ──────────────────────────────────────
+        # The group-box title already reads "Random Ad Click Settings",
+        # so no second red title label inside it (the old duplicate
+        # stacked two identical headings on top of each other).
         random_ad_group = QGroupBox('🎯 Random Ad Click Settings')
         # R18: red section accent (border + title only — a full red
         # background would read as an error state; danger red already
@@ -13727,11 +13801,6 @@ class AppGUI(QMainWindow):
         random_ad_layout = QVBoxLayout()
         random_ad_layout.setSpacing(12)
 
-        # Section title label — red accent to match the dangerSection border
-        random_ad_title = QLabel('Random Ad Click Settings')
-        random_ad_title.setStyleSheet('color: #dc2626; font-weight: bold; font-size: 13px;')
-        random_ad_layout.addWidget(random_ad_title)
-
         # Single main toggle
         self.enable_random_ad_clicking = QCheckBox('✅ Enable Random Ad Clicking')
         self.enable_random_ad_clicking.setChecked(False)
@@ -13739,7 +13808,7 @@ class AppGUI(QMainWindow):
 
         # Click Ratio slider
         ratio_label = QLabel('Click Ratio % (1–100):')
-        ratio_label.setStyleSheet('color: #1f2937; font-weight: bold;')
+        ratio_label.setObjectName('panelLabel')
         random_ad_layout.addWidget(ratio_label)
 
         ratio_row = QHBoxLayout()
@@ -13750,7 +13819,8 @@ class AppGUI(QMainWindow):
         # slider (one accentRed QSS block).
         self.random_click_ratio_slider.setProperty('accentRed', True)
         self.random_click_ratio_label = QLabel('50%')
-        self.random_click_ratio_label.setStyleSheet('color: #1f2937; font-weight: bold; min-width: 40px;')
+        self.random_click_ratio_label.setObjectName('valueLabel')
+        self.random_click_ratio_label.setMinimumWidth(40)
         self.random_click_ratio_slider.valueChanged.connect(
             lambda v: self.random_click_ratio_label.setText(f'{v}%')
         )
@@ -13760,7 +13830,7 @@ class AppGUI(QMainWindow):
 
         # ── Ad Selectors panel ────────────────────────────────────────────
         ad_sel_label = QLabel('Ad Selectors:')
-        ad_sel_label.setStyleSheet('color: #1f2937; font-weight: bold;')
+        ad_sel_label.setObjectName('panelLabel')
         random_ad_layout.addWidget(ad_sel_label)
 
         # Scrollable checklist
@@ -14068,7 +14138,10 @@ class AppGUI(QMainWindow):
         proxy_list_layout.setSpacing(12)
         
         proxy_list_layout.addWidget(QLabel('Enter proxies (one per line):'))
-        proxy_list_layout.addWidget(QLabel('Formats: ip:port, user:pass@ip:port, ip:port:user:pass, protocol://ip:port — type is auto-detected (HTTP / HTTPS / SOCKS5)'))
+        formats_label = QLabel('Formats: ip:port, user:pass@ip:port, ip:port:user:pass, protocol://ip:port — type is auto-detected (HTTP / HTTPS / SOCKS5)')
+        formats_label.setObjectName('hintLabel')
+        formats_label.setWordWrap(True)
+        proxy_list_layout.addWidget(formats_label)
         
         self.proxy_list_input = DragDropTextEdit()
         self.proxy_list_input.setPlaceholderText('127.0.0.1:8080\nuser:pass@192.168.1.1:3128\n10.0.0.1:1080:user:pass\nhttp://proxy.com:8080\nsocks5://10.0.0.2:1080')
@@ -14592,7 +14665,9 @@ class AppGUI(QMainWindow):
         
         # Status
         status_layout = QVBoxLayout()
-        status_layout.addWidget(QLabel('Current Status:'))
+        status_title = QLabel('Current Status:')
+        status_title.setObjectName('panelLabel')
+        status_layout.addWidget(status_title)
         self.status_label = QLabel('● Ready')
         self.status_label.setObjectName('statusPill')
         self.status_label.setProperty('status', 'ready')
@@ -14727,6 +14802,7 @@ class AppGUI(QMainWindow):
         # Logs display
         logs_group = QGroupBox('Activity Logs')
         logs_layout = QVBoxLayout()
+        logs_layout.setSpacing(12)
         
         self.log_display = QTextEdit()
         self.log_display.setReadOnly(True)
