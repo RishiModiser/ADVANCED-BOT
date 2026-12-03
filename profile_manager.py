@@ -216,8 +216,19 @@ def new_profile_record(
     timezone: str = "",
     resolution: Optional[Dict[str, int]] = None,
     user_agent: str = "",
+    fingerprint: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
-    """Build a fresh profile record (validated, not yet stored)."""
+    """Build a fresh profile record (validated, not yet stored).
+
+    ``fingerprint`` (Orbita W4, M3) is the profile's own fingerprint
+    dict (the FINGERPRINT_FIELDS of humanexbot_v5.py). It is validated
+    SHAPE-ONLY here — it must be a JSON object or None; per-field
+    validation stays in ``normalize_profile_fingerprint`` at launch,
+    which drops invalid fields with a log instead of refusing the
+    profile. profile_manager.py cannot import that function (it lives
+    in humanexbot_v5.py, which imports this module — circular), hence
+    the split.
+    """
     if not isinstance(name, str) or not name.strip():
         raise ProfileValidationError("profile name must be a non-empty string")
     if proxy is not None:
@@ -257,6 +268,8 @@ def new_profile_record(
         resolution = {"width": width, "height": height}
     if not isinstance(user_agent, str):
         raise ProfileValidationError("user_agent must be a string")
+    if fingerprint is not None and not isinstance(fingerprint, dict):
+        raise ProfileValidationError("fingerprint must be a JSON object")
     now = _utcnow_iso()
     return {
         "version": PROFILE_SCHEMA_VERSION,
@@ -269,6 +282,7 @@ def new_profile_record(
         "timezone": timezone.strip(),
         "resolution": deepcopy(resolution) if resolution is not None else None,
         "user_agent": user_agent.strip(),
+        "fingerprint": deepcopy(fingerprint) if fingerprint is not None else None,
         "metadata": {"created": now, "updated": now, "last_used": None},
     }
 
@@ -293,6 +307,7 @@ def _validate_record(record: Any) -> Dict[str, Any]:
         timezone=record.get("timezone", ""),
         resolution=record.get("resolution"),
         user_agent=record.get("user_agent", ""),
+        fingerprint=record.get("fingerprint"),
     )
     # Keep the caller's id when present (store create/clone assign their
     # own); keep any unknown keys verbatim for forward compatibility.
@@ -684,6 +699,7 @@ class ProfileStore:
         timezone: str = "",
         resolution: Optional[Dict[str, int]] = None,
         user_agent: str = "",
+        fingerprint: Optional[Dict[str, Any]] = None,
     ) -> Dict[str, Any]:
         """Create a profile (fresh empty persistent user-data dir)."""
         self._ensure_fresh()
@@ -696,6 +712,7 @@ class ProfileStore:
             timezone=timezone,
             resolution=resolution,
             user_agent=user_agent,
+            fingerprint=fingerprint,
         )
         record["user_data_dir"] = self._dir_for_record(record)
         Path(record["user_data_dir"]).mkdir(parents=True, exist_ok=True)
@@ -705,15 +722,15 @@ class ProfileStore:
 
     def update_profile(self, profile_id: str, **fields: Any) -> Dict[str, Any]:
         """Edit a profile. Editable: name/proxy/browser_settings/locale/
-        timezone/resolution/user_agent. ``user_data_dir`` and ``id`` never
-        change (a profile's dir is its stable identity)."""
+        timezone/resolution/user_agent/fingerprint. ``user_data_dir`` and
+        ``id`` never change (a profile's dir is its stable identity)."""
         self._ensure_fresh()
         record = self._profiles.get(profile_id)
         if record is None:
             raise ProfileNotFoundError(f"unknown profile id {profile_id!r}")
         allowed = {
             "name", "proxy", "browser_settings", "locale",
-            "timezone", "resolution", "user_agent",
+            "timezone", "resolution", "user_agent", "fingerprint",
         }
         unknown = set(fields) - allowed
         if unknown:
@@ -785,6 +802,7 @@ class ProfileStore:
             timezone=record.get("timezone", ""),
             resolution=deepcopy(record.get("resolution")),
             user_agent=record.get("user_agent", ""),
+            fingerprint=deepcopy(record.get("fingerprint")),
         )
         clone["user_data_dir"] = self._dir_for_record(clone)
         Path(clone["user_data_dir"]).mkdir(parents=True, exist_ok=True)
