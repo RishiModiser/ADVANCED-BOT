@@ -84,22 +84,40 @@ class DeviceProfile:
 
         Args:
             engine: 'chromium' picks from the profile's Chromium pools
-                (Chrome/Edge/Safari/CriOS); 'orbita' picks the same
+                (Chrome/CriOS only — see below); 'orbita' picks the same
                 Chromium pools (Orbita is Chromium-based, its UA says
                 Chrome/<major>); 'firefox' picks from its Firefox pools
                 — a Firefox browser never presents a Chrome UA.
             chrome_major: when given (the launched binary's real major,
                 e.g. Orbita 157), prefer UAs of that major so the UA
                 agrees with the launched browser; falls back to the
-                whole pool when no entry of that major exists (e.g.
-                Safari entries carry no Chrome token).
+                filtered pool when no entry of that major exists.
 
-        Returns (user_agent, (navigator.platform, userAgentData.platform)).
+        Chromium/Orbita runs only ever pick a UA whose browser token
+        matches the binary: Chrome/ or CriOS/. Edge UAs (Edg/) are
+        excluded even though they carry a Chrome token — the context
+        overrides userAgentData.brands to Chromium/Google Chrome, so
+        an Edge UA under a Chrome brands override is a browser-family
+        mismatch (M2). Bare Safari UAs are excluded the same way, and
+        NOT only as a side effect of the chrome_major filter: when
+        the --version probe fails and chrome_major is None, the old
+        code drew from the whole pool and could serve a macOS Safari
+        (or iPad Safari) UA to a Chromium binary (M3).
         """
         engine = (engine or 'chromium').strip().lower()
         pools = self.firefox_pools if engine == 'firefox' else self.ua_pools
         pool_key = random.choice(pools)
         candidates = list(USER_AGENTS[pool_key])
+        if engine != 'firefox':
+            # M2/M3: Chromium/Orbita binary => Chrome or CriOS UA only,
+            # never Edge (Edg/) and never bare Safari (no Chrome token).
+            filtered = [
+                ua for ua in candidates
+                if ("Chrome/" in ua or "CriOS/" in ua)
+                and "Edg/" not in ua
+            ]
+            if filtered:
+                candidates = filtered
         if chrome_major is not None and engine != 'firefox':
             chrome_token = f'Chrome/{chrome_major}.'
             crios_token = f'CriOS/{chrome_major}.'
@@ -134,7 +152,7 @@ DEVICE_PROFILES = {
         True,
         2.625,
         ("android_phone",),
-        ("firefox_android",),
+        ("firefox_android_phone",),
         {"width": 412, "height": 915},
     ),
     "tablet": DeviceProfile(
@@ -145,7 +163,7 @@ DEVICE_PROFILES = {
         True,
         2.0,
         ("android_tablet", "ipad"),
-        ("firefox_android",),
+        ("firefox_android_tablet",),
         {"width": 1180, "height": 820},
     ),
 }

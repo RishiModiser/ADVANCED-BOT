@@ -27,7 +27,7 @@ from datetime import datetime
 from typing import List, Dict, Any, Optional, Tuple, Callable
 from pathlib import Path
 
-from user_agents import USER_AGENTS
+from user_agents import USER_AGENTS, gpu_for_user_agent
 
 try:
     from PySide6.QtWidgets import (
@@ -687,7 +687,8 @@ class FingerprintManager:
         self.webgl_vendor = None
         self.webgl_renderer = None
     
-    def generate_fingerprint(self, proxy_location: Optional[Dict[str, str]] = None) -> Dict[str, Any]:
+    def generate_fingerprint(self, proxy_location: Optional[Dict[str, str]] = None,
+                             user_agent: Optional[str] = None) -> Dict[str, Any]:
         """Generate a realistic browser fingerprint.
         
         If proxy_location is provided, generates fingerprint matching proxy's country.
@@ -695,29 +696,22 @@ class FingerprintManager:
         
         Args:
             proxy_location: Optional dict with 'country' and 'timezone' from proxy geolocation
+            user_agent: the UA the context will actually use (picked by
+                create_context from the profile pool, or an imported UA).
+                The WebGL GPU is derived from the device named in it
+                (M5). The fingerprint makes NO UA or viewport pick of
+                its own any more (M1): it used to pick a UA with no
+                engine/version filter while create_context made a
+                second, independent pick, so the two could disagree on
+                OS, browser family and Chrome major — and neither the
+                fingerprint UA nor its viewport was ever read anywhere.
+                The context's UA (and the profile viewport) are the
+                single source of truth; values here are only DERIVED
+                from the passed-in UA.
         """
-        # Single source of truth for the UA: the device profile's own
-        # genuine pool (see platform_behavior.DeviceProfile.pick_user_agent).
-        # The old USER_AGENTS random pick is dead — create_context never
-        # used fingerprint['user_agent'] — so the rotation now lives in
-        # the profile and the fingerprint agrees with it.
-        try:
-            _profile = get_device_profile(self.platform)
-            self.user_agent, _nav_platform = _profile.pick_user_agent()
-        except ValueError:
-            self.user_agent = USER_AGENTS['desktop_windows'][0]
-        
-        if self.platform == 'android':
-            self.viewport = {
-                'width': random.choice([360, 375, 412, 414]),
-                'height': random.choice([640, 667, 732, 896])
-            }
-        else:
-            # Use realistic desktop viewport sizes (not maximized, comfortable viewing)
-            self.viewport = {
-                'width': random.choice([1280, 1366, 1440, 1536, 1600]),
-                'height': random.choice([720, 768, 800, 864, 900])
-            }
+        # The context UA, echoed for logging only — not a separate pick.
+        self.user_agent = user_agent
+        self.viewport = None
         
         # CRITICAL FIX: Match timezone and locale to proxy location if available
         if proxy_location:
@@ -747,21 +741,37 @@ class FingerprintManager:
         # device beats random variety on whoer.net. platform here is
         # the profile key ('desktop' / 'android' / 'tablet'), set by
         # create_context before generate_fingerprint runs.
+        #
+        # M5: the WebGL GPU is derived from the device named in the
+        # passed-in UA (user_agents.gpu_for_user_agent), NOT one fixed
+        # GPU per platform — the old code claimed Mali-G710 for every
+        # android run and Adreno 730 for every tablet while the UA
+        # named a Galaxy S25 Ultra, OnePlus 13, Pixel 9, Xiaomi 14...
+        # When the UA names no device (desktop / Firefox / iPad) or an
+        # unmapped one, the GPU override is OMITTED (empty renderer)
+        # rather than a specific wrong GPU.
         if self.platform == 'android':
-            # Pixel 7 / Tensor G2: octa-core, 8 GB, Mali-G710 GPU.
             self.hardware_concurrency = 8
             self.device_memory = 8
-            self.webgl_vendor = 'Google Inc. (ARM)'
-            self.webgl_renderer = 'ANGLE (ARM, Mali-G710, OpenGL ES 3.2)'
+            _gpu = gpu_for_user_agent(user_agent) if user_agent else None
+            if _gpu is not None:
+                self.webgl_vendor, self.webgl_renderer = _gpu
+            else:
+                self.webgl_vendor = 'Google Inc.'
+                self.webgl_renderer = ''
         elif self.platform == 'tablet':
-            # SM-X700 / Snapdragon 8 Gen 1: octa-core, 8 GB, Adreno 730.
             self.hardware_concurrency = 8
             self.device_memory = 8
-            self.webgl_vendor = 'Google Inc. (Qualcomm)'
-            self.webgl_renderer = 'ANGLE (Qualcomm, Adreno (TM) 730, OpenGL ES 3.2)'
+            _gpu = gpu_for_user_agent(user_agent) if user_agent else None
+            if _gpu is not None:
+                self.webgl_vendor, self.webgl_renderer = _gpu
+            else:
+                self.webgl_vendor = 'Google Inc.'
+                self.webgl_renderer = ''
         else:
             # Desktop: 4 cores / 8 GB, NVIDIA RTX 4070 (verbatim from
-            # the user's GoLogin screenshot).
+            # the user's GoLogin screenshot). Desktop UAs carry no
+            # device token, so the fixed GPU is at least self-consistent.
             self.hardware_concurrency = 4
             self.device_memory = 8
             self.webgl_vendor = 'Google Inc. (NVIDIA)'
@@ -773,7 +783,6 @@ class FingerprintManager:
 
         return {
             'user_agent': self.user_agent,
-            'viewport': self.viewport,
             'timezone': self.timezone,
             'locale': self.locale,
             'hardware_concurrency': self.hardware_concurrency,
@@ -905,11 +914,25 @@ class HumanBehavior:
     @staticmethod
     async def random_delay(min_ms: int = 500, max_ms: int = 2000):
         """Add random delay to simulate human reaction time."""
+        # L5: coerce + swap like scroll_page does for min/max speed —
+        # a min_ms > max_ms used to raise ValueError from uniform.
+        try:
+            min_ms = int(min_ms)
+        except (TypeError, ValueError):
+            min_ms = 500
+        try:
+            max_ms = int(max_ms)
+        except (TypeError, ValueError):
+            max_ms = 2000
+        min_ms = max(0, min_ms)
+        max_ms = max(0, max_ms)
+        if min_ms > max_ms:
+            min_ms, max_ms = max_ms, min_ms
         delay = random.uniform(min_ms, max_ms) / 1000
         await asyncio.sleep(delay)
     
     @staticmethod
-    async def scroll_page(page: Page, depth_percent: int = None, position: str = 'Intermediate', scroll_type: str = 'Smooth', min_speed: int = 100, max_speed: int = 500, should_stop=None):
+    async def scroll_page(page: Page, depth_percent: int = None, position: str = 'Intermediate', scroll_type: str = 'Smooth', min_speed: int = 100, max_speed: int = 500, should_stop=None, enable_mouse_movement: bool = True):
         """Scroll page with enhanced human-like behavior - viewport-based, random direction, pauses, mouse movement.
         
         Args:
@@ -921,6 +944,9 @@ class HumanBehavior:
             max_speed: Maximum speed (pause duration in ms) between scroll steps
             should_stop: Optional callable returning True when the run should
                 stop — checked each scroll iteration (M6). None = never stop.
+            enable_mouse_movement: When False, the mouse is not moved
+                during scrolling (H2: the Behavior tab's "Enable Mouse
+                Movement" checkbox; off used to change nothing).
         """
         try:
             # A closed page has nothing left to scroll: exit quietly
@@ -1010,8 +1036,11 @@ class HumanBehavior:
                   (scroll_direction == -1 and current_position > target_scroll):
                 if _stop_requested():
                     return False
-                # Random step size based on viewport (more realistic)
-                step = int(viewport_height * random.uniform(0.3, 0.8)) * scroll_direction
+                # Random step size based on viewport (more realistic).
+                # L3: floor the step at 1 px — on a <= 3 px viewport the
+                # int() truncation made the step 0, so next_position
+                # never moved and this uncapped loop never progressed.
+                step = max(1, int(viewport_height * random.uniform(0.3, 0.8))) * scroll_direction
                 next_position = current_position + step
                 
                 # Clamp to valid range based on direction
@@ -1021,17 +1050,20 @@ class HumanBehavior:
                     next_position = max(target_scroll, min(next_position, start_position))
                 
                 # ENHANCED: Add mouse movement during scroll (simulating user moving mouse while scrolling)
-                try:
-                    viewport_width = await page.evaluate('window.innerWidth')
-                    # R24 F3: clamp the range — a viewport < 200 px made
-                    # randint(100, width - 100) raise ValueError, so mouse
-                    # movement was silently skipped on every scroll step
-                    # for small windows.
-                    x = random.randint(0, max(0, viewport_width - 1))
-                    y = random.randint(0, max(0, viewport_height - 1))
-                    await page.mouse.move(x, y)
-                except Exception:
-                    pass
+                # H2: gated on enable_mouse_movement — unchecking the
+                # Behavior tab box skips the mouse move entirely.
+                if enable_mouse_movement:
+                    try:
+                        viewport_width = await page.evaluate('window.innerWidth')
+                        # R24 F3: clamp the range — a viewport < 200 px made
+                        # randint(100, width - 100) raise ValueError, so mouse
+                        # movement was silently skipped on every scroll step
+                        # for small windows.
+                        x = random.randint(0, max(0, viewport_width - 1))
+                        y = random.randint(0, max(0, viewport_height - 1))
+                        await page.mouse.move(x, y)
+                    except Exception:
+                        pass
                 
                 # Use scroll behavior based on scroll_type
                 scroll_behavior = 'smooth' if scroll_type == 'Smooth' else 'auto'
@@ -1078,6 +1110,11 @@ class HumanBehavior:
     async def mouse_movement(page: Page, x: int, y: int):
         """Simulate natural mouse movement with easing."""
         try:
+            # L6: clamp the target to >= 0 — an element at the viewport
+            # edge (y = 0, ~0 height) used to yield a negative target,
+            # and the jitter below could push a 0-coordinate negative.
+            x = max(0, int(x))
+            y = max(0, int(y))
             # Get current mouse position (start from 0,0 if not available)
             current_x = 0
             current_y = 0
@@ -1098,8 +1135,8 @@ class HumanBehavior:
                 jitter_y = random.randint(-3, 3)
                 
                 await page.mouse.move(
-                    int(intermediate_x + jitter_x),
-                    int(intermediate_y + jitter_y)
+                    max(0, int(intermediate_x + jitter_x)),
+                    max(0, int(intermediate_y + jitter_y))
                 )
                 await asyncio.sleep(random.uniform(0.01, 0.03))
             
@@ -1107,12 +1144,15 @@ class HumanBehavior:
             logging.error(f'Mouse movement error: {e}')
     
     @staticmethod
-    async def natural_click(page: Page, selector: str):
+    async def natural_click(page: Page, selector: str, enable_mouse_movement: bool = True):
         """Perform a natural click with delays.
 
         Returns True only when the click was actually dispatched. A
         click that times out (element covered by another element),
         hits a stale handle, or runs on a closed page returns False.
+        When enable_mouse_movement is False (H2: the Behavior tab box
+        is unchecked) the click is dispatched directly, without moving
+        the mouse to the element first.
         """
         from playwright.async_api import TimeoutError as PlaywrightTimeoutError
         try:
@@ -1130,7 +1170,8 @@ class HumanBehavior:
             # Move mouse to element
             x = box['x'] + box['width'] / 2
             y = box['y'] + box['height'] / 2
-            await HumanBehavior.mouse_movement(page, int(x), int(y))
+            if enable_mouse_movement:
+                await HumanBehavior.mouse_movement(page, int(x), int(y))
 
             # Random pre-click delay
             await asyncio.sleep(random.uniform(0.1, 0.3))
@@ -1172,7 +1213,7 @@ class HumanBehavior:
             return False
     
     @staticmethod
-    async def natural_click_element(page: Page, element):
+    async def natural_click_element(page: Page, element, enable_mouse_movement: bool = True):
         """Click a specific element handle with human-like behaviour.
 
         natural_click() re-queries by selector and clicks the FIRST
@@ -1180,7 +1221,8 @@ class HumanBehavior:
         high-confidence element) that can click a DIFFERENT element
         than the one that was checked. This variant clicks the handle
         that was actually vetted. Returns True only when the click was
-        dispatched.
+        dispatched. When enable_mouse_movement is False (H2) the click
+        is dispatched directly, without moving the mouse first.
         """
         from playwright.async_api import TimeoutError as PlaywrightTimeoutError
         try:
@@ -1193,7 +1235,8 @@ class HumanBehavior:
                 return False
             x = box['x'] + box['width'] / 2
             y = box['y'] + box['height'] / 2
-            await HumanBehavior.mouse_movement(page, int(x), int(y))
+            if enable_mouse_movement:
+                await HumanBehavior.mouse_movement(page, int(x), int(y))
             await asyncio.sleep(random.uniform(0.1, 0.3))
             url_before = page.url
             try:
@@ -1232,13 +1275,19 @@ class HumanBehavior:
         await asyncio.sleep(random.uniform(2.5, 6.0))
     
     @staticmethod
-    async def highlight_text(page: Page):
+    async def highlight_text(page: Page, enable_mouse_movement: bool = True):
         """
         Enhanced AI-powered text highlighting to simulate human reading behavior.
         Selects random text elements and highlights them with realistic mouse drag simulation.
+
+        Highlighting IS a mouse drag, so when enable_mouse_movement is
+        False (H2: the Behavior tab box is unchecked) there is nothing
+        to do and this returns without moving the mouse.
         """
         # A closed page has nothing left to highlight.
         if page.is_closed():
+            return
+        if not enable_mouse_movement:
             return
         try:
             # Find text elements (paragraphs, divs with text, articles)
@@ -1270,12 +1319,14 @@ class HumanBehavior:
                     # R24 F3: clamp both ranges — a narrow element (< ~33 px
                     # wide for the start, < 20 px for the end) made uniform
                     # raise ValueError and log an ERROR on every attempt.
-                    start_x = int(box['x'] + random.uniform(10, max(10, box['width'] * 0.3)))
-                    start_y = int(box['y'] + box['height'] / 2 + random.randint(-5, 5))
+                    # L6: clamp the results to >= 0 — an element at y = 0
+                    # with ~0 height used to yield a negative start_y.
+                    start_x = max(0, int(box['x'] + random.uniform(10, max(10, box['width'] * 0.3))))
+                    start_y = max(0, int(box['y'] + box['height'] / 2 + random.randint(-5, 5)))
                     
                     # End somewhere in the middle-right (simulating reading direction)
-                    end_x = int(box['x'] + random.uniform(box['width'] * 0.5, max(box['width'] * 0.5, box['width'] - 10)))
-                    end_y = int(box['y'] + box['height'] / 2 + random.randint(-5, 5))
+                    end_x = max(0, int(box['x'] + random.uniform(box['width'] * 0.5, max(box['width'] * 0.5, box['width'] - 10))))
+                    end_y = max(0, int(box['y'] + box['height'] / 2 + random.randint(-5, 5)))
                     
                     # Move mouse to start position with natural movement
                     await HumanBehavior.mouse_movement(page, start_x, start_y)
@@ -1293,9 +1344,10 @@ class HumanBehavior:
                             intermediate_x = int(start_x + (end_x - start_x) * progress)
                             intermediate_y = int(start_y + (end_y - start_y) * progress)
 
+                            # L6: jitter can push a 0-coordinate negative.
                             await page.mouse.move(
-                                intermediate_x + random.randint(-2, 2),
-                                intermediate_y + random.randint(-2, 2)
+                                max(0, intermediate_x + random.randint(-2, 2)),
+                                max(0, intermediate_y + random.randint(-2, 2))
                             )
                             await asyncio.sleep(random.uniform(0.02, 0.05))
                     finally:
@@ -1333,32 +1385,78 @@ class HumanBehavior:
     
     @staticmethod
     async def time_based_browsing(page: Page, min_time: int, max_time: int, enable_highlight: bool = False,
-                                  consent_manager=None, log_manager=None, should_stop=None):
+                                  consent_manager=None, log_manager=None, should_stop=None,
+                                  scroll_depth: Optional[int] = None,
+                                  content_ratio: Optional[int] = None,
+                                  enable_mouse_movement: bool = True,
+                                  enable_idle_pauses: bool = True):
         """
         Simulate advanced human browsing behavior for a specified time period.
         
         Args:
             page: Playwright page object
-            min_time: Minimum time to spend in seconds (120-480)
-            max_time: Maximum time to spend in seconds (120-480)
+            min_time: Minimum time to spend in seconds (10-3600, the
+                Website tab's range — H1: the old 120-480 clamp silently
+                rewrote a 10 s stay to 120 s and a 3600 s stay to 480 s)
+            max_time: Maximum time to spend in seconds (10-3600)
             enable_highlight: Enable random text highlighting
             consent_manager: Optional ConsentManager for continuous popup handling
             log_manager: Optional LogManager for logging
+            should_stop: Optional callable returning True when the run stopped
+            scroll_depth: Scroll depth % for each scroll (H2: the
+                Behavior tab value; None keeps the old random 30-100)
+            content_ratio: Content Interaction % 0-100 (H2: the chance
+                each browsing loop interacts with page content — text
+                highlight / scroll back — instead of a plain scroll;
+                None keeps the old always-interact behaviour)
+            enable_mouse_movement: When False, no mouse movement during
+                scrolling/highlighting (H2: the Behavior tab checkbox)
+            enable_idle_pauses: When False, the reading/idle sleeps
+                between scrolls are skipped (H2: the Behavior tab
+                checkbox). The scroll-step pauses inside scroll_page
+                are part of scrolling and are unaffected.
         """
         try:
-            # Validate and clamp time range
-            min_time = max(120, min(480, min_time))
-            max_time = max(120, min(480, max_time))
+            # Validate and clamp time range (H1 + L4): coerce like
+            # scroll_page does, then clamp to the UI's own 10-3600 s
+            # range — the values the Website tab promises. A non-int
+            # used to raise TypeError inside max/min.
+            try:
+                min_time = int(min_time)
+            except (TypeError, ValueError):
+                min_time = 120
+            try:
+                max_time = int(max_time)
+            except (TypeError, ValueError):
+                max_time = 120
+            min_time = max(10, min(3600, min_time))
+            max_time = max(10, min(3600, max_time))
             
             # Ensure min <= max
             if min_time > max_time:
                 min_time, max_time = max_time, min_time
+
+            # H2: coerce the behaviour settings the same way; None
+            # means "caller did not pass one" (old behaviour).
+            if scroll_depth is not None:
+                try:
+                    scroll_depth = max(0, min(100, int(scroll_depth)))
+                except (TypeError, ValueError):
+                    scroll_depth = None
+            if content_ratio is not None:
+                try:
+                    content_ratio = max(0, min(100, int(content_ratio)))
+                except (TypeError, ValueError):
+                    content_ratio = None
             
             # Calculate actual time to spend (between min and max)
             time_to_spend = random.uniform(min_time, max_time)
             start_time = time.time()
             
-            logging.info(f'Starting time-based browsing for {time_to_spend:.1f} seconds')
+            # H1: log the EFFECTIVE range actually used, not the raw
+            # inputs — the old log printed the unclamped values while
+            # the visit ran the clamped ones.
+            logging.info(f'Starting time-based browsing for {time_to_spend:.1f} seconds (stay range {min_time}-{max_time}s)')
             
             last_consent_check = start_time  # Track last consent check time
             
@@ -1370,16 +1468,25 @@ class HumanBehavior:
                     break
                 if should_stop is not None and should_stop():
                     break
-                # Random scroll depth
-                scroll_depth = random.randint(30, 100)
+                # Scroll depth: the configured value when given (H2),
+                # otherwise the old random 30-100.
+                if scroll_depth is not None:
+                    loop_scroll_depth = scroll_depth
+                else:
+                    loop_scroll_depth = random.randint(30, 100)
 
                 # Scroll down with human-like behavior. A False return
                 # means the page closed mid-scroll: end the visit.
-                if not await HumanBehavior.scroll_page(page, scroll_depth):
+                if not await HumanBehavior.scroll_page(
+                    page, loop_scroll_depth,
+                    enable_mouse_movement=enable_mouse_movement,
+                ):
                     break
                 
-                # Random reading pause
-                await asyncio.sleep(random.uniform(2.0, 5.0))
+                # Random reading pause (H2: skipped when idle pauses
+                # are disabled).
+                if enable_idle_pauses:
+                    await asyncio.sleep(random.uniform(2.0, 5.0))
                 
                 # Periodically check for consent popups (every 10-15 seconds)
                 if consent_manager and (time.time() - last_consent_check) > random.uniform(10, 15):
@@ -1389,23 +1496,49 @@ class HumanBehavior:
                     except Exception:
                         pass  # Silent failure for consent checks during browsing
                 
+                # H2: content_ratio is the chance this loop interacts
+                # with page content (highlight / scroll back) instead
+                # of just scrolling on. None keeps the old behaviour
+                # (always interact).
+                interact = (
+                    True if content_ratio is None
+                    else random.random() < content_ratio / 100
+                )
+
                 # Occasionally highlight text if enabled
-                if enable_highlight and random.random() < 0.2:  # 20% chance
-                    await HumanBehavior.highlight_text(page)
+                if interact and enable_highlight and random.random() < 0.2:  # 20% chance
+                    await HumanBehavior.highlight_text(
+                        page, enable_mouse_movement=enable_mouse_movement
+                    )
                 
                 # Occasionally scroll back up
-                if random.random() < TIME_BROWSING_BACK_SCROLL_CHANCE:
-                    back_scroll_depth = random.randint(10, 40)
-                    await HumanBehavior.scroll_page(page, back_scroll_depth)
-                    await asyncio.sleep(random.uniform(1.0, 3.0))
+                if interact and random.random() < TIME_BROWSING_BACK_SCROLL_CHANCE:
+                    if scroll_depth is not None:
+                        back_scroll_depth = random.randint(
+                            10, max(10, min(40, scroll_depth))
+                        )
+                    else:
+                        back_scroll_depth = random.randint(10, 40)
+                    await HumanBehavior.scroll_page(
+                        page, back_scroll_depth,
+                        enable_mouse_movement=enable_mouse_movement,
+                    )
+                    if enable_idle_pauses:
+                        await asyncio.sleep(random.uniform(1.0, 3.0))
                 
                 # Check if we should continue
                 elapsed = time.time() - start_time
                 if elapsed >= time_to_spend:
                     break
                 
-                # Random idle pause
-                await asyncio.sleep(random.uniform(1.0, 4.0))
+                # Random idle pause (H2: the dedicated idle_pause(),
+                # which previously had zero callers anywhere).
+                if enable_idle_pauses:
+                    await HumanBehavior.idle_pause()
+                else:
+                    # No idle pause: yield briefly so a Stop / page
+                    # close is still noticed promptly.
+                    await asyncio.sleep(0.1)
             
             logging.info(f'Completed time-based browsing ({time.time() - start_time:.1f} seconds)')
 
@@ -2320,8 +2453,13 @@ class RandomAdClickEngine:
         except Exception:
             return ''
 
-    async def click_inside_iframe(self, page: Page, iframe_element) -> bool:
-        """Search inside an iframe for clickable targets and perform a human-like click."""
+    async def click_inside_iframe(self, page: Page, iframe_element, enable_mouse_movement: bool = True) -> bool:
+        """Search inside an iframe for clickable targets and perform a human-like click.
+
+        When enable_mouse_movement is False (H2: the Behavior tab box
+        is unchecked) the element is clicked directly, without moving
+        the mouse to it first.
+        """
         from playwright.async_api import TimeoutError as PlaywrightTimeoutError
         try:
             # Obtain the content frame of the iframe element
@@ -2365,7 +2503,8 @@ class RandomAdClickEngine:
                             # Human-like mouse movement to element centre, then click
                             x = box['x'] + box['width'] / 2
                             y = box['y'] + box['height'] / 2
-                            await HumanBehavior.mouse_movement(page, round(x), round(y))
+                            if enable_mouse_movement:
+                                await HumanBehavior.mouse_movement(page, round(x), round(y))
                             await asyncio.sleep(random.uniform(0.1, 0.3))
                             # Short timeout: a covered element can never
                             # receive the click (the SERP-click bug) and
@@ -2419,9 +2558,13 @@ class RandomAdClickEngine:
             self.log_manager.log(f'click_inside_iframe error: {e}', 'ERROR')
             return False
 
-    async def perform_random_ad_click(self, page: Page, ratio: float):
+    async def perform_random_ad_click(self, page: Page, ratio: float, enable_mouse_movement: bool = True):
         """Attempt a random ad click based on ratio.  Tries normal selectors first,
         then falls back to iframe selectors.  Ignores empty/invalid selectors safely.
+
+        When enable_mouse_movement is False (H2: the Behavior tab box
+        is unchecked) the chosen ad element is clicked directly,
+        without moving the mouse to it first.
         """
         MAX_RETRIES = 3
 
@@ -2465,7 +2608,10 @@ class RandomAdClickEngine:
                     # Click the VETTED element handle, not the first
                     # element matching the selector (natural_click()
                     # re-queries and can click a different element).
-                    success = await HumanBehavior.natural_click_element(page, selected['element'])
+                    success = await HumanBehavior.natural_click_element(
+                        page, selected['element'],
+                        enable_mouse_movement=enable_mouse_movement,
+                    )
                     if success:
                         href = await self._ad_href(selected)
                         if href:
@@ -2483,7 +2629,10 @@ class RandomAdClickEngine:
                     f'iFrame scan: {len(iframes)} iframe(s) found (attempt {attempt})'
                 )
                 for iframe in iframes:
-                    success = await self.click_inside_iframe(page, iframe)
+                    success = await self.click_inside_iframe(
+                        page, iframe,
+                        enable_mouse_movement=enable_mouse_movement,
+                    )
                     if success:
                         self.log_manager.log('✓ iFrame random ad click succeeded')
                         return True
@@ -4115,14 +4264,48 @@ def _platform_from_user_agent(user_agent: str) -> Optional[Tuple[str, str]]:
 
 
 def _chrome_major_from_user_agent(user_agent: str) -> Optional[int]:
-    """Chrome major version from a UA string ('Chrome/158.0.0.0' -> 158)."""
-    match = re.search(r'Chrome/(\d+)', user_agent or '')
+    """Chrome major version from a UA string ('Chrome/158.0.0.0' -> 158).
+
+    CriOS UAs carry 'CriOS/158' and no 'Chrome/' token, so match both —
+    otherwise an imported iPad CriOS UA skips the version check entirely
+    and a stale one passes validation (L9).
+    """
+    match = re.search(r'(?:Chrome|CriOS)/(\d+)', user_agent or '')
     if match:
         try:
             return int(match.group(1))
         except ValueError:
             return None
     return None
+
+
+def normalize_url(raw: Any) -> Optional[str]:
+    """Validate + normalise a target URL (L1/L8 shared helper).
+
+    Used by both the Add-URL button and the Start-path validation
+    (target URLs + High CPC URLs), so a string the Add button rejects
+    can no longer sail through Start unvalidated. Accepts http(s) URLs
+    and bare hosts (scheme defaults to https). Dot-less hosts are
+    allowed — http://localhost:8080 and intranet names are legitimate
+    targets the old '.' check rejected. Returns the normalised URL,
+    or None when the input cannot be a URL.
+    """
+    from urllib.parse import urlparse
+
+    text = raw.strip() if isinstance(raw, str) else ''
+    if not text or any(ch.isspace() for ch in text):
+        return None
+    if '://' not in text:
+        text = 'https://' + text
+    try:
+        parsed = urlparse(text)
+    except ValueError:
+        return None
+    if parsed.scheme not in ('http', 'https'):
+        return None
+    if not (parsed.hostname or '').strip():
+        return None
+    return text
 
 
 # JS guard injected into every context (via add_init_script): the
@@ -4297,9 +4480,11 @@ def _fingerprint_guard_js(fingerprint: Dict[str, Any]) -> str:
             }};
         }}
     }} catch (e) {{}}
-    // F2 - WebGL metadata mask: vendor/renderer consistent with the
-    // claimed device (desktop NVIDIA RTX 4070 / Pixel 7 Mali-G710 /
-    // SM-X700 Adreno 730). Everything else passes through. The
+    // F2 - WebGL metadata mask: vendor/renderer derived from the
+    // device the picked UA names (desktop NVIDIA RTX 4070, or the
+    // per-device GPU from user_agents.gpu_for_user_agent); when the
+    // device is unknown the renderer is omitted rather than a wrong
+    // specific GPU. Everything else passes through. The
     // WEBGL_debug_renderer_info extension object itself is untouched.
     try {{
         var _fpVendor = {_vendor};
@@ -4782,8 +4967,8 @@ class BrowserManager:
                         self.geo_failed_servers.add(proxy_config.get('server', ''))
                         return None
             
-            # Generate fingerprint AFTER getting proxy location
-            # Pass proxy_location so fingerprint matches proxy country.
+            # The fingerprint is generated AFTER the UA is final (below),
+            # passing proxy_location so it matches the proxy country.
             # The profile comes from the per-profile `platform` pick —
             # there is NO single device_mode override any more: the old
             # config device_mode always won over the per-profile pick,
@@ -4833,8 +5018,7 @@ class BrowserManager:
                 self.log_manager.log(f'✓ Browser executable reports major version {launched_major}')
 
             self.fingerprint_manager.platform = platform
-            fingerprint = self.fingerprint_manager.generate_fingerprint(proxy_location)
-            
+
             # Pick this instance's UA from the profile's genuine pool —
             # one random real UA per browser, matching the launched
             # binary's version (chrome_major) and the engine (Firefox
@@ -4910,7 +5094,19 @@ class BrowserManager:
                 # random 'android' pick on a desktop run — both show up
                 # on whoer.net as a UA/browser/OS mismatch.
                 user_agent = profile_user_agent
-            
+
+            # Generate the fingerprint AFTER the UA is final, so the
+            # WebGL GPU is derived from the device the UA actually
+            # names (M5) — generating it before the pick meant the
+            # fingerprint could only guess the device. The fingerprint
+            # makes no UA/viewport pick of its own any more (M1).
+            # No await sits between the pick above and this call, so
+            # the shared FingerprintManager stays race-free across
+            # concurrent slots (same property as before the move).
+            fingerprint = self.fingerprint_manager.generate_fingerprint(
+                proxy_location, user_agent=user_agent
+            )
+
             # Create temporary profile directory that will be cleaned up automatically
             # Use tempfile.mkdtemp to create a unique temporary directory
             # The directory will persist during browser use but can be cleaned up after
@@ -5280,12 +5476,17 @@ class BrowserManager:
             )
             # Round 11: one line per profile so the user can verify on
             # whoer.net what was actually applied. Short GPU name only
-            # (vendor + short GPU name, not the full ANGLE string).
-            _webgl_short = {
-                'desktop': 'NVIDIA RTX 4070',
-                'android': 'ARM Mali-G710',
-                'tablet': 'Qualcomm Adreno 730',
-            }.get(platform, 'default')
+            # (vendor + short GPU name, not the full ANGLE string) —
+            # derived from the fingerprint renderer itself, since the
+            # GPU now varies with the picked UA device (M5).
+            _webgl_match = re.search(
+                r'ANGLE \([^,]+, ([^,]+),',
+                fingerprint.get('webgl_renderer') or '',
+            )
+            _webgl_short = (
+                _webgl_match.group(1) if _webgl_match
+                else 'generic (GPU override omitted)'
+            )
             self.log_manager.log(
                 f"✓ Fingerprint protections: canvas noise, WebGL mask ({_webgl_short}), audio noise, "
                 f"client-rects noise, media devices 1/1/1, deviceMemory {fingerprint.get('device_memory')}, "
@@ -12035,7 +12236,14 @@ class AppGUI(QMainWindow):
         url_layout = QVBoxLayout()
         url_layout.setSpacing(12)
         
-        url_layout.addWidget(QLabel('Target URLs (one URL opens per browser):'))
+        url_header_layout = QHBoxLayout()
+        url_header_layout.addWidget(QLabel('Target URLs (one URL opens per browser):'))
+        # M6: live count so a long list is not easy to lose track of.
+        self.url_count_label = QLabel('')
+        self.url_count_label.setObjectName('hintLabel')
+        url_header_layout.addWidget(self.url_count_label)
+        url_header_layout.addStretch()
+        url_layout.addLayout(url_header_layout)
         
         # URL input and add button
         url_input_layout = QHBoxLayout()
@@ -12056,6 +12264,11 @@ class AppGUI(QMainWindow):
                 self.url_list_widget, 'No URLs added yet — add one above.'
             )
         )
+        # M6: restore the saved target URLs (bot_settings.json) so the
+        # user does not re-add them on every launch.
+        for _saved_url in self._load_target_urls():
+            self.url_list_widget.addItem(_saved_url)
+        self._refresh_url_count()
         
         # Remove URL button
         remove_url_btn = QPushButton('🗑 Remove Selected URL')
@@ -12404,6 +12617,7 @@ class AppGUI(QMainWindow):
         self.content_ratio_input = QSpinBox()
         self.content_ratio_input.setRange(0, 100)
         self.content_ratio_input.setValue(85)
+        self.content_ratio_input.setToolTip('Chance each browsing loop interacts with page content (text highlight / scroll back) instead of just scrolling.')
         traffic_layout.addWidget(self.content_ratio_input)
         
         traffic_layout.addStretch()
@@ -12433,27 +12647,68 @@ class AppGUI(QMainWindow):
             if not self.visit_high_cpc_radio.isChecked():
                 self.url_group.setVisible(True)
     
+    def _load_target_urls(self) -> List[str]:
+        """Saved target URLs, defaulting to an empty list (M6).
+
+        Same bot_settings.json pattern as the device/engine settings:
+        a missing, unreadable or invalid value falls back to [].
+        Only non-empty strings survive, de-duplicated in saved order.
+        """
+        stored = self._load_bot_setting('target_urls', [])
+        urls: List[str] = []
+        if isinstance(stored, list):
+            for item in stored:
+                if isinstance(item, str):
+                    url = item.strip()
+                    if url and url not in urls:
+                        urls.append(url)
+        return urls
+
+    def _save_target_urls(self) -> None:
+        """Persist the current target URL list to bot_settings.json (M6)."""
+        urls = []
+        for i in range(self.url_list_widget.count()):
+            url = self.url_list_widget.item(i).text().strip()
+            if url:
+                urls.append(url)
+        self._save_bot_setting('target_urls', urls)
+
+    def _refresh_url_count(self) -> None:
+        """Update the 'N URL(s)' label next to the target URL list (M6)."""
+        count = self.url_list_widget.count()
+        label = getattr(self, 'url_count_label', None)
+        if label is not None:
+            label.setText(f'{count} URL{"s" if count != 1 else ""}')
+
     def add_url_to_list(self):
         """Add URL from input to list widget."""
-        url = self.url_input.text().strip()
-        if url:
-            # Add https:// if no protocol specified
-            if not url.startswith(('http://', 'https://')):
-                url = 'https://' + url
-            
-            # Basic URL validation
-            if '.' not in url or len(url) < 10:
-                QMessageBox.warning(self, 'Check input', 'Please enter a valid URL (e.g. https://example.com), then press Add URL.')
+        # L1: the shared validator (same rule as Start) + a duplicate
+        # check, like the ad-selector Add. Dot-less hosts such as
+        # http://localhost:8080 are legitimate targets. An empty
+        # input stays a silent no-op, as before.
+        raw = self.url_input.text().strip()
+        if not raw:
+            return
+        url = normalize_url(raw)
+        if url is None:
+            QMessageBox.warning(self, 'Check input', 'Please enter a valid URL (e.g. https://example.com or http://localhost:8080), then press Add URL.')
+            return
+        for i in range(self.url_list_widget.count()):
+            if self.url_list_widget.item(i).text().strip() == url:
+                QMessageBox.information(self, 'Check input', 'This URL is already in the list.')
                 return
-            
-            self.url_list_widget.addItem(url)
-            self.url_input.clear()
-    
+        self.url_list_widget.addItem(url)
+        self.url_input.clear()
+        self._save_target_urls()
+        self._refresh_url_count()
+
     def remove_url_from_list(self):
         """Remove selected URL from list widget."""
         current_item = self.url_list_widget.currentItem()
         if current_item:
             self.url_list_widget.takeItem(self.url_list_widget.row(current_item))
+            self._save_target_urls()
+            self._refresh_url_count()
     
     def create_behavior_tab(self) -> QWidget:
         """Create behavior settings tab."""
@@ -12522,14 +12777,17 @@ class AppGUI(QMainWindow):
         self.scroll_depth_input = QSpinBox()
         self.scroll_depth_input.setRange(30, 100)
         self.scroll_depth_input.setValue(70)
+        self.scroll_depth_input.setToolTip('How far down the page each visit scrolls (percent of page height).')
         behavior_layout.addWidget(self.scroll_depth_input)
         
         self.enable_mouse_movement = QCheckBox('🖱 Enable Mouse Movement Simulation')
         self.enable_mouse_movement.setChecked(True)
+        self.enable_mouse_movement.setToolTip('When off, the bot never moves the mouse — scrolling, clicks and highlighting happen without mouse movement.')
         behavior_layout.addWidget(self.enable_mouse_movement)
         
         self.enable_idle_pauses = QCheckBox('⏸ Enable Idle Pauses')
         self.enable_idle_pauses.setChecked(True)
+        self.enable_idle_pauses.setToolTip('When off, the reading/idle pauses between scrolls are skipped.')
         behavior_layout.addWidget(self.enable_idle_pauses)
         
         idle_pauses_info = QLabel('ℹ️ Simulates natural reading pauses (2-5 seconds) to mimic human browsing patterns')
@@ -12829,7 +13087,11 @@ class AppGUI(QMainWindow):
         self.scroll_depth_input.setEnabled(not disable_features)
         self.enable_mouse_movement.setEnabled(not disable_features)
         self.enable_idle_pauses.setEnabled(not disable_features)
-        self.max_pages_input.setEnabled(not disable_features)
+        # L2: Max Pages is only editable when Extra Pages is on —
+        # toggle_page_visit_settings owns that enablement, and the old
+        # unconditional re-enable here made the spinner editable while
+        # its value was ignored.
+        self.max_pages_input.setEnabled(not disable_features and self.enable_extra_pages.isChecked())
         
         # Proxy settings remain enabled
         # Script editor remains enabled (needed for RPA mode)
@@ -13886,15 +14148,17 @@ class AppGUI(QMainWindow):
                     # For search visits, we don't need target URLs since we use keyword + target domain
                     url_list = [target_domain]  # Use target domain as the URL list
                 elif high_cpc_enabled:
-                    # Validate HIGH CPC/CPM Mode fields
-                    high_cpc_url = self.high_cpc_url_input.text().strip()
-                    high_cpc_target = self.high_cpc_target_input.text().strip()
+                    # Validate HIGH CPC/CPM Mode fields (L8: the shared
+                    # URL validator, not just a non-empty check — a
+                    # typo'd URL used to fail only at runtime in goto).
+                    high_cpc_url = normalize_url(self.high_cpc_url_input.text())
+                    high_cpc_target = normalize_url(self.high_cpc_target_input.text())
                     if not high_cpc_url:
-                        QMessageBox.warning(self, 'Check input', 'Please enter a High CPC Website URL for HIGH CPC/CPM Visit type')
+                        QMessageBox.warning(self, 'Check input', 'Please enter a valid High CPC Website URL for HIGH CPC/CPM Visit type')
                         self.start_btn.setEnabled(True)
                         return
                     if not high_cpc_target:
-                        QMessageBox.warning(self, 'Check input', 'Please enter a Target Domain URL for HIGH CPC/CPM Visit type')
+                        QMessageBox.warning(self, 'Check input', 'Please enter a valid Target Domain URL for HIGH CPC/CPM Visit type')
                         self.start_btn.setEnabled(True)
                         return
                     # For HIGH CPC/CPM Mode, we don't need target URLs since we use HIGH CPC settings
@@ -13909,12 +14173,17 @@ class AppGUI(QMainWindow):
                         if url:
                             url_list.append(url)
                     
-                    # If no URLs in list, check input field
+                    # If no URLs in list, check input field (L1: the
+                    # same shared validator Add uses — the old fallback
+                    # took the raw text with no validation at all).
                     if not url_list:
-                        url = self.url_input.text().strip()
-                        if url:
-                            if not url.startswith(('http://', 'https://')):
-                                url = 'https://' + url
+                        raw_url = self.url_input.text().strip()
+                        if raw_url:
+                            url = normalize_url(raw_url)
+                            if url is None:
+                                QMessageBox.warning(self, 'Check input', 'Please enter a valid target URL (e.g. https://example.com or http://localhost:8080).')
+                                self.start_btn.setEnabled(True)
+                                return
                             url_list.append(url)
                     
                     if not url_list:
