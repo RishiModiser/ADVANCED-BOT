@@ -24,9 +24,11 @@ import tempfile
 import threading
 import shutil
 import base64
+import ipaddress
 from datetime import datetime
 from typing import List, Dict, Any, Optional, Tuple, Callable
 from pathlib import Path
+from urllib.parse import unquote
 
 from user_agents import USER_AGENTS, gpu_for_user_agent
 
@@ -3746,6 +3748,12 @@ class ProxyManager:
         # is kept for compatibility and is always 0.
         self.last_parse_malformed = 0
         self.last_parse_duplicates = 0
+        # Per-line parse errors from the last parse_proxy_list() call:
+        # [{'line': <1-based line number>, 'error': <reason>}, ...].
+        # The GUI shows these so the user sees WHICH line failed and
+        # why, instead of a bare "N lines invalid". Raw lines are never
+        # stored here — a line may contain a password.
+        self.last_parse_errors: List[Dict[str, Any]] = []
         # Proxy distribution mode + loop count (Rotating/Sticky
         # selector in the proxy section; persisted in
         # bot_settings.json, applied at Start):
@@ -3789,8 +3797,55 @@ class ProxyManager:
             count = 1
         self.proxy_loop_count = max(1, min(1000, count))
 
+    # Proxy line formats the user can force with the format selector
+    # (proxy tab). 'auto' is the default: every form below is accepted
+    # and an explicit scheme on the line always wins over the selector.
+    PROXY_FORMATS = ('auto', 'host:port', 'host:port:user:pass',
+                     'http', 'https', 'socks5', 'socks4')
+
     @staticmethod
-    def _parse_proxy_line(line: str) -> Dict[str, str]:
+    def _validate_proxy_host(host: str) -> None:
+        """Validate a proxy host: IPv4, bracketed IPv6, or DNS hostname.
+
+        Raises ValueError on anything that cannot be a host. A host
+        that only looks like an IPv4 address (digits and dots) must be
+        a valid one — '999.1.1.1' is a typo, not a hostname — while any
+        other shape is checked as a DNS name (RFC 1034 labels:
+        1-63 chars each, letters/digits/hyphens, never starting or
+        ending with a hyphen, 253 chars total).
+        """
+        if not host:
+            raise ValueError("missing proxy host")
+        if host.startswith('['):
+            if not host.endswith(']'):
+                raise ValueError("unclosed IPv6 bracket")
+            try:
+                ipaddress.IPv6Address(host[1:-1])
+            except ValueError:
+                raise ValueError("invalid IPv6 address") from None
+            return
+        if any(ch.isspace() for ch in host):
+            raise ValueError("invalid proxy host (whitespace)")
+        if all(ch.isdigit() or ch == '.' for ch in host):
+            # Digits and dots only: must be a real IPv4 address.
+            try:
+                ipaddress.IPv4Address(host)
+            except ValueError:
+                raise ValueError("invalid IPv4 address") from None
+            return
+        name = host[:-1] if host.endswith('.') else host
+        if len(name) > 253:
+            raise ValueError("invalid proxy host (too long)")
+        for label in name.split('.'):
+            if not 1 <= len(label) <= 63:
+                raise ValueError("invalid proxy host (bad label length)")
+            if label.startswith('-') or label.endswith('-'):
+                raise ValueError("invalid proxy host (label starts/ends with '-')")
+            if not all(ch.isalnum() or ch == '-' for ch in label):
+                raise ValueError("invalid proxy host (bad character)")
+
+    @staticmethod
+    def _parse_proxy_line(line: str, forced_format: str = 'auto') -> Dict[str, str]:
         """Parse ONE proxy line into a Playwright proxy config.
 
         Supported forms (scheme optional; type auto-detected at Start):
@@ -3800,6 +3855,20 @@ class ProxyManager:
         - [ipv6]:port, [ipv6]:port:user:pass, user:pass@[ipv6]:port
         - protocol://... for any of the above (http/https/socks5/socks4 only)
 
+        Credentials may be URL-encoded: user%40name:p%40ss%3Aword
+        decodes to user@name / p@ss:word, so a password containing
+        '@' or ':' survives parsing (encode it as %40 / %3A). Only
+        the credentials are decoded — never the host.
+
+        forced_format (from the proxy tab's format selector) only
+        disambiguates SCHEME-LESS lines: an explicit scheme on the
+        line always wins over the selector. 'auto' (default) keeps
+        the old behaviour exactly — every form above is accepted.
+        A scheme-less line that contradicts the selected format is
+        rejected ('host:port' + auth, 'host:port:user:pass' without
+        auth, ...); a scheme-less line under 'http'/'https'/
+        'socks5'/'socks4' gets that scheme applied.
+
         A line without a scheme gets NO default scheme: the returned
         config carries 'detected_scheme': 'unknown' and a scheme-less
         server ('host:port'), and _validate_proxies resolves the real
@@ -3808,17 +3877,22 @@ class ProxyManager:
         proxies as HTTP and they failed.
 
         Raises ValueError for anything malformed (bad/missing port, auth
-        without ':', unknown scheme, unclosed IPv6 bracket, extra fields).
-        Malformed lines are rejected, never silently repaired.
+        without ':', unknown scheme, unclosed IPv6 bracket, extra fields,
+        invalid host, format mismatch). Malformed lines are rejected,
+        never silently repaired.
         """
+        forced_format = forced_format if forced_format in ProxyManager.PROXY_FORMATS else 'auto'
         scheme = None
+        had_explicit_scheme = False
         if '://' in line:
             scheme, line = line.split('://', 1)
             scheme = scheme.lower()
             if scheme not in ('http', 'https', 'socks5', 'socks4'):
                 raise ValueError("unsupported proxy scheme")
+            had_explicit_scheme = True
 
         username = password = None
+        had_at_form = '@' in line
         if '@' in line:
             auth_part, line = line.rsplit('@', 1)
             if ':' not in auth_part:
@@ -3863,6 +3937,7 @@ class ProxyManager:
 
         if not host:
             raise ValueError("missing proxy host")
+        ProxyManager._validate_proxy_host(host)
         try:
             port_num = int(port)
         except (TypeError, ValueError):
@@ -3871,6 +3946,27 @@ class ProxyManager:
             raise ValueError("proxy port out of range (1-65535)")
         if username is not None and (not username or not password):
             raise ValueError("incomplete proxy auth")
+        if username is not None:
+            # URL-decode credentials only (unquote, NOT unquote_plus:
+            # a literal '+' in a password must stay '+'). A stray '%'
+            # that is not a valid escape is left as-is by unquote.
+            username = unquote(username)
+            password = unquote(password)
+            if not username or not password:
+                raise ValueError("incomplete proxy auth")
+
+        # Format selector: only scheme-less lines are disambiguated.
+        # An explicit scheme on the line already won above.
+        if not had_explicit_scheme and forced_format != 'auto':
+            if forced_format in ('http', 'https', 'socks5', 'socks4'):
+                scheme = forced_format
+            elif forced_format == 'host:port' and username is not None:
+                raise ValueError("line has proxy auth but the selected format is 'host:port' (no auth)")
+            elif forced_format == 'host:port:user:pass':
+                if username is None:
+                    raise ValueError("line has no proxy auth but the selected format is 'host:port:user:pass'")
+                if had_at_form:
+                    raise ValueError("line uses user:pass@host:port but the selected format is 'host:port:user:pass'")
 
         if scheme is None:
             # No scheme on the line: type unknown until validation
@@ -3884,7 +3980,7 @@ class ProxyManager:
             config['password'] = password
         return config
 
-    def parse_proxy_list(self, proxy_text: str) -> List[Dict[str, str]]:
+    def parse_proxy_list(self, proxy_text: str, forced_format: str = 'auto') -> List[Dict[str, str]]:
         """Parse proxy list from text input.
 
         Supported formats (see _parse_proxy_line for the single parser):
@@ -3894,9 +3990,18 @@ class ProxyManager:
         - protocol://ip:port or protocol://host:port (http, https, socks5, socks4)
         - protocol://user:pass@ip:port or protocol://user:pass@host:port
         - IPv6: [ipv6]:port or protocol://[ipv6]:port
+        - URL-encoded credentials: user%40name:p%40ss%3Aword@host:port
 
         Malformed lines are skipped with a warning, never silently
         repaired (a line that cannot be parsed exactly is rejected).
+        Each rejected line is recorded in self.last_parse_errors as
+        {'line': <1-based number>, 'error': <reason>} so the GUI can
+        show WHICH line failed and why. The raw line is never stored
+        or logged — it may contain a password.
+
+        forced_format ('auto' by default) comes from the proxy tab's
+        format selector and only disambiguates scheme-less lines; an
+        explicit scheme on a line always wins. See _parse_proxy_line.
 
         Lines without a scheme have their type auto-detected at Start
         (HTTP, HTTPS, SOCKS5, SOCKS4); the counter counts them as loaded —
@@ -3905,8 +4010,10 @@ class ProxyManager:
         Returns:
             List of parsed proxy configurations
         """
+        forced_format = forced_format if forced_format in self.PROXY_FORMATS else 'auto'
         proxies = []
         malformed = 0
+        errors: List[Dict[str, Any]] = []
         lines = proxy_text.strip().split('\n')
 
         for line_num, line in enumerate(lines, 1):
@@ -3915,7 +4022,7 @@ class ProxyManager:
                 continue
 
             try:
-                proxy_config = self._parse_proxy_line(line)
+                proxy_config = self._parse_proxy_line(line, forced_format)
             except ValueError as e:
                 # Reject malformed lines with a warning; never silently
                 # repair them or drop credentials.
@@ -3927,6 +4034,7 @@ class ProxyManager:
                     line_num, e,
                 )
                 malformed += 1
+                errors.append({'line': line_num, 'error': str(e)})
                 continue
 
             # No dedup: every well-formed line is a separate entry in
@@ -3941,6 +4049,7 @@ class ProxyManager:
         # compatibility) — duplicates are entries now, not skips.
         self.last_parse_malformed = malformed
         self.last_parse_duplicates = 0
+        self.last_parse_errors = errors
         # Quick fix: one summary line per CHANGE, not one line per
         # entry. The counter re-parses on every keystroke, so logging
         # each entry spammed the terminal (~10 lines in 7 ms for one
@@ -14785,11 +14894,37 @@ class AppGUI(QMainWindow):
         proxy_list_layout.setSpacing(12)
         
         proxy_list_layout.addWidget(QLabel('Enter proxies (one per line):'))
-        formats_label = QLabel('Formats: ip:port, user:pass@ip:port, ip:port:user:pass, protocol://ip:port — type is auto-detected (HTTP / HTTPS / SOCKS5 / SOCKS4)')
+        formats_label = QLabel('Formats: ip:port, user:pass@ip:port, ip:port:user:pass, protocol://ip:port — type is auto-detected (HTTP / HTTPS / SOCKS5 / SOCKS4). Passwords with @ or : must be URL-encoded (%40 / %3A).')
         formats_label.setObjectName('hintLabel')
         formats_label.setWordWrap(True)
         proxy_list_layout.addWidget(formats_label)
-        
+
+        # Proxy format selector (stability spec §3). Auto-detect is the
+        # default and keeps the old behaviour exactly — every form
+        # above is accepted. Picking a format only disambiguates
+        # scheme-less lines (a scheme written on the line always
+        # wins); it never forces the user to retype proxies in one
+        # format. The choice is persisted in bot_settings.json
+        # ('proxy_format' — a format name only, never credentials).
+        proxy_format_row = QHBoxLayout()
+        proxy_format_row.addWidget(QLabel('Proxy format:'))
+        self.proxy_format_combo = QComboBox()
+        self.proxy_format_combo.addItem('Auto-detect (recommended)', 'auto')
+        self.proxy_format_combo.addItem('host:port', 'host:port')
+        self.proxy_format_combo.addItem('host:port:user:pass', 'host:port:user:pass')
+        self.proxy_format_combo.addItem('http://…', 'http')
+        self.proxy_format_combo.addItem('https://…', 'https')
+        self.proxy_format_combo.addItem('socks5://…', 'socks5')
+        self.proxy_format_combo.addItem('socks4://…', 'socks4')
+        _saved_format_idx = self.proxy_format_combo.findData(self._load_proxy_format_setting())
+        self.proxy_format_combo.setCurrentIndex(_saved_format_idx if _saved_format_idx >= 0 else 0)
+        self.proxy_format_combo.setToolTip('Auto-detect accepts every format. Pick a format only when a line is ambiguous — e.g. all your proxies are socks5 without a scheme prefix.')
+        self.proxy_format_combo.currentIndexChanged.connect(self._on_proxy_format_changed)
+        self.proxy_format_combo.setEnabled(False)
+        proxy_format_row.addWidget(self.proxy_format_combo)
+        proxy_format_row.addStretch()
+        proxy_list_layout.addLayout(proxy_format_row)
+
         self.proxy_list_input = DragDropTextEdit()
         self.proxy_list_input.setPlaceholderText('127.0.0.1:8080\nuser:pass@192.168.1.1:3128\n10.0.0.1:1080:user:pass\nhttp://proxy.com:8080\nsocks5://10.0.0.2:1080')
         self.proxy_list_input.setMaximumHeight(120)
@@ -14840,7 +14975,36 @@ class AppGUI(QMainWindow):
         self.proxy_list_input.setEnabled(enabled)
         self.proxy_import_btn.setEnabled(enabled)
         self.proxy_mode_combo.setEnabled(enabled)
+        self.proxy_format_combo.setEnabled(enabled)
         self.proxy_loop_count_spin.setEnabled(enabled)
+
+    def _current_proxy_format(self) -> str:
+        """The format selector's current value ('auto' if unset)."""
+        combo = getattr(self, 'proxy_format_combo', None)
+        if combo is None:
+            return 'auto'
+        value = combo.currentData()
+        return value if value in ProxyManager.PROXY_FORMATS else 'auto'
+
+    def _on_proxy_format_changed(self, _index: int = 0) -> None:
+        """Persist the format choice, then re-count with the new format."""
+        self._save_proxy_format_setting()
+        self.update_proxy_count()
+
+    def _load_proxy_format_setting(self) -> str:
+        """Load the saved proxy format, defaulting to 'auto'.
+
+        Same bot_settings.json pattern as the other persisted
+        settings; a missing or invalid stored value falls back to
+        'auto' so auto-detection is never lost by a bad stored value.
+        Only a format name is stored — never proxy credentials.
+        """
+        stored = self._load_bot_setting('proxy_format', 'auto')
+        return stored if stored in ProxyManager.PROXY_FORMATS else 'auto'
+
+    def _save_proxy_format_setting(self, _index: int = 0) -> None:
+        """Persist the proxy format combo selection to bot_settings.json."""
+        self._save_bot_setting('proxy_format', self._current_proxy_format())
     
     def update_proxy_count(self):
         """Update proxy count label based on current input."""
@@ -14852,19 +15016,32 @@ class AppGUI(QMainWindow):
             
             # Reuse proxy manager for parsing (same parser Start uses, so
             # the counter always agrees with what a run would load).
-            proxies = self._proxy_count_manager.parse_proxy_list(proxy_text)
+            # The format selector is passed through, so the counter
+            # agrees with Start under the selected format too.
+            proxies = self._proxy_count_manager.parse_proxy_list(
+                proxy_text, forced_format=self._current_proxy_format())
             count = len(proxies)
             # Only lines the parser actually rejected are invalid.
             # Duplicates are NOT skipped: every well-formed line is a
             # separate entry (rotating proxies need every pasted line,
             # even an exact repeat), so count includes them all.
             invalid = getattr(self._proxy_count_manager, 'last_parse_malformed', 0)
+            errors = getattr(self._proxy_count_manager, 'last_parse_errors', [])
             if invalid > 0:
+                # Show the first failure inline; the full per-line list
+                # (line number + reason, never the raw line) is the
+                # tooltip, so the user can find every bad line.
+                _first = errors[0] if errors else None
+                _detail = f" — line {_first['line']}: {_first['error']}" if _first else ""
+                _more = f" (+{invalid - 1} more)" if invalid > 1 else ""
                 self.proxy_count_label.setText(
-                    f'📊 Proxies loaded: {count} ({invalid} line(s) invalid — check format ip:port)'
+                    f'📊 Proxies loaded: {count} ({invalid} line(s) invalid{_detail}{_more})'
                 )
+                self.proxy_count_label.setToolTip('\n'.join(
+                    f"Line {e['line']}: {e['error']}" for e in errors))
             else:
                 self.proxy_count_label.setText(f'📊 Proxies loaded: {count}')
+                self.proxy_count_label.setToolTip('')
 
             if count > 0 and invalid == 0:
                 self.proxy_count_label.setStyleSheet('color: #15803d; font-weight: bold; font-size: 12px;')
@@ -15979,9 +16156,23 @@ class AppGUI(QMainWindow):
                     return
                 self.log_manager.log('Configuring proxy settings...')
                 self.automation_worker.browser_manager.proxy_manager.proxy_enabled = True
-                # Parse proxy list
+                # Parse proxy list with the format selector's value
+                # (Auto-detect by default — the old behaviour exactly).
                 self.automation_worker.browser_manager.proxy_manager.proxy_list = \
-                    self.automation_worker.browser_manager.proxy_manager.parse_proxy_list(config['proxy_list'])
+                    self.automation_worker.browser_manager.proxy_manager.parse_proxy_list(
+                        config['proxy_list'],
+                        forced_format=self._current_proxy_format())
+                # Tell the user WHICH lines were rejected and why
+                # (line numbers + reasons only — never the raw lines,
+                # which may contain passwords). Bounded to 5 entries.
+                _skipped = self.automation_worker.browser_manager.proxy_manager.last_parse_errors
+                if _skipped:
+                    _shown = '; '.join(
+                        f"line {e['line']}: {e['error']}" for e in _skipped[:5])
+                    _more = f" (and {len(_skipped) - 5} more)" if len(_skipped) > 5 else ""
+                    self.log_manager.log(
+                        f'⚠ Skipped {len(_skipped)} malformed proxy line(s): {_shown}{_more}',
+                        'WARNING')
 
                 # Proxy mode + loop count from the proxy section.
                 # Rotating loops the list for the loop count; Sticky
