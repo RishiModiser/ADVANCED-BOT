@@ -12153,7 +12153,7 @@ class AutomationWorker(QObject):
             self.emit_log(f'[Browser {profile_num}] Launching...')
             context = await self._create_context_for_slot(
                 profile_num,
-                platform,
+                platform=platform,
                 proxy_override=proxy_override,
                 engine=engine,
                 window_bounds=window_bounds,
@@ -13420,7 +13420,7 @@ class AutomationWorker(QObject):
             self.emit_log(f'[Browser {profile_num}] Launching...')
             context = await self._create_context_for_slot(
                 profile_num,
-                platform,
+                platform=platform,
                 proxy_override=proxy_override,
                 engine=engine,
                 window_bounds=window_bounds,
