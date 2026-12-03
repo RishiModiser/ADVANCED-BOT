@@ -3791,14 +3791,14 @@ class ProxyManager:
         - user:pass@host:port
         - host:port:user:pass
         - [ipv6]:port, [ipv6]:port:user:pass, user:pass@[ipv6]:port
-        - protocol://... for any of the above (http/https/socks5 only)
+        - protocol://... for any of the above (http/https/socks5/socks4 only)
 
         A line without a scheme gets NO default scheme: the returned
         config carries 'detected_scheme': 'unknown' and a scheme-less
         server ('host:port'), and _validate_proxies resolves the real
-        scheme (HTTP, then SOCKS5) before any browser opens. Never
-        silently substitute http:// — that mis-typed SOCKS5 proxies
-        as HTTP and they failed.
+        scheme (HTTP, HTTPS, SOCKS5, SOCKS4) before any browser opens.
+        Never silently substitute http:// — that mis-typed SOCKS5
+        proxies as HTTP and they failed.
 
         Raises ValueError for anything malformed (bad/missing port, auth
         without ':', unknown scheme, unclosed IPv6 bracket, extra fields).
@@ -3808,7 +3808,7 @@ class ProxyManager:
         if '://' in line:
             scheme, line = line.split('://', 1)
             scheme = scheme.lower()
-            if scheme not in ('http', 'https', 'socks5'):
+            if scheme not in ('http', 'https', 'socks5', 'socks4'):
                 raise ValueError("unsupported proxy scheme")
 
         username = password = None
@@ -3867,7 +3867,7 @@ class ProxyManager:
 
         if scheme is None:
             # No scheme on the line: type unknown until validation
-            # resolves it (HTTP, then SOCKS5). The server stays
+            # resolves it (HTTP, HTTPS, SOCKS5, SOCKS4). The server stays
             # scheme-less on purpose — never guess http:// here.
             config: Dict[str, str] = {'server': f"{host}:{port_num}", 'detected_scheme': 'unknown'}
         else:
@@ -3884,7 +3884,7 @@ class ProxyManager:
         - ip:port or host:port
         - user:pass@ip:port or user:pass@host:port
         - ip:port:username:password or host:port:username:password
-        - protocol://ip:port or protocol://host:port (http, https, socks5)
+        - protocol://ip:port or protocol://host:port (http, https, socks5, socks4)
         - protocol://user:pass@ip:port or protocol://user:pass@host:port
         - IPv6: [ipv6]:port or protocol://[ipv6]:port
 
@@ -3892,7 +3892,7 @@ class ProxyManager:
         repaired (a line that cannot be parsed exactly is rejected).
 
         Lines without a scheme have their type auto-detected at Start
-        (HTTP, then SOCKS5); the counter counts them as loaded —
+        (HTTP, HTTPS, SOCKS5, SOCKS4); the counter counts them as loaded —
         detection happens at Start, never in the counter.
 
         Returns:
@@ -6215,16 +6215,34 @@ class AutomationWorker(QObject):
 
     @staticmethod
     def _proxy_failure_reason(detail: str) -> str:
-        """Human-readable reason for a failed proxy check."""
-        text = (detail or '').lower()
+        """Human-readable reason for a failed proxy check.
+
+        Distinguishes the failure kinds a user can act on: unreachable
+        (refused / reset), auth rejected, timeout (slow exit-node
+        allocation on a rotating proxy), unresolvable host, TLS
+        failure. The raw detail is never logged here — it may contain
+        a proxy URL with credentials — only this classified reason.
+        """
+        # Playwright reports net errors with underscores
+        # (ERR_CONNECTION_REFUSED, ERR_NAME_NOT_RESOLVED) — flatten
+        # them so the phrases below match either spelling.
+        text = (detail or '').lower().replace('_', ' ')
+        if not text:
+            return 'no error detail returned by the probe'
+        if '407' in text or 'unauthorized' in text or 'proxy auth' in text or 'authentication required' in text:
+            return 'proxy authentication failed — check username/password'
         if 'econnrefused' in text or 'connection refused' in text:
             return 'connection refused — no server listening at that address'
+        if 'econnreset' in text or 'connection reset' in text or 'socket hang up' in text or 'econnaborted' in text:
+            return 'connection reset — the proxy closed the connection'
         if 'etimedout' in text or 'timeout' in text or 'timed out' in text:
-            return 'connection timed out — the proxy did not answer'
-        if 'enotfound' in text or 'getaddrinfo' in text or 'name resolution' in text:
+            return 'connection timed out — the proxy did not answer in time (rotating proxies can be slow to allocate an exit IP)'
+        if 'enotfound' in text or 'getaddrinfo' in text or 'name resolution' in text or 'name not resolved' in text or 'dns' in text:
             return 'proxy host could not be resolved'
-        if '407' in text or 'unauthorized' in text:
-            return 'proxy authentication failed — check username/password'
+        if 'ssl' in text or 'tls' in text or 'certificate' in text:
+            return 'TLS handshake failed with the proxy'
+        if 'socks' in text:
+            return 'SOCKS handshake failed with the proxy'
         if 'proxy' in text or 'err_proxy' in text:
             return 'proxy connection failed'
         return (detail[:100] if detail else 'unknown error')
@@ -6288,11 +6306,24 @@ class AutomationWorker(QObject):
         except Exception:
             pass
 
-    async def _probe_proxy(self, proxy_config: Dict[str, str]):
+    # Pre-flight probe tuning (proxy section): a rotating residential
+    # proxy can take seconds to allocate an exit node, so one 8 s
+    # attempt is not enough to call it dead. 15 s per attempt, up to
+    # 3 attempts on timeout-class failures only (other failures —
+    # refused, auth, DNS — still fail fast). Worst case per scheme
+    # trial is 45 s, inside the 300 s overall pre-flight cap.
+    _PROBE_TIMEOUT_MS = 15000
+    _PROBE_TIMEOUT_ATTEMPTS = 3
+
+    async def _probe_proxy(self, proxy_config: Dict[str, str], url: str = 'https://example.com', attempts: Optional[int] = None):
         """Test ONE proxy config through Playwright (no browser window).
 
-        Lightweight API request (GET https://example.com, 8 s timeout)
-        using the exact config the browsers would use (server + auth).
+        Lightweight API request (GET url, 15 s timeout, up to
+        `attempts` attempts on timeout-class failures — default
+        _PROBE_TIMEOUT_ATTEMPTS) using the exact config the browsers
+        would use (server + auth — username/password ARE sent, so an
+        auth-required proxy is tested as authenticated, never as
+        anonymous).
         Returns (ok, detail): ok is True only for HTTP < 400.
         Shared by _validate_proxies and _detect_proxy_scheme so both
         probe with the identical mechanism.
@@ -6300,18 +6331,20 @@ class AutomationWorker(QObject):
         request_context = None
         try:
             request_context = await self.browser_manager.playwright.request.new_context(proxy=proxy_config)
-            # R19 D: retry once on a timeout-class failure only — a slow
-            # proxy should not be dropped on one 8 s attempt. Other
-            # failures (connection refused, auth, DNS) fail fast.
+            # R19 D (extended): retry on a timeout-class failure only —
+            # a slow rotating proxy should not be dropped on one
+            # attempt. Other failures (connection refused, auth, DNS)
+            # fail fast.
+            max_attempts = attempts if attempts is not None else self._PROBE_TIMEOUT_ATTEMPTS
             last_error = ''
-            for attempt in (1, 2):
+            for attempt in range(1, max_attempts + 1):
                 try:
-                    response = await request_context.get('https://example.com', timeout=8000)
+                    response = await request_context.get(url, timeout=self._PROBE_TIMEOUT_MS)
                     return response.status < 400, '' if response.status < 400 else f'HTTP {response.status}'
                 except Exception as exc:
                     last_error = str(exc)
                     _msg = last_error.lower()
-                    if attempt == 1 and ('timeout' in _msg or 'timed out' in _msg):
+                    if attempt < max_attempts and ('timeout' in _msg or 'timed out' in _msg):
                         continue
                     return False, last_error
             return False, last_error
@@ -6324,17 +6357,30 @@ class AutomationWorker(QObject):
                 except Exception:
                     pass
 
-    async def _detect_proxy_scheme(self, proxy_config: Dict[str, str]) -> Optional[str]:
-        """Auto-detect the scheme of a scheme-less proxy (HTTP, then HTTPS, then SOCKS5).
+    async def _detect_proxy_scheme(self, proxy_config: Dict[str, str]) -> Tuple[Optional[str], Dict[str, str]]:
+        """Auto-detect the scheme of a scheme-less proxy (HTTP, then HTTPS, then SOCKS5, then SOCKS4).
 
         Tries each candidate scheme with the same probe _validate_proxies
-        uses (Playwright API request + GET https://example.com, 8 s per
-        attempt, auth included; one retry on timeout). The first scheme
-        that answers wins: the proxy's server is rewritten to
-        'scheme://host:port' and the 'detected_scheme' marker is
-        removed. Returns the detected scheme, or None when none of the
-        three schemes answered (the proxy is dead — the caller drops
-        it; never silently assign a type to make it work).
+        uses (Playwright API request + GET https://example.com, 15 s
+        per attempt, up to 3 attempts on timeout, auth included — the
+        configured username/password ARE sent on every trial, so an
+        auth-required rotating proxy is tested as authenticated).
+        The first scheme that answers wins: the proxy's server is
+        rewritten to 'scheme://host:port' and the 'detected_scheme'
+        marker is removed. Returns (scheme, failures): scheme is the
+        detected scheme, or None when none of the four schemes
+        answered (the proxy is dead — the caller drops it; never
+        silently assign a type to make it work). failures maps each
+        tried scheme to its classified failure reason, so the caller
+        can log WHY each scheme failed instead of a bare "none
+        answered" — a timeout, an auth rejection and a refused
+        connection need different fixes.
+
+        A successful probe is the proof, regardless of scheme: if no
+        scheme answers on the first probe target, every scheme is
+        retried once against a second target (https://www.google.com)
+        before giving up — a proxy that blocks example.com but works
+        everywhere else must not be rejected by type detection.
 
         Explicit-scheme proxies are never passed here — the user stated
         the type, so it is respected as written. HTTPS is tried AFTER
@@ -6357,16 +6403,31 @@ class AutomationWorker(QObject):
         else:
             host, _, port = server.rpartition(':')
         auth = {key: proxy_config[key] for key in ('username', 'password') if key in proxy_config}
-        for scheme in ('http', 'https', 'socks5'):
-            trial = {'server': f"{scheme}://{host}:{port}", **auth}
-            ok, _detail = await self._probe_proxy(trial)
-            if ok:
-                proxy_config['server'] = trial['server']
-                proxy_config.pop('detected_scheme', None)
-                masked = self.browser_manager.proxy_manager.mask_proxy_for_logging(proxy_config)
-                self.emit_log(f'ℹ️ Auto-detected {scheme.upper()} for {masked}')
-                return scheme
-        return None
+        failures: Dict[str, str] = {}
+        # Every proxy type Playwright/Chromium can speak. SOCKS4 is
+        # tried last (it carries no password auth); a scheme is only
+        # accepted when the probe through it actually succeeds, so an
+        # unsupported scheme can never be mis-detected.
+        for target_index, target in enumerate(('https://example.com', 'https://www.google.com')):
+            # The fallback target is about a blocked first target, not
+            # slowness — the first pass already retried timeouts, so
+            # one attempt per scheme is enough there. Worst case per
+            # endpoint: 4 schemes x 3 attempts x 15 s + 4 x 1 x 15 s.
+            target_attempts = self._PROBE_TIMEOUT_ATTEMPTS if target_index == 0 else 1
+            for scheme in ('http', 'https', 'socks5', 'socks4'):
+                trial = {'server': f"{scheme}://{host}:{port}", **auth}
+                ok, detail = await self._probe_proxy(trial, url=target, attempts=target_attempts)
+                if ok:
+                    proxy_config['server'] = trial['server']
+                    proxy_config.pop('detected_scheme', None)
+                    masked = self.browser_manager.proxy_manager.mask_proxy_for_logging(proxy_config)
+                    self.emit_log(f'ℹ️ Auto-detected {scheme.upper()} for {masked}')
+                    return scheme, failures
+                failures[scheme] = self._proxy_failure_reason(detail)
+            # All four schemes failed on this target — retry the whole
+            # set against the second target before declaring the proxy
+            # dead (first target may be blocked by the provider).
+        return None, failures
 
     async def _validate_proxies(self) -> bool:
         """Pre-flight check: test every loaded proxy THROUGH Playwright before any visit.
@@ -6378,7 +6439,10 @@ class AutomationWorker(QObject):
         proxy config the browsers will use (server + auth, all types).
         Dead proxies are dropped from the queue with a clear log naming
         the proxy; if none survive, the run is aborted (False) and no
-        browser is opened.
+        browser is opened. Scheme-less proxies sharing one endpoint
+        are scheme-detected once per endpoint (not once per pasted
+        line), and identical outcomes are logged once with an entry
+        count instead of one line per pasted line.
         """
         proxy_manager = self.browser_manager.proxy_manager
         if not proxy_manager.proxy_enabled:
@@ -6392,7 +6456,7 @@ class AutomationWorker(QObject):
             return False
 
         # Auto-detect the type of scheme-less proxies (HTTP first, then
-        # HTTPS, then SOCKS5) — every pasted line runs without a manual
+        # HTTPS, then SOCKS5, then SOCKS4) — every pasted line runs without a manual
         # type choice. Explicit-scheme proxies are used as written and
         # never probed here (their mislabel fallback is in _check below).
         # M7: bound the probe gathers — a 500-line proxy list used
@@ -6404,32 +6468,72 @@ class AutomationWorker(QObject):
                 return await coro
 
         unknown = [p for p in proxies if p.get('detected_scheme') == 'unknown']
-        if unknown:
+        # Rotating-proxy fix: many pasted lines share ONE endpoint
+        # (same host:port, different session usernames). The scheme
+        # depends only on the endpoint, so detect it ONCE per unique
+        # server and apply the result to every entry sharing it —
+        # probing the same endpoint 10x concurrently only invites
+        # the provider to throttle the probes. The representative
+        # entry carries that endpoint's auth; a per-credential auth
+        # failure is still caught by the regular check below.
+        unknown_by_server: Dict[str, List[Dict[str, str]]] = {}
+        for proxy_config in unknown:
+            unknown_by_server.setdefault(proxy_config.get('server', ''), []).append(proxy_config)
+        # Detected scheme per unique server, plus the per-scheme
+        # failure reasons when detection fails (for the log below).
+        detected_scheme_by_server: Dict[str, Optional[str]] = {}
+        detect_failures_by_server: Dict[str, Dict[str, str]] = {}
+        if unknown_by_server:
             # Sweep B7: overall timeout — scheme detection alone is up
-            # to 3 schemes x 2 attempts x 8 s per proxy.
+            # to 4 schemes x 3 attempts x 15 s on the first target
+            # plus 1 attempt per scheme on the fallback target, per
+            # unique endpoint (240 s worst case, inside the 300 s cap).
+
+            async def _detect_one(server: str, representative: Dict[str, str]):
+                scheme, failures = await self._detect_proxy_scheme(representative)
+                detected_scheme_by_server[server] = scheme
+                detect_failures_by_server[server] = failures
+                return scheme
+
             try:
                 await asyncio.wait_for(
-                    asyncio.gather(*[_bounded(self._detect_proxy_scheme(p)) for p in unknown]),
-                    timeout=180,
+                    asyncio.gather(*[_bounded(_detect_one(server, entries[0])) for server, entries in unknown_by_server.items()]),
+                    timeout=300,
                 )
             except asyncio.TimeoutError:
-                self.emit_log('✗ Proxy pre-flight timed out during proxy-type detection (180 s) — aborting run; check the proxies.', 'ERROR')
+                self.emit_log('✗ Proxy pre-flight timed out during proxy-type detection (300 s) — aborting run; check the proxies.', 'ERROR')
                 return False
-        # A proxy whose type could not be detected (none of HTTP, HTTPS
-        # or SOCKS5 answered) is dead — drop it here with a clear log.
-        # The regular check below needs a scheme to test with, so it
-        # cannot handle scheme-less configs.
+            # Apply the per-endpoint result to every entry sharing it.
+            for server, entries in unknown_by_server.items():
+                scheme = detected_scheme_by_server.get(server)
+                if scheme is not None:
+                    for proxy_config in entries:
+                        proxy_config['server'] = f"{scheme}://{server}"
+                        proxy_config.pop('detected_scheme', None)
+        # A proxy whose type could not be detected (none of HTTP, HTTPS,
+        # SOCKS5 or SOCKS4 answered on either probe target) is dead —
+        # drop it here with a clear log naming WHY each scheme failed.
+        # The regular check below needs
+        # a scheme to test with, so it cannot handle scheme-less
+        # configs. One log line per unique endpoint, not one per
+        # pasted line: entries sharing an endpoint share the failure.
         detected_dead = []
-        for proxy_config in [p for p in proxies if p.get('detected_scheme') == 'unknown']:
-            masked = proxy_manager.mask_proxy_for_logging(proxy_config)
+        for server, entries in unknown_by_server.items():
+            if detected_scheme_by_server.get(server) is not None:
+                continue
+            failures = detect_failures_by_server.get(server, {})
+            reasons = '; '.join(f'{scheme}: {reason}' for scheme, reason in failures.items()) or 'no probe detail returned'
+            masked = proxy_manager.mask_proxy_for_logging(entries[0])
+            entry_note = f' (×{len(entries)} entries)' if len(entries) > 1 else ''
             self.emit_log(
-                f'✗ Proxy FAILED: {masked} — could not detect proxy type '
-                '(none of HTTP, HTTPS or SOCKS5 answered). '
-                'Check the proxy (is anything listening on it?).',
+                f'✗ Proxy FAILED: {masked}{entry_note} — could not detect proxy type '
+                f'(none of HTTP, HTTPS, SOCKS5 or SOCKS4 answered: {reasons}). '
+                'Check the proxy (is anything listening on it? are the credentials right?).',
                 'ERROR',
             )
-            proxy_manager.mark_proxy_failed(proxy_config)
-            detected_dead.append(proxy_config)
+            for proxy_config in entries:
+                proxy_manager.mark_proxy_failed(proxy_config)
+                detected_dead.append(proxy_config)
         proxies = [p for p in proxies if p.get('detected_scheme') != 'unknown']
         if not proxies:
             self.emit_log('✗ Cannot start: every configured proxy failed the pre-flight check. No visits started — fix the proxies or disable Proxy.', 'ERROR')
@@ -6441,7 +6545,7 @@ class AutomationWorker(QObject):
                 return proxy_config, ok, detail
             # R19 D: an explicit scheme that does not answer may be a
             # mislabel (e.g. written as http:// but actually a TLS
-            # proxy). Try the other two schemes before dropping it and
+            # proxy). Try the other schemes before dropping it and
             # log the correction; the corrected scheme is written back
             # into the config, so the run uses it.
             server = proxy_config.get('server', '')
@@ -6449,7 +6553,7 @@ class AutomationWorker(QObject):
             if not sep:
                 return proxy_config, ok, detail
             auth = {key: proxy_config[key] for key in ('username', 'password') if key in proxy_config}
-            for scheme in ('http', 'https', 'socks5'):
+            for scheme in ('http', 'https', 'socks5', 'socks4'):
                 if scheme == written_scheme:
                     continue
                 trial = {'server': f"{scheme}://{rest}", **auth}
@@ -6467,31 +6571,46 @@ class AutomationWorker(QObject):
 
         # Sweep B7: overall timeout — the per-proxy probes run
         # concurrently, but a wedged probe must not hold pre-flight
-        # (and ignore Stop) indefinitely.
+        # (and ignore Stop) indefinitely. 300 s matches the detection
+        # cap: a slow proxy's retries (15 s x 3 attempts, plus the
+        # mislabel fallback) must fit inside it.
         try:
             results = await asyncio.wait_for(
                 asyncio.gather(*[_bounded(_check(item)) for item in proxies]),
-                timeout=180,
+                timeout=300,
             )
         except asyncio.TimeoutError:
-            self.emit_log('✗ Proxy pre-flight timed out while testing proxies (180 s) — aborting run; check the proxies.', 'ERROR')
+            self.emit_log('✗ Proxy pre-flight timed out while testing proxies (300 s) — aborting run; check the proxies.', 'ERROR')
             return False
         working = []
         dead = []
+        # Summarize: identical outcomes collapse to one log line each
+        # (10 copies of one rotating endpoint must not print 10
+        # identical ERROR lines). mark_proxy_failed still runs per
+        # entry — only the logging is grouped.
+        ok_groups: Dict[Tuple[str, str], int] = {}
+        dead_groups: Dict[Tuple[str, str], int] = {}
         for proxy_config, ok, detail in results:
             masked = proxy_manager.mask_proxy_for_logging(proxy_config)
             if ok:
                 working.append(proxy_config)
                 scheme = proxy_config['server'].split('://', 1)[0].upper()
-                self.emit_log(f'✓ Proxy OK: {masked} ({scheme})')
+                ok_groups[(masked, scheme)] = ok_groups.get((masked, scheme), 0) + 1
             else:
                 dead.append(proxy_config)
-                self.emit_log(
-                    f'✗ Proxy FAILED: {masked} — {self._proxy_failure_reason(detail)}. '
-                    'Check the proxy (is anything listening on it?).',
-                    'ERROR',
-                )
+                reason = self._proxy_failure_reason(detail)
+                dead_groups[(masked, reason)] = dead_groups.get((masked, reason), 0) + 1
                 proxy_manager.mark_proxy_failed(proxy_config)
+        for (masked, scheme), count in ok_groups.items():
+            entry_note = f' (×{count} entries)' if count > 1 else ''
+            self.emit_log(f'✓ Proxy OK: {masked} ({scheme}){entry_note}')
+        for (masked, reason), count in dead_groups.items():
+            entry_note = f' (×{count} entries)' if count > 1 else ''
+            self.emit_log(
+                f'✗ Proxy FAILED: {masked}{entry_note} — {reason}. '
+                'Check the proxy (is anything listening on it?).',
+                'ERROR',
+            )
         if dead or detected_dead:
             proxy_manager.proxy_list = working
             proxy_manager.initialize_queue()
@@ -14192,7 +14311,7 @@ class AppGUI(QMainWindow):
         section_title.setFont(QFont('Segoe UI', 20, QFont.Bold))
         section_title.setObjectName('sectionTitle')
         layout.addWidget(section_title)
-        section_subtitle = QLabel('Proxies are auto-detected — paste any HTTP, HTTPS or SOCKS5 proxy.')
+        section_subtitle = QLabel('Proxies are auto-detected — paste any HTTP, HTTPS, SOCKS5 or SOCKS4 proxy.')
         section_subtitle.setObjectName('sectionSubtitle')
         section_subtitle.setWordWrap(True)
         layout.addWidget(section_subtitle)
@@ -14245,7 +14364,7 @@ class AppGUI(QMainWindow):
         proxy_list_layout.setSpacing(12)
         
         proxy_list_layout.addWidget(QLabel('Enter proxies (one per line):'))
-        formats_label = QLabel('Formats: ip:port, user:pass@ip:port, ip:port:user:pass, protocol://ip:port — type is auto-detected (HTTP / HTTPS / SOCKS5)')
+        formats_label = QLabel('Formats: ip:port, user:pass@ip:port, ip:port:user:pass, protocol://ip:port — type is auto-detected (HTTP / HTTPS / SOCKS5 / SOCKS4)')
         formats_label.setObjectName('hintLabel')
         formats_label.setWordWrap(True)
         proxy_list_layout.addWidget(formats_label)
