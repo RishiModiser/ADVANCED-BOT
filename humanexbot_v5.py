@@ -7671,6 +7671,20 @@ class AutomationWorker(QObject):
             return None
         return new_page
 
+    def _get_shared_consent_manager(self) -> 'ConsentManager':
+        """One ConsentManager per worker run (consent M5).
+
+        A fresh manager per page/visit resets handled_popups, so the
+        same consent control could be re-clicked on every visit. The
+        worker is created once per Start, so one instance per worker
+        is one per run; every call site below reuses it.
+        """
+        manager = getattr(self, '_shared_consent_manager', None)
+        if manager is None:
+            manager = ConsentManager(self.log_manager)
+            self._shared_consent_manager = manager
+        return manager
+
     async def handle_search_visit(self, context: BrowserContext, target_domain: str, keyword: str, search_engine: str = 'Google',
                                   slot_num: Optional[int] = None):
         """Handle search visit - search on selected engine, find target domain, and click it.
@@ -8091,8 +8105,7 @@ class AutomationWorker(QObject):
                 # selectors and verifies the dialog closed.
                 self.emit_log('Checking for consent dialogs...')
                 try:
-                    search_consent_manager = ConsentManager(self.log_manager)
-                    consent_handled = await search_consent_manager.handle_consents(page, max_retries=2)
+                    consent_handled = await self._get_shared_consent_manager().handle_consents(page, max_retries=2)
                     if consent_handled:
                         self.emit_log('✓ Consent dialog handled')
                         # Wait longer after consent for page to stabilize
@@ -8458,8 +8471,7 @@ class AutomationWorker(QObject):
                         # Handle consent popups on target domain in new tab
                         self.emit_log('Checking target domain for consent popups...')
                         try:
-                            temp_consent_manager = ConsentManager(self.log_manager)
-                            await temp_consent_manager.handle_consents(new_page, max_retries=2)
+                            await self._get_shared_consent_manager().handle_consents(new_page, max_retries=2)
                         except Exception as consent_error:
                             self.emit_log(f'Consent handling note: {consent_error}', 'DEBUG')
 
@@ -8500,8 +8512,7 @@ class AutomationWorker(QObject):
                         # Handle consent popups on target domain
                         self.emit_log('Checking target domain for consent popups...')
                         try:
-                            temp_consent_manager = ConsentManager(self.log_manager)
-                            await temp_consent_manager.handle_consents(new_page, max_retries=2)
+                            await self._get_shared_consent_manager().handle_consents(new_page, max_retries=2)
                         except Exception as consent_error:
                             self.emit_log(f'Consent handling note: {consent_error}', 'DEBUG')
                         
@@ -8519,12 +8530,23 @@ class AutomationWorker(QObject):
                             self.emit_log(f'Same-tab load-state wait failed: {load_error}', 'DEBUG')
                         
                         await asyncio.sleep(random.uniform(3, 5))
+
+                        # F12: Ctrl+Click opened no new tab, so this is
+                        # only a success if the SAME tab actually reached
+                        # the target host. Without this check a click that
+                        # went nowhere was logged as a target success.
+                        if not _is_domain_or_subdomain(urlparse(page.url).hostname, target_domain_clean):
+                            self.emit_log(
+                                f'⚠ Same-tab navigation did not reach the target domain '
+                                f'(still on {page.url[:80]}...) — falling back to direct navigation',
+                                'WARNING',
+                            )
+                            raise RuntimeError('Same-tab navigation did not reach the target domain')
                         
                         # Handle consent popups on target domain
                         self.emit_log('Checking target domain for consent popups...')
                         try:
-                            temp_consent_manager = ConsentManager(self.log_manager)
-                            await temp_consent_manager.handle_consents(page, max_retries=2)
+                            await self._get_shared_consent_manager().handle_consents(page, max_retries=2)
                         except Exception as consent_error:
                             self.emit_log(f'Consent handling note: {consent_error}', 'DEBUG')
                         
@@ -8545,8 +8567,7 @@ class AutomationWorker(QObject):
                         
                         # Handle consent popups
                         try:
-                            temp_consent_manager = ConsentManager(self.log_manager)
-                            await temp_consent_manager.handle_consents(new_page, max_retries=2)
+                            await self._get_shared_consent_manager().handle_consents(new_page, max_retries=2)
                         except (PlaywrightError, PlaywrightTimeoutError) as consent_error:
                             self.emit_log(f'Consent handling note: {consent_error}', 'DEBUG')
 
@@ -8565,6 +8586,10 @@ class AutomationWorker(QObject):
                 # FALLBACK: If not found, navigate directly to target domain IN NEW TAB
                 fallback_url = target_domain if target_domain.startswith('http') else f'https://{target_domain}'
                 self.emit_log(f'[FALLBACK] Opening target domain directly in new tab: {fallback_url[:80]}...')
+                # F11: initialise before the try — if context.new_page()
+                # itself raises, the handler below must not hit an
+                # unbound name (NameError masking the real failure).
+                new_page = None
                 try:
                     # Create new tab for direct navigation
                     new_page = await context.new_page()
@@ -8574,8 +8599,7 @@ class AutomationWorker(QObject):
                     # Handle consent popups on fallback navigation
                     self.emit_log('Checking for consent popups after fallback...')
                     try:
-                        temp_consent_manager = ConsentManager(self.log_manager)
-                        await temp_consent_manager.handle_consents(new_page, max_retries=2)
+                        await self._get_shared_consent_manager().handle_consents(new_page, max_retries=2)
                     except (PlaywrightError, PlaywrightTimeoutError) as consent_error:
                         self.emit_log(f'Consent handling note: {consent_error}', 'DEBUG')
                     
@@ -8586,10 +8610,11 @@ class AutomationWorker(QObject):
                     return new_page  # Return the new page object for further use
                 except Exception as nav_error:
                     self.emit_log(f'Failed to navigate directly: {nav_error}', 'ERROR')
-                    try:
-                        await new_page.close()
-                    except (PlaywrightError, PlaywrightTimeoutError) as close_error:
-                        self.emit_log(f'Fallback tab close failed: {close_error}', 'DEBUG')
+                    if new_page is not None:
+                        try:
+                            await new_page.close()
+                        except (PlaywrightError, PlaywrightTimeoutError) as close_error:
+                            self.emit_log(f'Fallback tab close failed: {close_error}', 'DEBUG')
                     await page.close()  # Close the search page if navigation fails
                     return None
             
@@ -8608,8 +8633,7 @@ class AutomationWorker(QObject):
                 
                 # Handle consent popups
                 try:
-                    temp_consent_manager = ConsentManager(self.log_manager)
-                    await temp_consent_manager.handle_consents(new_page, max_retries=2)
+                    await self._get_shared_consent_manager().handle_consents(new_page, max_retries=2)
                 except (PlaywrightError, PlaywrightTimeoutError) as consent_error:
                     self.emit_log(f'Consent handling note: {consent_error}', 'DEBUG')
 
@@ -8641,10 +8665,17 @@ class AutomationWorker(QObject):
         pages_visited = 1
         interactions_count = 0
         max_interactions = random.randint(5, 15)
+        # F14: wall-clock budget — the sleeps below are 13–40 s per
+        # iteration, so without a budget this loop alone could add up
+        # to ~10 minutes on top of the visit's stay time.
+        interaction_deadline = time.monotonic() + 180
         
         try:
             for interaction in range(max_interactions):
-                if not self.running:
+                if not self.running or page.is_closed():
+                    break
+                if time.monotonic() >= interaction_deadline:
+                    self.emit_log('[INFO] Interaction time budget used — stopping interaction', 'DEBUG')
                     break
                 
                 # Scroll and pause (human-like reading)
@@ -8697,6 +8728,7 @@ class AutomationWorker(QObject):
                         if links and len(links) > 0:
                             # Filter out navigation/social links more aggressively
                             valid_links = []
+                            seen_hrefs = set()
                             page_host = (urlparse(page.url).hostname or '').lower()
                             for link in links[:30]:  # Check first 30 links
                                 try:
@@ -8712,6 +8744,13 @@ class AutomationWorker(QObject):
                                         resolved = urlparse(urljoin(page.url, href))
                                         if resolved.hostname and resolved.hostname.lower() != page_host:
                                             continue
+                                        # F14: the content selectors overlap
+                                        # (e.g. 'main a[href]' + 'a[href^="/"]'),
+                                        # so the same link can appear twice.
+                                        resolved_url = urljoin(page.url, href)
+                                        if resolved_url in seen_hrefs:
+                                            continue
+                                        seen_hrefs.add(resolved_url)
                                         # Check if link has visible text (likely content link)
                                         text = await link.inner_text()
                                         if text and len(text.strip()) > 5:
@@ -8742,8 +8781,20 @@ class AutomationWorker(QObject):
                                     # Short timeout: a covered link can never
                                     # receive the click (the SERP-click bug).
                                     url_before = page.url
+                                    tabs_before = list(page.context.pages)
                                     await content_link.click(timeout=10000)
                                     await asyncio.sleep(random.uniform(3, 6))
+                                    # F14: a target=_blank click opens a tab
+                                    # the old code never closed (page.url is
+                                    # unchanged, so it only logged a warning).
+                                    for extra_tab in list(page.context.pages):
+                                        if extra_tab not in tabs_before and extra_tab is not page:
+                                            try:
+                                                await extra_tab.close()
+                                            except (PlaywrightError, PlaywrightTimeoutError) as tab_close_error:
+                                                self.emit_log(f'Interaction tab close failed: {tab_close_error}', 'DEBUG')
+                                            else:
+                                                self.emit_log('Closed extra tab opened by interaction click', 'DEBUG')
                                     # Only count the visit when the click
                                     # actually navigated somewhere.
                                     if page.url != url_before:
@@ -8756,8 +8807,7 @@ class AutomationWorker(QObject):
                                         )
                                     
                                     # Handle consents on new page
-                                    consent_manager = ConsentManager(self.log_manager)
-                                    await consent_manager.handle_consents(page)
+                                    await self._get_shared_consent_manager().handle_consents(page)
                                 except Exception as e:
                                     self.emit_log(f'Could not click link: {e}', 'WARNING')
                             else:
@@ -8765,8 +8815,11 @@ class AutomationWorker(QObject):
                     except Exception as e:
                         self.emit_log(f'Error finding/clicking links: {e}', 'WARNING')
                 
-                # Random idle pause (simulating reading)
-                await asyncio.sleep(random.uniform(8, 25))
+                # Random idle pause (simulating reading) — skip it once
+                # the budget is used, so Stop/budget never waits out a
+                # final 25 s sleep.
+                if time.monotonic() < interaction_deadline and self.running and not page.is_closed():
+                    await asyncio.sleep(random.uniform(8, 25))
                 
             self.emit_log(f'✓ Completed {interactions_count} interactions across {pages_visited} pages')
                 
@@ -9043,10 +9096,34 @@ class AutomationWorker(QObject):
                 return True
                 
             finally:
-                # Always close context and remove from active tracking
+                # B13/B10/B1: close FIRST, and guard the close like the
+                # RPA path — removing the context from the tracking lists
+                # before the close returns leaves a failed close untracked
+                # (leaked window), and a bare close raising here would
+                # mask the profile's real result. Only once the close has
+                # returned (or failed definitively) do the lists drop it
+                # and the temp profile dir get deleted (it leaked forever:
+                # run-end cleaners only see contexts still on the lists).
+                context_close_ok = False
+                try:
+                    await context.close()
+                    context_close_ok = True
+                except (PlaywrightError, PlaywrightTimeoutError) as context_close_error:
+                    self.emit_log(f'[Browser {profile_num}] Context close failed (may already be closed): {context_close_error}', 'DEBUG')
+                try:
+                    self.active_browsers.remove(context)
+                except ValueError:
+                    pass
+                try:
+                    self.active_contexts.remove(context)
+                except ValueError:
+                    pass
                 self.browser_manager.remove_context(context)  # Round 20 (S5)
                 self._slot_contexts.pop(profile_num, None)  # Round 20 (S2)
-                await context.close()
+                if context_close_ok:
+                    temp_profile_dir = getattr(context, '_temp_profile_dir', None)
+                    if temp_profile_dir:
+                        shutil.rmtree(temp_profile_dir, ignore_errors=True)
                 
         except Exception as e:
             self.emit_log(f'HIGH CPC/CPM Mode error: {e}', 'ERROR')
@@ -9113,12 +9190,35 @@ class AutomationWorker(QObject):
         except Exception as e:
             self.emit_log(f'AI Shopping flow error: {e}', 'WARNING')
     
+    async def _is_product_page(self, page: Page, url_before: str) -> bool:
+        """True when a product click actually reached a product page.
+
+        F6: a click that does not navigate (e.g. a non-link image) and
+        shows no product-page signal must not count as "product
+        selected", or the size/cart steps run on the listing page.
+        """
+        from playwright.async_api import Error as PlaywrightError, TimeoutError as PlaywrightTimeoutError
+        try:
+            if page.url != url_before:
+                return True
+            # Same URL but a product page rendered in place: an
+            # add-to-cart control is the product-page signal.
+            add_to_cart = await page.query_selector(
+                'button:has-text("Add to Cart"), button:has-text("Add to Bag"), '
+                '[data-testid*="add-to-cart"], [id*="add-to-cart"], .add-to-cart'
+            )
+            return add_to_cart is not None and await add_to_cart.is_visible()
+        except (PlaywrightError, PlaywrightTimeoutError):
+            return False
+
     async def _detect_and_select_product(self, page: Page) -> bool:
         """Intelligently detect and select a product from the page."""
         # M5: specific Playwright exceptions for the selector scans below.
+        from urllib.parse import urljoin, urlparse
         from playwright.async_api import Error as PlaywrightError, TimeoutError as PlaywrightTimeoutError
         try:
             self.emit_log('AI Shopping: Detecting products on page...')
+            page_host = (urlparse(page.url).hostname or '').lower()
             
             # Enhanced product link/card selectors (common e-commerce patterns)
             product_selectors = [
@@ -9149,6 +9249,12 @@ class AutomationWorker(QObject):
                                 # Check if element has meaningful href
                                 href = await elem.get_attribute('href')
                                 if href and len(href) > 5:  # Basic validation
+                                    # F6: never follow an off-domain link —
+                                    # an affiliate/outbound /product URL must
+                                    # not pull the flow onto another site.
+                                    resolved = urlparse(urljoin(page.url, href))
+                                    if resolved.hostname and resolved.hostname.lower() != page_host:
+                                        continue
                                     visible_products.append(elem)
                         except (PlaywrightError, PlaywrightTimeoutError) as visibility_error:
                             self.emit_log(f'AI Shopping: product visibility check skipped ({selector}): {visibility_error}', 'DEBUG')
@@ -9158,9 +9264,15 @@ class AutomationWorker(QObject):
                         # Select a random product from visible ones
                         product = random.choice(visible_products)
                         await HumanBehavior.random_delay(1000, 2000)
+                        url_before = page.url
                         await product.click(timeout=10000)
-                        self.emit_log(f'AI Shopping: Clicked product (selector: {selector[:40]}...)')
-                        return True
+                        await asyncio.sleep(random.uniform(2, 3))
+                        # F6: only count the click when it actually opened
+                        # a product page — otherwise try the next candidate.
+                        if await self._is_product_page(page, url_before):
+                            self.emit_log(f'AI Shopping: Clicked product (selector: {selector[:40]}...)')
+                            return True
+                        self.emit_log(f'AI Shopping: Product click did not open a product page (selector: {selector[:40]}...) — trying next', 'WARNING')
                         
                 except (PlaywrightError, PlaywrightTimeoutError) as selector_error:
                     self.emit_log(f'AI Shopping: product selector {selector[:40]}... skipped: {selector_error}', 'WARNING')
@@ -9181,10 +9293,22 @@ class AutomationWorker(QObject):
                     if elements:
                         for elem in elements:
                             if await elem.is_visible():
+                                # F6: same-domain check for anchor fallbacks
+                                # (images have no href and skip straight to
+                                # the post-click verification below).
+                                href = await elem.get_attribute('href')
+                                if href:
+                                    resolved = urlparse(urljoin(page.url, href))
+                                    if resolved.hostname and resolved.hostname.lower() != page_host:
+                                        continue
                                 await HumanBehavior.random_delay(1000, 2000)
+                                url_before = page.url
                                 await elem.click(timeout=10000)
-                                self.emit_log(f'AI Shopping: Clicked item (alternative selector)')
-                                return True
+                                await asyncio.sleep(random.uniform(2, 3))
+                                if await self._is_product_page(page, url_before):
+                                    self.emit_log(f'AI Shopping: Clicked item (alternative selector)')
+                                    return True
+                                self.emit_log('AI Shopping: Alternative item click did not open a product page — trying next', 'WARNING')
                 except (PlaywrightError, PlaywrightTimeoutError) as selector_error:
                     self.emit_log(f'AI Shopping: alternative selector {selector[:40]}... skipped: {selector_error}', 'WARNING')
                     continue
@@ -9195,6 +9319,32 @@ class AutomationWorker(QObject):
             self.emit_log(f'Product detection error: {e}', 'WARNING')
             return False
     
+    async def _is_guide_or_header_control(self, element, label: str) -> bool:
+        """True when an option candidate is a guide/header control, not an option.
+
+        F7: size/color selectors match section headers ("Size") and
+        "Size Guide" buttons; clicking one reports success although no
+        option was selected. Selects and radio inputs are real controls
+        and are never filtered out here.
+        """
+        from playwright.async_api import Error as PlaywrightError, TimeoutError as PlaywrightTimeoutError
+        try:
+            tag = (await element.evaluate('el => el.tagName') or '').lower()
+            if tag in ('select', 'input'):
+                return False
+            text = (await element.inner_text() or '').strip().lower()
+            if text == label or 'guide' in text or 'chart' in text:
+                return True
+            cls = (await element.get_attribute('class') or '').lower()
+            if 'guide' in cls or 'chart' in cls or 'header' in cls:
+                return True
+            aria = (await element.get_attribute('aria-label') or '').lower()
+            if 'guide' in aria or 'chart' in aria:
+                return True
+            return False
+        except (PlaywrightError, PlaywrightTimeoutError):
+            return False
+
     async def _detect_and_select_size(self, page: Page) -> bool:
         """Detect and select a size option if available."""
         # M5: specific Playwright exceptions for the selector scans below.
@@ -9223,6 +9373,9 @@ class AutomationWorker(QObject):
                     
                     for elem in elements:
                         if await elem.is_visible():
+                            # F7: skip "Size" headers / "Size Guide" buttons.
+                            if await self._is_guide_or_header_control(elem, 'size'):
+                                continue
                             visible_elements.append(elem)
                     
                     if visible_elements:
@@ -9234,15 +9387,28 @@ class AutomationWorker(QObject):
                         tag_name = await size_elem.evaluate('el => el.tagName')
                         
                         if tag_name.lower() == 'select':
-                            # Handle dropdown
+                            # Handle dropdown — F7: do not assume the first
+                            # option is a placeholder; only skip an option
+                            # whose value is empty AND whose label reads like
+                            # a placeholder ("Select size…" / "Choose…").
                             options = await size_elem.query_selector_all('option')
-                            if len(options) > 1:  # Skip first (placeholder)
-                                option = random.choice(options[1:])
-                                value = await option.get_attribute('value')
+                            usable_options = []
+                            for option in options:
+                                opt_value = await option.get_attribute('value')
+                                opt_text = (await option.inner_text() or '').strip()
+                                if (opt_value is None or opt_value == '') and opt_text.lower().startswith(('select', 'choose')):
+                                    continue
+                                if not opt_value and not opt_text:
+                                    continue
+                                usable_options.append((option, opt_value, opt_text))
+                            if usable_options:
+                                option, value, opt_text = random.choice(usable_options)
                                 if value:
                                     await size_elem.select_option(value)
-                                    self.emit_log('AI Shopping: Selected size from dropdown')
-                                    return True
+                                else:
+                                    await size_elem.select_option(label=opt_text)
+                                self.emit_log('AI Shopping: Selected size from dropdown')
+                                return True
                         else:
                             # Handle button/radio
                             await size_elem.click(timeout=10000)
@@ -9292,6 +9458,9 @@ class AutomationWorker(QObject):
                     
                     for elem in elements:
                         if await elem.is_visible():
+                            # F7: skip "Color" headers / "Color Guide" buttons.
+                            if await self._is_guide_or_header_control(elem, 'color') or await self._is_guide_or_header_control(elem, 'colour'):
+                                continue
                             visible_elements.append(elem)
                     
                     if visible_elements:
@@ -9303,15 +9472,28 @@ class AutomationWorker(QObject):
                         tag_name = await color_elem.evaluate('el => el.tagName')
                         
                         if tag_name.lower() == 'select':
-                            # Handle dropdown
+                            # Handle dropdown — F7: do not assume the first
+                            # option is a placeholder; only skip an option
+                            # whose value is empty AND whose label reads like
+                            # a placeholder ("Select color…" / "Choose…").
                             options = await color_elem.query_selector_all('option')
-                            if len(options) > 1:  # Skip first (placeholder)
-                                option = random.choice(options[1:])
-                                value = await option.get_attribute('value')
+                            usable_options = []
+                            for option in options:
+                                opt_value = await option.get_attribute('value')
+                                opt_text = (await option.inner_text() or '').strip()
+                                if (opt_value is None or opt_value == '') and opt_text.lower().startswith(('select', 'choose')):
+                                    continue
+                                if not opt_value and not opt_text:
+                                    continue
+                                usable_options.append((option, opt_value, opt_text))
+                            if usable_options:
+                                option, value, opt_text = random.choice(usable_options)
                                 if value:
                                     await color_elem.select_option(value)
-                                    self.emit_log('AI Shopping: Selected color from dropdown')
-                                    return True
+                                else:
+                                    await color_elem.select_option(label=opt_text)
+                                self.emit_log('AI Shopping: Selected color from dropdown')
+                                return True
                         else:
                             # Handle button/swatch/radio
                             await color_elem.click(timeout=10000)
@@ -9330,23 +9512,23 @@ class AutomationWorker(QObject):
             return False
     
     async def _detect_and_add_to_cart(self, page: Page) -> bool:
-        """Detect and click Add to Cart/Bag/Shop Now button."""
+        """Detect and click Add to Cart/Bag button."""
         # M5: specific Playwright exceptions for the selector scans below.
         from playwright.async_api import Error as PlaywrightError, TimeoutError as PlaywrightTimeoutError
         try:
             self.emit_log('AI Shopping: Looking for Add to Cart button...')
             
-            # Enhanced add to cart button selectors
+            # Enhanced add to cart button selectors — F5: "Buy Now" and
+            # "Shop Now" are NOT add-to-cart controls (Buy Now jumps
+            # toward checkout, Shop Now usually navigates to a listing),
+            # so they are deliberately absent here.
             cart_button_selectors = [
                 'button:has-text("Add to Cart")',
                 'button:has-text("Add to Bag")',
                 'button:has-text("Add To Cart")',
                 'button:has-text("Add To Bag")',
-                'button:has-text("Shop Now")',
-                'button:has-text("Buy Now")',
                 'a:has-text("Add to Cart")',
                 'a:has-text("Add to Bag")',
-                'a:has-text("Shop Now")',
                 '[data-testid*="add-to-cart"]',
                 '[data-testid*="add-to-bag"]',
                 '[id*="add-to-cart"]',
@@ -9388,28 +9570,38 @@ class AutomationWorker(QObject):
         try:
             self.emit_log('AI Shopping: Looking for Cart link...')
             
-            # Cart/Bag link selectors
+            # Cart/Bag link selectors — F8: real cart links first. The
+            # old first selector, 'a:has-text("Cart")', often matched the
+            # "Add to Cart" control itself on a product page, so the click
+            # added the item again while logging "Navigated to cart".
             cart_selectors = [
-                'a:has-text("Cart")',
-                'a:has-text("Bag")',
-                'a:has-text("View Cart")',
-                'a:has-text("View Bag")',
-                'button:has-text("Cart")',
-                'button:has-text("Bag")',
-                'button:has-text("View Cart")',
-                'button:has-text("View Bag")',
-                '[data-testid*="cart"]',
-                '[data-testid*="bag"]',
                 '[href*="/cart"]',
                 '[href*="/bag"]',
+                'a[aria-label*="cart"]',
+                'a[aria-label*="bag"]',
+                'button[aria-label*="cart"]',
+                'button[aria-label*="bag"]',
+                '[data-testid*="cart"]',
+                '[data-testid*="bag"]',
                 '.cart-link',
                 '.bag-link',
-                '[class*="cart"]',
-                '[aria-label*="cart"]',
-                '[aria-label*="bag"]',
+                'a:has-text("View Cart")',
+                'a:has-text("View Bag")',
+                'button:has-text("View Cart")',
+                'button:has-text("View Bag")',
+                'a:has-text("Cart")',
+                'a:has-text("Bag")',
+                'button:has-text("Cart")',
+                'button:has-text("Bag")',
                 'button[class*="Cart"]',
                 'a[class*="Cart"]',
             ]
+            # F8: a cart drawer counts as "opened" too (many shops never
+            # navigate to a /cart URL, they slide a drawer in instead).
+            cart_drawer_selectors = (
+                '[class*="cart-drawer"], [id*="cart-drawer"], '
+                '[class*="cartDrawer"], [class*="mini-cart"], [id*="mini-cart"]'
+            )
             
             for selector in cart_selectors:
                 try:
@@ -9417,8 +9609,21 @@ class AutomationWorker(QObject):
                     if element and await element.is_visible():
                         await HumanBehavior.random_delay(1000, 2000)
                         await element.click(timeout=10000)
-                        self.emit_log('AI Shopping: Navigated to cart')
-                        return True
+                        await asyncio.sleep(random.uniform(2, 3))
+                        # F8: verify the cart actually opened — cart URL
+                        # or a cart drawer — before reporting success. (A
+                        # bare URL change alone does not count: the click
+                        # could have navigated somewhere else entirely.)
+                        url_after = (page.url or '').lower()
+                        drawer = await page.query_selector(cart_drawer_selectors)
+                        drawer_visible = drawer is not None and await drawer.is_visible()
+                        if '/cart' in url_after or '/bag' in url_after or drawer_visible:
+                            self.emit_log('AI Shopping: Navigated to cart')
+                            return True
+                        self.emit_log(
+                            f'AI Shopping: Cart click did not open the cart (selector: {selector[:40]}...) — trying next',
+                            'WARNING',
+                        )
                         
                 except (PlaywrightError, PlaywrightTimeoutError) as selector_error:
                     self.emit_log(f'AI Shopping: cart selector {selector[:40]}... skipped: {selector_error}', 'WARNING')
@@ -9476,6 +9681,34 @@ class AutomationWorker(QObject):
             self.emit_log(f'Open checkout error: {e}', 'WARNING')
             return False
     
+    async def _fill_one_checkout_field(self, page: Page, selector: str, data: str, field_type: str) -> bool:
+        """Fill the first visible element matching selector; True on success.
+
+        F13: <select> elements take select_option (value, falling back
+        to label); fill() raises on a <select>. Inputs take fill().
+        """
+        from playwright.async_api import Error as PlaywrightError, TimeoutError as PlaywrightTimeoutError
+        try:
+            elements = await page.query_selector_all(selector)
+            for element in elements:
+                if await element.is_visible():
+                    await HumanBehavior.random_delay(500, 1000)
+                    tag_name = (await element.evaluate('el => el.tagName') or '').lower()
+                    if tag_name == 'select':
+                        try:
+                            await element.select_option(value=data)
+                        except (PlaywrightError, PlaywrightTimeoutError):
+                            await element.select_option(label=data)
+                    else:
+                        await element.fill(data)
+                    self.emit_log(f'Filled {field_type} field with: {data}')
+                    await asyncio.sleep(0.5)
+                    return True
+            return False
+        except (PlaywrightError, PlaywrightTimeoutError) as field_error:
+            self.emit_log(f'AI Shopping: form field {selector} skipped: {field_error}', 'WARNING')
+            return False
+
     async def _fill_checkout_form(self, page: Page):
         """Fill checkout form with random data.
 
@@ -9501,54 +9734,76 @@ class AutomationWorker(QObject):
             city, state, postal_code = random.choice(locations)
             countries = ['United States', 'USA', 'US']
             phones = ['555-0101', '555-0102', '555-0103', '555-0104', '555-0105']
+            # F3: draw every value ONCE per form — the old loop drew a
+            # fresh random value per selector, so first/last name ended
+            # up different and every field was filled several times.
+            full_name = random.choice(names)
+            name_parts = full_name.split()
+            first_name = name_parts[0]
+            last_name = name_parts[-1] if len(name_parts) > 1 else ''
+            address = random.choice(addresses)
+            country = random.choice(countries)
+            phone = random.choice(phones)
             
-            # Common form field selectors
+            # F4: name/address substring selectors match the WRONG fields
+            # (username, emailaddress, cardholder name) — exclude user /
+            # email / card. Split first/last fields get parts of ONE name.
+            name_first_selectors = [
+                'input[name*="firstName"]:not([name*="user"]):not([name*="email"])',
+                '#firstName',
+                'input[name*="first-name"]',
+            ]
+            name_last_selectors = [
+                'input[name*="lastName"]:not([name*="user"]):not([name*="email"])',
+                '#lastName',
+                'input[name*="last-name"]',
+            ]
+            name_full_selectors = [
+                'input[name*="name"]:not([name*="user"]):not([name*="email"]):not([name*="card"])',
+                '#name',
+                '[placeholder*="Name"]',
+            ]
+            name_filled = False
+            for selector in name_first_selectors:
+                if await self._fill_one_checkout_field(page, selector, first_name, 'name (first)'):
+                    name_filled = True
+                    break
+            for selector in name_last_selectors:
+                if await self._fill_one_checkout_field(page, selector, last_name, 'name (last)'):
+                    name_filled = True
+                    break
+            if not name_filled:
+                # No split first/last fields — one full-name field.
+                for selector in name_full_selectors:
+                    if await self._fill_one_checkout_field(page, selector, full_name, 'name'):
+                        break
+
+            # Common form field selectors — F3: stop after the first
+            # successful fill per field type (one value per field).
             form_fields = {
-                'name': ['input[name*="name"]', '#name', '[placeholder*="Name"]', '[name*="firstName"]', '[name*="lastName"]'],
-                'address': ['input[name*="address"]', '#address', '[placeholder*="Address"]', '[name*="street"]'],
+                'address': ['input[name*="address"]:not([name*="user"]):not([name*="email"]):not([name*="card"])', '#address', '[placeholder*="Address"]', '[name*="street"]'],
                 'city': ['input[name*="city"]', '#city', '[placeholder*="City"]'],
                 'state': ['input[name*="state"]', '#state', '[placeholder*="State"]', 'select[name*="state"]'],
                 'postal': ['input[name*="postal"]', 'input[name*="zip"]', '#postal', '#zip', '[placeholder*="Postal"]', '[placeholder*="ZIP"]'],
                 'country': ['input[name*="country"]', '#country', 'select[name*="country"]'],
                 'phone': ['input[name*="phone"]', '#phone', '[placeholder*="Phone"]', 'input[type="tel"]']
             }
+            # (city/state/ZIP come from the single consistent tuple
+            # chosen above; every value here is drawn once per form.)
+            field_data = {
+                'address': address,
+                'city': city,
+                'state': state,
+                'postal': postal_code,
+                'country': country,
+                'phone': phone,
+            }
             
-            # Try to fill each field
+            # Try to fill each field — once per field type.
             for field_type, selectors in form_fields.items():
                 for selector in selectors:
-                    try:
-                        elements = await page.query_selector_all(selector)
-                        for element in elements:
-                            if await element.is_visible():
-                                await HumanBehavior.random_delay(500, 1000)
-                                
-                                # Select appropriate random data
-                                # (city/state/ZIP come from the single
-                                # consistent tuple chosen above).
-                                if field_type == 'name':
-                                    data = random.choice(names)
-                                elif field_type == 'address':
-                                    data = random.choice(addresses)
-                                elif field_type == 'city':
-                                    data = city
-                                elif field_type == 'state':
-                                    data = state
-                                elif field_type == 'postal':
-                                    data = postal_code
-                                elif field_type == 'country':
-                                    data = random.choice(countries)
-                                elif field_type == 'phone':
-                                    data = random.choice(phones)
-                                else:
-                                    continue
-                                
-                                await element.fill(data)
-                                self.emit_log(f'Filled {field_type} field with: {data}')
-                                await asyncio.sleep(0.5)
-                                break
-                    except (PlaywrightError, PlaywrightTimeoutError) as field_error:
-                        self.emit_log(f'AI Shopping: form field {selector} skipped: {field_error}', 'WARNING')
-                        continue
+                    if await self._fill_one_checkout_field(page, selector, field_data[field_type], field_type):
+                        break
 
             # M2 EXPLICIT GUARD: the checkout flow ends here. No submit,
             # place-order, or pay button is ever clicked — an order can
@@ -9646,7 +9901,12 @@ class AutomationWorker(QObject):
                                   random_ad_clicking_enabled=False,
                                   random_click_ratio=0.5,
                                   custom_random_targets=None):
-        """Execute a single visit within a browser profile."""
+        """Execute a single visit within a browser profile.
+
+        Returns (success, effective_page): the effective page is the
+        search-result page on a search visit (F10), so the caller
+        closes and tracks the right tab instead of the original one.
+        """
         try:
             self.emit_log(f'[Visit {visit_num}] Processing URL: {target_url[:50]}...')
             fallback_visit = False  # S1: set True for a search fallback visit (see search branch below)
@@ -9676,27 +9936,43 @@ class AutomationWorker(QObject):
                 # Search visit - opens selected search engine in a NEW tab, searches, and clicks target domain
                 search_page = await self.handle_search_visit(page.context, target_domain, search_keyword, search_engine, slot_num=visit_num)
                 if not search_page:
-                    if getattr(self, '_visit_proxy_failed', False):
-                        # The search died on a proxy error: raise (do not
-                        # return False) so the slot moves to the NEXT proxy
-                        # instead of retrying this dead one.
-                        self._visit_proxy_failed = False
+                    if self._visit_proxy_failed_by_slot.get(visit_num, False):
+                        # Consent H3: do NOT clear the flag here — this
+                        # raise is swallowed by this method's own except
+                        # below, so the signal would never escape the
+                        # visit. execute_single_profile checks the flag
+                        # after this call returns and re-raises there, so
+                        # the slot rotates to the NEXT proxy instead of
+                        # retrying this dead one.
                         raise RuntimeError('Proxy failure during search visit — moving to next proxy')
-                    if getattr(self, '_search_open_failed', False):
+                    if self._search_open_failed_by_slot.get(visit_num, False):
                         # The search engine never opened (about:blank
                         # bug) — the visit FAILED; it is not a
                         # "target not found".
-                        self._search_open_failed = False
+                        self._search_open_failed_by_slot[visit_num] = False
                         self.emit_log(f'[Visit {visit_num}] Search engine did not open — visit FAILED (see search error above)', 'ERROR')
-                        return False
+                        return False, page
                     self.emit_log(f'[Visit {visit_num}] Target domain not found in search', 'WARNING')
-                    return False
+                    return False, page
                 # Replace page with the search result page for further interactions
+                original_page = page
                 page = search_page
+                # F10: the original tab is now unused — close it here and
+                # track the search page instead, so the caller closes the
+                # right page and active_pages stays accurate for the visit.
+                try:
+                    self.active_pages.remove(original_page)
+                except ValueError:
+                    pass
+                self.active_pages.append(page)
+                try:
+                    await original_page.close()
+                except Exception as original_close_error:
+                    self.emit_log(f'[Visit {visit_num}] Original tab close failed: {original_close_error}', 'DEBUG')
                 # S1: a fallback visit (target reached directly, not from
                 # search results) is counted and logged as a fallback,
                 # never as a search success.
-                fallback_visit = not getattr(self, '_search_via_search', False)
+                fallback_visit = not self._search_via_search_by_slot.get(visit_num, False)
                 fallback_note = 'target was not in search results'
                 if fallback_visit:
                     self.emit_log(f'[Visit {visit_num}] Target reached by direct fallback, NOT via a search click — counted as fallback visit', 'WARNING')
@@ -9729,25 +10005,44 @@ class AutomationWorker(QObject):
                                                    consent_mgr, self.log_manager,
                                                    should_stop=lambda: not self.running)
             
+            # F1: Stop pressed mid-browsing — do NOT click an ad or
+            # interact afterwards, and do not count the visit as completed.
+            if not self.running:
+                return False, page
+
             # Random ad clicking (if enabled)
             if random_ad_clicking_enabled:
-                ad_engine = RandomAdClickEngine(
-                    log_manager=self.log_manager,
-                    custom_random_targets=custom_random_targets or [],
-                    should_stop=lambda: not self.running,
-                )
-                await ad_engine.perform_random_ad_click(page, random_click_ratio)
+                # M6: one engine per slot, not per visit — a fresh engine
+                # per visit resets _recently_clicked_ads, so the same ad
+                # was clicked on every repeat visit. Rebuild only when
+                # the target list changed (config is constant per run).
+                ad_engines = getattr(self, '_ad_engines_by_slot', None)
+                if ad_engines is None:
+                    ad_engines = self._ad_engines_by_slot = {}
+                ad_targets = tuple(custom_random_targets or [])
+                cached_engine = ad_engines.get(visit_num)
+                if cached_engine is None or cached_engine[1] != ad_targets:
+                    cached_engine = (
+                        RandomAdClickEngine(
+                            log_manager=self.log_manager,
+                            custom_random_targets=list(ad_targets),
+                            should_stop=lambda: not self.running,
+                        ),
+                        ad_targets,
+                    )
+                    ad_engines[visit_num] = cached_engine
+                await cached_engine[0].perform_random_ad_click(page, random_click_ratio)
             
             # Handle interaction if enabled (legacy mode)
             if enable_interaction:
                 await self.handle_interaction(page, max_pages, enable_extra_pages)
             
             self.emit_log(f'✓ [Visit {visit_num}] Completed successfully' + (f' (fallback visit — {fallback_note})' if fallback_visit else ''))
-            return True
+            return True, page
             
         except Exception as e:
             self.emit_log(f'✗ [Visit {visit_num}] Error: {e}', 'ERROR')
-            return False
+            return False, page
     
     async def execute_single_profile(self, profile_num, url_list, platforms, visit_type,
                                      search_keyword, target_domain, search_engine, referral_sources,
@@ -9771,6 +10066,9 @@ class AutomationWorker(QObject):
             # below stores the failure so the slot loop can tell a
             # user-closed browser (TargetClosedError) from a real failure.
             self._last_profile_error_by_slot[profile_num] = None
+            # Consent H3: reset the per-slot proxy-failure flag — a stale
+            # True from an earlier profile would mislabel this one.
+            self._visit_proxy_failed_by_slot[profile_num] = False
             # Rotate through selected engines; default to Chromium when
             # none selected. Computed up front so the High CPC branch
             # below uses the same rotated engine as normal mode.
@@ -9889,8 +10187,9 @@ class AutomationWorker(QObject):
                     visit_min_time, visit_max_time = min_time_spend, max_time_spend
                 else:
                     visit_min_time, visit_max_time = stay_time, stay_time
-                # Execute the profile visit
-                result = await self.execute_single_visit(
+                # Execute the profile visit (returns the effective page:
+                # on a search visit that is the search-result page, F10).
+                result, page = await self.execute_single_visit(
                     page, profile_num, target_url, visit_type,
                     search_keyword, target_domain, search_engine, referral_sources,
                     visit_min_time, visit_max_time, enable_consent,
@@ -9901,6 +10200,15 @@ class AutomationWorker(QObject):
                     random_click_ratio=random_click_ratio,
                     custom_random_targets=custom_random_targets,
                 )
+
+                # Consent H3: a proxy that died mid-visit sets the
+                # per-slot flag; the visit itself only returns False (its
+                # own except swallows the raise), so re-raise here and let
+                # the slot rotate to the next proxy instead of retrying
+                # this dead one with a fresh profile.
+                if self._visit_proxy_failed_by_slot.get(profile_num, False):
+                    self._visit_proxy_failed_by_slot[profile_num] = False
+                    raise RuntimeError('Proxy failure during visit — moving to next proxy')
                 
                 # Close page
                 try:
@@ -9908,19 +10216,47 @@ class AutomationWorker(QObject):
                 except (PlaywrightError, PlaywrightTimeoutError) as page_close_error:
                     self.emit_log(f'Profile page close failed: {page_close_error}', 'DEBUG')
                 
-                self.emit_log(f'✓ Profile {profile_num} completed')
+                # F9: only a visit that actually succeeded counts as completed.
+                if result:
+                    self.emit_log(f'✓ Profile {profile_num} completed')
+                else:
+                    self.emit_log(f'✗ Profile {profile_num} failed', 'WARNING')
                 return result
                 
             finally:
-                # Always close context and remove from active tracking
+                # B13/B10/B1: close FIRST, and guard the close like the
+                # RPA path — removing the context from the tracking lists
+                # before the close returns leaves a failed close untracked
+                # (leaked window), and a bare close raising here would
+                # mask the profile's real result. Only once the close has
+                # returned (or failed definitively) do the lists drop it
+                # and the temp profile dir get deleted (it leaked forever:
+                # run-end cleaners only see contexts still on the lists).
                 if page is not None:
                     try:
                         self.active_pages.remove(page)
                     except ValueError:
                         pass
+                context_close_ok = False
+                try:
+                    await context.close()
+                    context_close_ok = True
+                except (PlaywrightError, PlaywrightTimeoutError) as context_close_error:
+                    self.emit_log(f'[Browser {profile_num}] Context close failed (may already be closed): {context_close_error}', 'DEBUG')
+                try:
+                    self.active_browsers.remove(context)
+                except ValueError:
+                    pass
+                try:
+                    self.active_contexts.remove(context)
+                except ValueError:
+                    pass
                 self.browser_manager.remove_context(context)  # Round 20 (S5)
                 self._slot_contexts.pop(profile_num, None)  # Round 20 (S2)
-                await context.close()
+                if context_close_ok:
+                    temp_profile_dir = getattr(context, '_temp_profile_dir', None)
+                    if temp_profile_dir:
+                        shutil.rmtree(temp_profile_dir, ignore_errors=True)
                 
         except Exception as e:
             self.emit_log(f'Profile {profile_num} error: {e}', 'ERROR')
@@ -10206,7 +10542,10 @@ class AutomationWorker(QObject):
                 self.emit_log(f'[Browser {browser_index}] ❌ Exception: {e}', 'ERROR')
                 consecutive_failures += 1
 
-                is_proxy_err = 'proxy' in str(e).lower() or 'net::ERR' in str(e)
+                # F15: classify with the shared helper, not string
+                # matching — a non-proxy error merely mentioning "proxy"
+                # used to rotate the proxy and hide a real failure.
+                is_proxy_err = self._is_proxy_error(e)
                 if is_proxy_err:
                     self.emit_log(
                         f'[Browser {browser_index}] ⚠ Proxy failure — moving to next proxy',
@@ -10357,8 +10696,10 @@ class AutomationWorker(QObject):
                 self.emit_log('✗ Cannot start RPA mode: platforms list is empty — select at least one platform', 'ERROR')
                 return
             
-            # Create consent manager if enabled
-            consent_manager = ConsentManager(self.log_manager) if enable_consent else None
+            # Create consent manager if enabled — M5: one shared
+            # instance per worker run, not a fresh one per page/visit
+            # (a fresh manager resets handled_popups every time).
+            consent_manager = self._get_shared_consent_manager() if enable_consent else None
             if consent_manager:
                 self.emit_log('✓ Consent popup handler enabled')
             
@@ -10610,7 +10951,11 @@ class AutomationWorker(QObject):
                         consecutive_failures += 1
 
                         # Decide retry strategy
-                        is_proxy_err = 'proxy' in str(e).lower() or 'net::ERR' in str(e)
+                        # F15: classify with the shared helper, not string
+                        # matching — a non-proxy error merely mentioning
+                        # "proxy" used to rotate the proxy and hide a real
+                        # failure.
+                        is_proxy_err = self._is_proxy_error(e)
                         if is_proxy_err:
                             self.emit_log(f'[Browser {concurrent_num}] ⚠ Proxy failure — moving to next proxy', 'WARNING')
                             retry_proxy = None
@@ -10632,12 +10977,32 @@ class AutomationWorker(QObject):
                             active_browser_count -= 1
                             self.emit_log(f'🔴 [Browser {concurrent_num}] Browser closed | Active: {active_browser_count}/{num_concurrent}')
                         if context:
-                            self.browser_manager.remove_context(context)  # Round 20 (S5)
-                            self._slot_contexts.pop(concurrent_num, None)  # Round 20 (S2)
+                            # B13/B1: close FIRST, then untrack, then delete
+                            # the temp profile dir — removing the context
+                            # from the lists before the close returns leaves
+                            # a failed close untracked (leaked window), and
+                            # the temp dir leaked forever (run-end cleaners
+                            # only see contexts still on the lists).
+                            context_close_ok = False
                             try:
                                 await context.close()
+                                context_close_ok = True
                             except (PlaywrightError, PlaywrightTimeoutError) as context_close_error:
                                 self.emit_log(f'[Browser {concurrent_num}] Context close failed (may already be closed): {context_close_error}', 'DEBUG')
+                            try:
+                                self.active_browsers.remove(context)
+                            except ValueError:
+                                pass
+                            try:
+                                self.active_contexts.remove(context)
+                            except ValueError:
+                                pass
+                            self.browser_manager.remove_context(context)  # Round 20 (S5)
+                            self._slot_contexts.pop(concurrent_num, None)  # Round 20 (S2)
+                            if context_close_ok:
+                                temp_profile_dir = getattr(context, '_temp_profile_dir', None)
+                                if temp_profile_dir:
+                                    shutil.rmtree(temp_profile_dir, ignore_errors=True)
                         
                         # Decide whether to restart immediately
                         should_restart = self.running
@@ -10741,6 +11106,20 @@ class AutomationWorker(QObject):
                 self.emit_log('✗ Cannot start automation: selected_browser_engines is empty — select at least one browser engine', 'ERROR')
                 return
 
+            # F16: a hand-edited config with min > max crashes every
+            # profile (random.randint raises) and the slot blames the
+            # proxy. Apply the GUI's own validate_time_range rule once,
+            # up front — max is raised to min — and write it back to the
+            # config, because the slots re-read the config themselves.
+            if min_time_spend > max_time_spend:
+                self.emit_log(
+                    f'⚠ min_time_spend ({min_time_spend}s) > max_time_spend ({max_time_spend}s) — '
+                    f'setting max_time_spend to {min_time_spend}s (same rule as the GUI time-range check)',
+                    'WARNING',
+                )
+                max_time_spend = min_time_spend
+                self.config['max_time_spend'] = max_time_spend
+
             self.emit_log(f'Configuration: {len(url_list)} URLs, {num_concurrent} concurrent browsers')
             platforms_str = ', '.join(platforms)
             self.emit_log(f'Platform(s) selected: {platforms_str}')
@@ -10797,7 +11176,10 @@ class AutomationWorker(QObject):
                 self.emit_log('Stop requested during proxy pre-flight — aborting before any browser opens', 'WARNING')
                 return
 
-            consent_manager = ConsentManager(self.log_manager) if enable_consent else None
+            # M5: one shared ConsentManager per worker run, not a fresh
+            # one per page/visit (a fresh manager resets handled_popups
+            # every time).
+            consent_manager = self._get_shared_consent_manager() if enable_consent else None
 
             # Reset active_tasks so stale references from any prior run don't affect stop()
             self.active_tasks = []
