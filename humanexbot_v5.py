@@ -40,7 +40,8 @@ try:
         QSplitter,
         QMessageBox, QFileDialog, QScrollArea, QListWidgetItem, QFormLayout,
         QAbstractItemView, QRadioButton, QButtonGroup, QGridLayout, QStackedWidget,
-        QStackedLayout, QFrame, QSlider, QSizePolicy, QDialog
+        QStackedLayout, QFrame, QSlider, QSizePolicy, QDialog,
+        QTableWidget, QTableWidgetItem, QHeaderView
     )
     from PySide6.QtCore import Qt, QThread, Signal, Slot, QObject, QTimer
     from PySide6.QtGui import QFont, QColor, QPalette, QPixmap, QIcon
@@ -113,6 +114,8 @@ from app_runtime import (
 )
 from dependency_manager import BrowserComponentsPanel, SystemRequirementsPanel
 from platform_behavior import device_window_size, get_device_profile, platform_for_user_agent
+# Orbita W5: task queue / history / pause control (Qt-free, stdlib-only).
+from task_manager import PauseController, TaskQueue, TaskRecord
 
 
 class _BrowserSetupWorker(QObject):
@@ -6694,7 +6697,7 @@ class AutomationWorker(QObject):
         'signin', 'sign-in', 'register', 'purchase', 'buy now', 'order',
     )
     
-    def __init__(self, config: Dict[str, Any], log_manager: LogManager, lifecycle=None):
+    def __init__(self, config: Dict[str, Any], log_manager: LogManager, lifecycle=None, task_queue=None, pause_controller=None):
         super().__init__()
         self.config = config
         self.log_manager = log_manager
@@ -6703,6 +6706,15 @@ class AutomationWorker(QObject):
         # Centralized lifecycle manager (stability §1/§2); defaults to
         # the process-wide singleton. AppGUI passes its own reference.
         self.lifecycle = lifecycle if lifecycle is not None else APP_LIFECYCLE
+        # Orbita W5: the task queue and pause gate are owned by the GUI
+        # and shared with the worker, so the Dashboard / task table and
+        # the run see the same records. Standalone use (tests) gets
+        # fresh instances.
+        self.task_queue = task_queue if task_queue is not None else TaskQueue()
+        self.pause_controller = pause_controller if pause_controller is not None else PauseController()
+        # Id of the TaskRecord for this run (None until run_automation
+        # registers it); the GUI reads it to show live task state.
+        self.current_task_id = None
         self.browser_manager = BrowserManager(log_manager, self.lifecycle)
         # Per-slot in-flight launch guard (stability §2): slot numbers
         # with a context launch currently in progress. A retry racing
@@ -6898,6 +6910,15 @@ class AutomationWorker(QObject):
                 total = 0
         try:
             self.progress_signal.emit(int(done), total)
+        except Exception:
+            pass
+        # Orbita W5: the same progress drives the current task record
+        # (Dashboard + task table) — best-effort, never breaks the run.
+        try:
+            task_id = getattr(self, 'current_task_id', None)
+            queue = getattr(self, 'task_queue', None)
+            if task_id and queue is not None:
+                queue.update_progress(task_id, int(done), total)
         except Exception:
             pass
 
@@ -7684,6 +7705,10 @@ class AutomationWorker(QObject):
         # wait loop (no new thread/timer) — logs only, never respawns.
         last_audit = time.monotonic()
         while tasks and self.running:
+            # Orbita W5: pause gates NEW launches only — in-flight
+            # slots finish their current profile, replacements wait
+            # here until Resume (Stop exits immediately via running).
+            await self._wait_if_paused()
             done, _pending = await asyncio.wait(
                 set(tasks), return_when=asyncio.FIRST_COMPLETED, timeout=30
             )
@@ -8611,6 +8636,14 @@ class AutomationWorker(QObject):
         # unconditionally setting running=True.
         self._stop_requested = True
         self.running = False
+        # Orbita W5: a paused run must never stay paused — the pool's
+        # pause gate is released so the run can exit promptly, and the
+        # next run (which shares the GUI's controller) never inherits
+        # a stale pause.
+        try:
+            self.pause_controller.request_resume()
+        except Exception:
+            pass
         # D1 (spec §6): the slots are stopping now — record it at once
         # (lock-guarded: the pool writes the same dict from the worker
         # loop thread), so the slot counts stay accurate during Stop.
@@ -8671,7 +8704,121 @@ class AutomationWorker(QObject):
                 pass
         
         self.emit_log('✓ Stop signal sent - browsers will close immediately')
-    
+
+    # -- Orbita W5: pause / resume / task ledger -----------------------
+    # Pause is cooperative and safe: it only gates the LAUNCH of new
+    # slots/profiles (the slot-pool wait loop). Browsers already open
+    # finish their current visit; nothing is killed mid-visit and no
+    # new browser opens while paused. Stop always wins over pause.
+    @property
+    def is_paused(self) -> bool:
+        controller = getattr(self, 'pause_controller', None)
+        return bool(controller is not None and controller.is_paused)
+
+    def request_pause(self) -> bool:
+        """Pause new launches. Returns False when nothing was paused."""
+        paused = False
+        queue = getattr(self, 'task_queue', None)
+        task_id = getattr(self, 'current_task_id', None)
+        if queue is not None and task_id:
+            ok, _reason = queue.pause_task(task_id)
+            paused = bool(ok)
+        controller = getattr(self, 'pause_controller', None)
+        if controller is not None and controller.request_pause():
+            paused = True
+        if paused:
+            self.emit_log(
+                '⏸ Paused — open browsers finish their current visit; '
+                'no new browsers will launch until Resume.',
+                'WARNING',
+            )
+        return paused
+
+    def request_resume(self) -> bool:
+        """Resume new launches after a pause. False when not paused."""
+        resumed = False
+        queue = getattr(self, 'task_queue', None)
+        task_id = getattr(self, 'current_task_id', None)
+        if queue is not None and task_id:
+            ok, _reason = queue.resume_task(task_id)
+            resumed = bool(ok)
+        controller = getattr(self, 'pause_controller', None)
+        if controller is not None and controller.request_resume():
+            resumed = True
+        if resumed:
+            self.emit_log('▶ Resumed — launching new browsers again.')
+        return resumed
+
+    async def _wait_if_paused(self) -> None:
+        """Block new launches while paused; Stop exits immediately."""
+        controller = getattr(self, 'pause_controller', None)
+        if controller is None:
+            return
+        await controller.wait_if_paused(lambda: not self.running)
+
+    def _register_run_task(self) -> Optional[str]:
+        """Register this run as one TaskRecord in the shared queue.
+
+        A task queued earlier with the same website/keywords/visit
+        type (e.g. a retried failed task) is (re)started instead of
+        creating a duplicate record — the queue's duplicate guard
+        would otherwise reject the run's own record.
+        """
+        queue = getattr(self, 'task_queue', None)
+        if queue is None:
+            return None
+        cfg = self.config or {}
+        urls = cfg.get('url_list') or []
+        if urls:
+            website = str(urls[0])
+        elif cfg.get('target_domain'):
+            website = str(cfg['target_domain'])
+        elif cfg.get('high_cpc_url'):
+            website = str(cfg['high_cpc_url'])
+        elif cfg.get('rpa_mode'):
+            website = 'RPA script'
+        else:
+            website = ''
+        keywords = tuple((cfg.get('search_keyword') or '').split())
+        try:
+            browsers = int(cfg.get('number_of_browsers', cfg.get('concurrent', 1)) or 1)
+        except (TypeError, ValueError):
+            browsers = 1
+        record = TaskRecord(
+            website=website,
+            keywords=keywords,
+            visit_type=str(cfg.get('visit_type', 'direct')),
+            browser_count=max(1, browsers),
+        )
+        for candidate in queue.queued_tasks():
+            if candidate.key == record.key:
+                started = queue.start_task(candidate.id)
+                if started is not None:
+                    self.current_task_id = started.id
+                    return started.id
+        ok, result = queue.enqueue(record)
+        if not ok:
+            self.emit_log(f'Task queue: {result}', 'WARNING')
+            return None
+        started = queue.start_task(record.id)
+        if started is None:
+            return None
+        self.current_task_id = started.id
+        return started.id
+
+    def _finish_run_task(self, outcome: str, message: str = '') -> None:
+        """Close this run's TaskRecord with its outcome."""
+        queue = getattr(self, 'task_queue', None)
+        task_id = getattr(self, 'current_task_id', None)
+        if queue is None or not task_id:
+            return
+        if outcome == 'clean':
+            queue.mark_completed(task_id)
+        elif outcome == 'stopped':
+            queue.mark_stopped(task_id)
+        else:
+            queue.mark_failed(task_id, message or 'Automation error')
+
     @staticmethod
     def generate_utm_url(base_url: str, source: str, medium: str, campaign: str, term: str = '', content: str = '') -> str:
         """Generate a URL with UTM parameters.
@@ -12164,6 +12311,13 @@ class AutomationWorker(QObject):
                 self.emit_log('Lifecycle did not confirm this run as started — aborting before any browser opens', 'WARNING')
                 self.running = False
                 return
+            # Orbita W5: this run is one task in the shared queue
+            # (Dashboard / task table / history). Registration is
+            # best-effort — a queue problem must never block the run.
+            try:
+                self._register_run_task()
+            except Exception:
+                self.current_task_id = None
             self.emit_log('Starting automation...')
 
             # Close any browsers orphaned by a previous run (crash or a
@@ -12216,6 +12370,12 @@ class AutomationWorker(QObject):
                 _outcome, _message = 'stopped', 'Stopped by user.'
             else:
                 _outcome, _message = 'clean', ''
+            # Orbita W5: close this run's task record with its outcome
+            # (completed / stopped / failed + error) for the history.
+            try:
+                self._finish_run_task(_outcome, _message)
+            except Exception:
+                pass
             self.running = False
             self.finished_signal.emit(_outcome, _message)
     
@@ -13762,6 +13922,17 @@ class AppGUI(QMainWindow):
         # automation slot, the single worker pool and the browser-launch
         # guard all consult this one object.
         self.lifecycle = APP_LIFECYCLE
+        # Orbita W5: the GUI owns the task queue + pause gate and hands
+        # them to each worker at Start, so the Dashboard / task table
+        # and the run share the same records. _last_run_config is the
+        # config of the most recent run (in memory only, never
+        # persisted) so a failed task can be retried with it.
+        self.task_queue = TaskQueue()
+        self.pause_controller = PauseController()
+        self._last_run_config = None
+        self._last_task_id = None
+        self._pending_retry_config = None
+        self._current_task_id = None
         # Sweep B5/B14: run-generation counter — the stop watchdog only
         # acts on the run it was armed for, and automation_finished()
         # bumps it so a stale timer can never overwrite "● Ready".
@@ -14555,7 +14726,8 @@ class AppGUI(QMainWindow):
             ('🧩 RPA Script Creator', 3),
             ('🎮 Control', 4),
             ('📋 Logs', 5),
-            ('⬇️ Downloads', 6)
+            ('⬇️ Downloads', 6),
+            ('📊 Dashboard', 7)
         ]
         
         section_labels = {0: 'SETUP', 4: 'RUN', 6: 'SYSTEM'}
@@ -14620,6 +14792,13 @@ class AppGUI(QMainWindow):
     def switch_content(self, index: int):
         """Switch between different content sections."""
         self.stacked_widget.setCurrentIndex(index)
+        # Orbita W5: the Dashboard shows live state, so refresh it
+        # every time it is opened (counters change between visits).
+        if index == 7:
+            try:
+                self._refresh_dashboard()
+            except Exception:
+                pass
     
     def create_content_panel(self) -> QWidget:
         """Create content panel with stacked widget."""
@@ -14638,6 +14817,7 @@ class AppGUI(QMainWindow):
         self.stacked_widget.addWidget(self.create_control_tab())
         self.stacked_widget.addWidget(self.create_logs_tab())
         self.stacked_widget.addWidget(self.create_downloads_tab())
+        self.stacked_widget.addWidget(self.create_dashboard_tab())
         
         # The content fills the available width (Round 12): the old
         # ~1200px cap + centring stretches left up to ~1600px of dead
@@ -14653,6 +14833,149 @@ class AppGUI(QMainWindow):
 
         return panel
     
+    def create_dashboard_tab(self) -> QWidget:
+        """Create the Dashboard tab (Orbita W5).
+
+        Live overview + management sections. Every control performs a
+        real action — Refresh re-reads live state, Close orphaned
+        browsers sweeps leftover bot processes, the Go-to buttons
+        switch to the owning tab, Retry re-queues and re-runs the
+        failed task. Profile creation/editing lives with W2's profile
+        store; until it lands, the Browser section lists the live
+        browsers and the profiles found on disk.
+        """
+        scroll_area = QScrollArea()
+        scroll_area.setWidgetResizable(True)
+        scroll_area.setFrameShape(QScrollArea.NoFrame)
+        scroll_area.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+
+        widget = QWidget()
+        layout = QVBoxLayout(widget)
+        layout.setSpacing(16)
+        layout.setContentsMargins(20, 20, 20, 20)
+
+        section_title = QLabel('📊 Dashboard')
+        section_title.setFont(QFont('Segoe UI', 20, QFont.Bold))
+        section_title.setObjectName('sectionTitle')
+        layout.addWidget(section_title)
+        section_subtitle = QLabel('Live status of profiles, browsers, proxies and tasks.')
+        section_subtitle.setObjectName('sectionSubtitle')
+        section_subtitle.setWordWrap(True)
+        layout.addWidget(section_subtitle)
+
+        # -- Counters --------------------------------------------------
+        counters_group = QGroupBox('📊 Dashboard')
+        counters_layout = QGridLayout()
+        counters_layout.setSpacing(8)
+        self._dash_labels = {}
+        _dash_items = [
+            ('total_profiles', 'Total profiles:'),
+            ('active_browsers', 'Active browsers:'),
+            ('configured_browsers', 'Configured browsers:'),
+            ('running_tasks', 'Running tasks:'),
+            ('completed_tasks', 'Completed tasks:'),
+            ('failed_tasks', 'Failed tasks:'),
+            ('proxy_status', 'Proxy status:'),
+            ('browser_engine_status', 'Browser engine:'),
+        ]
+        for row, (key, caption) in enumerate(_dash_items):
+            counters_layout.addWidget(QLabel(caption), row, 0)
+            value_label = QLabel('—')
+            value_label.setObjectName('hintLabel')
+            counters_layout.addWidget(value_label, row, 1)
+            self._dash_labels[key] = value_label
+        counters_layout.setColumnStretch(1, 1)
+        counters_group.setLayout(counters_layout)
+        layout.addWidget(counters_group)
+
+        # -- Browser management ----------------------------------------
+        browser_group = QGroupBox('🌐 Browser Management')
+        browser_layout = QVBoxLayout()
+        browser_layout.setSpacing(12)
+        self._dash_browser_list = QListWidget()
+        self._dash_browser_list.setMinimumHeight(90)
+        browser_layout.addWidget(self._dash_browser_list)
+        browser_btn_layout = QHBoxLayout()
+        refresh_browsers_btn = QPushButton('🔄 Refresh')
+        refresh_browsers_btn.setToolTip('Re-read the live browser list.')
+        refresh_browsers_btn.clicked.connect(self._refresh_browser_list)
+        browser_btn_layout.addWidget(refresh_browsers_btn)
+        close_orphans_btn = QPushButton('🧹 Close orphaned browsers')
+        close_orphans_btn.setToolTip('Close leftover bot browser processes from a previous run.')
+        close_orphans_btn.clicked.connect(self._close_orphaned_browsers)
+        browser_btn_layout.addWidget(close_orphans_btn)
+        goto_downloads_btn = QPushButton('⬇️ Go to Downloads')
+        goto_downloads_btn.setToolTip('Open the Downloads tab to install browser components.')
+        goto_downloads_btn.clicked.connect(lambda: self.switch_content(6))
+        browser_btn_layout.addWidget(goto_downloads_btn)
+        browser_btn_layout.addStretch()
+        browser_layout.addLayout(browser_btn_layout)
+        browser_group.setLayout(browser_layout)
+        layout.addWidget(browser_group)
+
+        # -- Proxy management (summary; full manager is the Proxy tab) -
+        proxy_group = QGroupBox('🌐 Proxy Management')
+        proxy_layout = QVBoxLayout()
+        proxy_layout.setSpacing(12)
+        self._dash_proxy_summary = QLabel('—')
+        self._dash_proxy_summary.setObjectName('hintLabel')
+        self._dash_proxy_summary.setWordWrap(True)
+        proxy_layout.addWidget(self._dash_proxy_summary)
+        proxy_btn_layout = QHBoxLayout()
+        refresh_proxy_btn = QPushButton('🔄 Refresh proxy counts')
+        refresh_proxy_btn.setToolTip('Re-analyse the Proxy List and update the counts.')
+        refresh_proxy_btn.clicked.connect(self.update_proxy_count)
+        proxy_btn_layout.addWidget(refresh_proxy_btn)
+        goto_proxy_btn = QPushButton('🌐 Go to Proxy Settings')
+        goto_proxy_btn.setToolTip('Open the Proxy Settings tab to edit proxies.')
+        goto_proxy_btn.clicked.connect(lambda: self.switch_content(2))
+        proxy_btn_layout.addWidget(goto_proxy_btn)
+        proxy_btn_layout.addStretch()
+        proxy_layout.addLayout(proxy_btn_layout)
+        proxy_group.setLayout(proxy_layout)
+        layout.addWidget(proxy_group)
+
+        # -- Task management -------------------------------------------
+        task_group = QGroupBox('📋 Task Management')
+        task_layout = QVBoxLayout()
+        task_layout.setSpacing(12)
+        self.task_table = QTableWidget(0, 7)
+        self.task_table.setHorizontalHeaderLabels([
+            'Task', 'Website', 'Status', 'Progress',
+            'Browser', 'Target', 'Error',
+        ])
+        self.task_table.horizontalHeader().setSectionResizeMode(QHeaderView.Stretch)
+        self.task_table.setSelectionBehavior(QAbstractItemView.SelectRows)
+        self.task_table.setSelectionMode(QAbstractItemView.SingleSelection)
+        self.task_table.itemSelectionChanged.connect(self._on_task_selected)
+        self.task_table.setMinimumHeight(140)
+        task_layout.addWidget(self.task_table)
+        task_btn_layout = QHBoxLayout()
+        retry_failed_btn = QPushButton('🔄 Retry failed task')
+        retry_failed_btn.setToolTip('Re-queue the selected failed task and run it again with its original settings.')
+        retry_failed_btn.clicked.connect(self.retry_failed_tasks)
+        task_btn_layout.addWidget(retry_failed_btn)
+        refresh_tasks_btn = QPushButton('🔄 Refresh tasks')
+        refresh_tasks_btn.setToolTip('Re-read the task queue and history.')
+        refresh_tasks_btn.clicked.connect(self._refresh_task_table)
+        task_btn_layout.addWidget(refresh_tasks_btn)
+        task_btn_layout.addStretch()
+        task_layout.addLayout(task_btn_layout)
+        task_log_title = QLabel('Selected task log:')
+        task_log_title.setObjectName('panelLabel')
+        task_layout.addWidget(task_log_title)
+        self._dash_task_log = QTextEdit()
+        self._dash_task_log.setReadOnly(True)
+        self._dash_task_log.setMinimumHeight(110)
+        self._dash_task_log.setPlaceholderText('Select a task above to see its log.')
+        task_layout.addWidget(self._dash_task_log)
+        task_group.setLayout(task_layout)
+        layout.addWidget(task_group)
+
+        layout.addStretch(1)
+        scroll_area.setWidget(widget)
+        return scroll_area
+
     def create_website_tab(self) -> QWidget:
         """Create website configuration tab."""
         # Create scroll area wrapper
@@ -16415,6 +16738,66 @@ class AppGUI(QMainWindow):
         control_group.setLayout(control_layout)
         layout.addWidget(control_group)
         
+        # Task Management Group (Orbita W5): the current run as a
+        # task — website, keywords, browser count, live progress,
+        # current browser/target and its own log, with real
+        # Pause / Resume / Retry controls. Start / Stop stay in the
+        # Control Panel above; the full queue + history live on the
+        # Dashboard tab.
+        task_group = QGroupBox('📋 Task Management')
+        task_layout = QVBoxLayout()
+        task_layout.setSpacing(8)
+        self._task_current_labels = {}
+        for _key, _caption in [
+            ('website', 'Selected website:'),
+            ('keywords', 'Search keywords:'),
+            ('browsers', 'Browser count:'),
+            ('progress', 'Task progress:'),
+            ('browser', 'Current browser:'),
+            ('target', 'Current target:'),
+        ]:
+            _row = QHBoxLayout()
+            _row.addWidget(QLabel(_caption))
+            _value = QLabel('—')
+            _value.setObjectName('hintLabel')
+            _value.setWordWrap(True)
+            _row.addWidget(_value, 1)
+            task_layout.addLayout(_row)
+            self._task_current_labels[_key] = _value
+        task_btn_layout = QHBoxLayout()
+        self.pause_btn = QPushButton('⏸ Pause')
+        self.pause_btn.setToolTip('Pause launching new browsers — open browsers finish their current visit.')
+        self.pause_btn.clicked.connect(self.pause_automation)
+        self.pause_btn.setEnabled(False)
+        self.pause_btn.setFont(QFont('Segoe UI', 12, QFont.Bold))
+        self.pause_btn.setMinimumHeight(44)
+        task_btn_layout.addWidget(self.pause_btn)
+        self.resume_btn = QPushButton('▶️ Resume')
+        self.resume_btn.setToolTip('Resume launching new browsers after a pause.')
+        self.resume_btn.clicked.connect(self.resume_automation)
+        self.resume_btn.setEnabled(False)
+        self.resume_btn.setFont(QFont('Segoe UI', 12, QFont.Bold))
+        self.resume_btn.setMinimumHeight(44)
+        task_btn_layout.addWidget(self.resume_btn)
+        self.retry_task_btn = QPushButton('🔄 Retry failed task')
+        self.retry_task_btn.setToolTip('Re-queue the failed task and run it again with its original settings.')
+        self.retry_task_btn.clicked.connect(self.retry_failed_tasks)
+        self.retry_task_btn.setFont(QFont('Segoe UI', 12, QFont.Bold))
+        self.retry_task_btn.setMinimumHeight(44)
+        task_btn_layout.addWidget(self.retry_task_btn)
+        task_layout.addLayout(task_btn_layout)
+        task_log_title = QLabel('Current task log:')
+        task_log_title.setObjectName('panelLabel')
+        task_layout.addWidget(task_log_title)
+        self._task_log_view = QTextEdit()
+        self._task_log_view.setReadOnly(True)
+        self._task_log_view.setMinimumHeight(120)
+        self._task_log_view.setPlaceholderText('No run active — the current task log appears here once a run starts.')
+        task_layout.addWidget(self._task_log_view)
+        task_layout.addStretch()
+        task_group.setLayout(task_layout)
+        layout.addWidget(task_group)
+
         # Import Settings Group
         import_group = QGroupBox('📥 Import Settings')
         import_layout = QVBoxLayout()
@@ -17026,6 +17409,14 @@ class AppGUI(QMainWindow):
                     'high_cpc_stay_time': self.high_cpc_stay_time_input.value(),
                 }
             
+            # Orbita W5: retrying a failed task re-runs its exact
+            # config (validated on its first run) instead of
+            # rebuilding from the GUI fields.
+            if self._pending_retry_config is not None:
+                config = self._pending_retry_config
+                self._pending_retry_config = None
+                self.log_manager.log('Retrying failed task with its original settings.')
+
             # Lifecycle §1/§2 — claim the single automation slot. This
             # is the authoritative double-START gate, placed here (after
             # all config validation, before any thread exists) so a
@@ -17051,7 +17442,17 @@ class AppGUI(QMainWindow):
             self._run_log_start = len(getattr(self, '_log_entries', []))
             self._start_run_stats_timer()
             self.automation_thread = QThread()
-            self.automation_worker = AutomationWorker(config, self.log_manager, self.lifecycle)
+            # Orbita W5: the worker shares the GUI's task queue and
+            # pause gate, so the Dashboard / task table and the run see
+            # the same records.
+            self.automation_worker = AutomationWorker(
+                config, self.log_manager, self.lifecycle,
+                task_queue=self.task_queue,
+                pause_controller=self.pause_controller,
+            )
+            # Orbita W5: keep the last run's config (in memory only)
+            # so a failed task can be retried with it.
+            self._last_run_config = config
             
             # Configure proxy manager BEFORE starting thread
             if config['proxy_enabled']:
@@ -17303,6 +17704,294 @@ class AppGUI(QMainWindow):
             _generation = self._run_generation
             QTimer.singleShot(5000, lambda: self._on_stop_timeout(_generation))
 
+    # -- Orbita W5: pause / resume / retry / Dashboard refresh -------
+    def pause_automation(self):
+        """Pause launching new browsers (open ones finish their visit)."""
+        worker = getattr(self, 'automation_worker', None)
+        if worker is None:
+            return
+        if worker.request_pause():
+            self._set_status_pill('paused', '⏸ Paused')
+            self._update_task_buttons()
+            self._refresh_dashboard()
+
+    def resume_automation(self):
+        """Resume launching new browsers after a pause."""
+        worker = getattr(self, 'automation_worker', None)
+        if worker is None:
+            return
+        if worker.request_resume():
+            self._set_status_pill('running', '● Running…')
+            self._update_task_buttons()
+            self._refresh_dashboard()
+
+    def retry_failed_tasks(self):
+        """Retry the selected (else most recent) failed task.
+
+        The task is re-queued and, when it was the most recent run,
+        re-run immediately with its original config. While a run is
+        active the retry is refused — a second pool can never start.
+        """
+        queue = getattr(self, 'task_queue', None)
+        if queue is None:
+            return
+        target = None
+        table = getattr(self, 'task_table', None)
+        if table is not None and table.currentRow() >= 0:
+            item = table.item(table.currentRow(), 0)
+            if item is not None:
+                candidate = queue.get(item.data(Qt.UserRole))
+                if candidate is not None and candidate.status == 'failed':
+                    target = candidate
+        if target is None:
+            failed = [r for r in queue.history() if r.status == 'failed']
+            target = failed[0] if failed else None
+        if target is None:
+            QMessageBox.information(self, 'Retry failed task', 'There is no failed task to retry.')
+            return
+        if self._is_run_active():
+            QMessageBox.warning(
+                self, 'Retry failed task',
+                'A run is already active — stop it before retrying a failed task.',
+            )
+            return
+        ok, result = queue.retry_task(target.id)
+        if not ok:
+            QMessageBox.warning(self, 'Retry failed task', result)
+            return
+        if target.id == getattr(self, '_last_task_id', None) and self._last_run_config is not None:
+            self._pending_retry_config = self._last_run_config
+            self.log_manager.log(f"Retrying failed task '{target.name}' with its original settings.")
+            self.start_automation()
+        else:
+            self.log_manager.log(f"Task '{target.name}' re-queued — press Start to run it.")
+            QMessageBox.information(
+                self, 'Retry failed task',
+                f"Task '{target.name}' re-queued.\n\nPress Start to run it.",
+            )
+        self._refresh_task_table()
+
+    def _update_task_buttons(self) -> None:
+        """Enable Pause / Resume to match the live run state."""
+        pause_btn = getattr(self, 'pause_btn', None)
+        resume_btn = getattr(self, 'resume_btn', None)
+        if pause_btn is None or resume_btn is None:
+            return
+        worker = getattr(self, 'automation_worker', None)
+        running = bool(
+            worker is not None and getattr(worker, 'running', False)
+        )
+        paused = bool(
+            worker is not None and getattr(worker, 'is_paused', False)
+        )
+        pause_btn.setEnabled(running and not paused)
+        resume_btn.setEnabled(running and paused)
+
+    def _refresh_dashboard(self) -> None:
+        """Refresh every Dashboard counter / list from live state."""
+        labels = getattr(self, '_dash_labels', None)
+        if labels is None:
+            return
+        worker = getattr(self, 'automation_worker', None)
+        active = 0
+        if worker is not None:
+            try:
+                active = len(getattr(worker, 'active_browsers', []) or [])
+            except Exception:
+                active = 0
+        try:
+            configured = self.get_selected_browser_count()
+        except Exception:
+            configured = 0
+        # Total profiles: profile dirs on disk under the app-data
+        # profiles root (W2's persistent store lands here; today these
+        # are the per-run profile dirs).
+        total_profiles = 0
+        try:
+            profiles_dir = app_data_path('profiles')
+            if os.path.isdir(profiles_dir):
+                total_profiles = len([
+                    name for name in os.listdir(profiles_dir)
+                    if os.path.isdir(os.path.join(profiles_dir, name))
+                ])
+        except Exception:
+            total_profiles = 0
+        counts = self.task_queue.dashboard_counters(
+            active_browsers=active,
+            configured_browsers=configured,
+            total_profiles=total_profiles,
+        )
+        labels['total_profiles'].setText(str(counts['total_profiles']))
+        labels['active_browsers'].setText(str(counts['active_browsers']))
+        labels['configured_browsers'].setText(str(counts['configured_browsers']))
+        labels['running_tasks'].setText(str(counts['running_tasks']))
+        labels['completed_tasks'].setText(str(counts['completed_tasks']))
+        labels['failed_tasks'].setText(str(counts['failed_tasks']))
+        # Proxy status: the same analysis Start uses — no network,
+        # line numbers + reasons only, never raw lines (passwords).
+        try:
+            if self.proxy_enabled_check.isChecked():
+                stats = self._proxy_count_manager.analyze_proxy_text(
+                    self.proxy_list_input.toPlainText(),
+                    forced_format=self._current_proxy_format(),
+                )
+                labels['proxy_status'].setText(
+                    f"Enabled — {stats['valid']} valid / {stats['unique']} unique "
+                    f"/ {len(stats['invalid'])} invalid"
+                )
+            else:
+                labels['proxy_status'].setText('Disabled (direct connection)')
+        except Exception:
+            labels['proxy_status'].setText('Unknown')
+        # Browser engine status: installed components, live.
+        try:
+            installed = browser_installation_status()
+            ready = [name.title() for name, ok in installed.items() if ok]
+            missing = [name.title() for name, ok in installed.items() if not ok]
+            status = ', '.join(f'{name} ✓' for name in ready)
+            if missing:
+                status += ('; ' if status else '') + ', '.join(
+                    f'{name} ✗ missing' for name in missing)
+            labels['browser_engine_status'].setText(status or 'Unknown')
+        except Exception:
+            labels['browser_engine_status'].setText('Unknown')
+        self._refresh_browser_list()
+        self._refresh_task_table()
+        summary = getattr(self, '_dash_proxy_summary', None)
+        if summary is not None:
+            try:
+                if self.proxy_enabled_check.isChecked():
+                    stats = self._proxy_count_manager.analyze_proxy_text(
+                        self.proxy_list_input.toPlainText(),
+                        forced_format=self._current_proxy_format(),
+                    )
+                    summary.setText(
+                        f"Proxies: {stats['total']} total · {stats['valid']} valid · "
+                        f"{stats['unique']} unique · {stats['duplicates']} duplicate(s) · "
+                        f"{len(stats['invalid'])} invalid — format: {self._current_proxy_format()}"
+                    )
+                else:
+                    summary.setText('Proxy disabled — browsers connect directly.')
+            except Exception:
+                summary.setText('Proxy summary unavailable.')
+
+    def _refresh_browser_list(self) -> None:
+        """List the live browsers (slot → device → state)."""
+        browser_list = getattr(self, '_dash_browser_list', None)
+        if browser_list is None:
+            return
+        browser_list.clear()
+        worker = getattr(self, 'automation_worker', None)
+        slots = {}
+        if worker is not None:
+            try:
+                slots = dict(getattr(worker, '_slot_contexts', {}) or {})
+            except Exception:
+                slots = {}
+            states = {}
+            try:
+                with worker._slot_state_lock:
+                    states = dict(worker._slot_states)
+            except Exception:
+                states = {}
+            for slot_num in sorted(slots):
+                _context, device = slots[slot_num]
+                state = states.get(slot_num, '')
+                label = f'Browser {slot_num} — {device}'
+                if state:
+                    label += f' ({state})'
+                browser_list.addItem(label)
+        if browser_list.count() == 0:
+            browser_list.addItem(
+                'No browsers running — press Start to open browsers, '
+                'or use Close orphaned browsers to sweep leftovers.'
+            )
+
+    def _refresh_task_table(self) -> None:
+        """Rebuild the Dashboard task table from queue + history."""
+        table = getattr(self, 'task_table', None)
+        if table is None:
+            return
+        selected_id = None
+        if table.currentRow() >= 0:
+            item = table.item(table.currentRow(), 0)
+            if item is not None:
+                selected_id = item.data(Qt.UserRole)
+        records = self.task_queue.all_records()
+        table.setRowCount(len(records))
+        selected_row = -1
+        for row, record in enumerate(records):
+            summary = record.to_summary()
+            if record.progress_total:
+                progress = f"{record.progress_done}/{record.progress_total}"
+            else:
+                progress = str(record.progress_done)
+            values = [
+                summary['name'],
+                summary['website'],
+                summary['status'],
+                progress,
+                summary['current_browser'],
+                summary['current_target'],
+                (summary['error'][:80] + '…') if len(summary['error']) > 80 else summary['error'],
+            ]
+            for col, value in enumerate(values):
+                cell = QTableWidgetItem(str(value))
+                if col == 0:
+                    cell.setData(Qt.UserRole, record.id)
+                table.setItem(row, col, cell)
+            if record.id == selected_id:
+                selected_row = row
+        if selected_row >= 0:
+            table.selectRow(selected_row)
+
+    def _on_task_selected(self) -> None:
+        """Show the selected task's own log under the table."""
+        log_view = getattr(self, '_dash_task_log', None)
+        table = getattr(self, 'task_table', None)
+        if log_view is None or table is None:
+            return
+        if table.currentRow() < 0:
+            log_view.clear()
+            return
+        item = table.item(table.currentRow(), 0)
+        if item is None:
+            log_view.clear()
+            return
+        record = self.task_queue.get(item.data(Qt.UserRole))
+        if record is None:
+            log_view.clear()
+            return
+        log_view.setPlainText('\n'.join(record.log) or '(No log lines for this task yet.)')
+
+    def _close_orphaned_browsers(self) -> None:
+        """Close leftover bot browser processes from previous runs.
+
+        Same sweep Start runs before opening new browsers — bot
+        profile processes only, never the user's own Chrome.
+        """
+        try:
+            orphaned = BrowserManager.close_orphaned_browsers()
+        except Exception as exc:
+            QMessageBox.warning(self, 'Close orphaned browsers', f'Could not sweep leftover browsers: {exc}')
+            return
+        if orphaned:
+            self.log_manager.log(
+                f'✓ Closed {orphaned} leftover browser process(es) from a previous run',
+                'WARNING',
+            )
+            QMessageBox.information(
+                self, 'Close orphaned browsers',
+                f'Closed {orphaned} leftover browser process(es).',
+            )
+        else:
+            QMessageBox.information(
+                self, 'Close orphaned browsers',
+                'No leftover bot browser processes found.',
+            )
+        self._refresh_browser_list()
+        self._refresh_dashboard()
+
     def _on_stop_timeout(self, generation=None):
         """UI fallback: re-enable Start once the old run has really stopped.
 
@@ -17396,6 +18085,19 @@ class AppGUI(QMainWindow):
         # and let the next START be accepted. Idempotent: a second call
         # (direct call + finished signal) is a no-op once IDLE.
         self.lifecycle.confirm_stopped()
+        # Orbita W5: a finished run never leaves the pause gate set
+        # (the next run shares the GUI's controller), the Pause /
+        # Resume buttons go quiet, and the Dashboard shows the final
+        # task outcome.
+        try:
+            self.pause_controller.request_resume()
+        except Exception:
+            pass
+        self._update_task_buttons()
+        try:
+            self._refresh_dashboard()
+        except Exception:
+            pass
 
     def _start_run_stats_timer(self) -> None:
         """Start the 2 s live-counter refresh for the Control tab (B14)."""
@@ -17426,7 +18128,14 @@ class AppGUI(QMainWindow):
         worker = getattr(self, 'automation_worker', None)
         if worker is None:
             label.setText('No run active.')
+            self._update_task_buttons()
             return
+        # Orbita W5: remember this run's task id so a later Retry can
+        # match the failed task to the config it ran with.
+        task_id = getattr(worker, 'current_task_id', None)
+        if task_id:
+            self._current_task_id = task_id
+            self._last_task_id = task_id
         browsers = len(getattr(worker, 'active_browsers', []) or [])
         entries = getattr(self, '_log_entries', [])[getattr(self, '_run_log_start', 0):]
         completed = sum(1 for _level, html_text in entries
@@ -17435,6 +18144,41 @@ class AppGUI(QMainWindow):
         label.setText(
             f'Browsers running: {browsers}  •  '
             f'Profiles completed: {completed}  •  Errors: {errors}')
+        # Orbita W5: the same 2 s tick refreshes the Dashboard
+        # counters, the task table, the current-task panel and the
+        # Pause / Resume buttons — all reads, no new threads.
+        self._update_task_buttons()
+        try:
+            self._refresh_dashboard()
+        except Exception:
+            pass
+        current_labels = getattr(self, '_task_current_labels', None)
+        if current_labels is not None:
+            record = self.task_queue.get(task_id) if task_id else None
+            if record is not None:
+                summary = record.to_summary()
+                current_labels['website'].setText(summary['website'] or '—')
+                current_labels['keywords'].setText(
+                    ', '.join(summary['keywords']) or '—')
+                current_labels['browsers'].setText(str(summary['browser_count']))
+                if summary['progress_total']:
+                    progress = f"{summary['progress_done']}/{summary['progress_total']} profiles"
+                else:
+                    progress = f"{summary['progress_done']} profiles completed"
+                if record.status == 'paused':
+                    progress += ' (paused)'
+                current_labels['progress'].setText(progress)
+                current_labels['browser'].setText(summary['current_browser'] or '—')
+                current_labels['target'].setText(summary['current_target'] or '—')
+        log_view = getattr(self, '_task_log_view', None)
+        if log_view is not None and task_id:
+            record = self.task_queue.get(task_id)
+            if record is not None:
+                text = '\n'.join(record.log)
+                if log_view.toPlainText() != text:
+                    log_view.setPlainText(text)
+                    scrollbar = log_view.verticalScrollBar()
+                    scrollbar.setValue(scrollbar.maximum())
 
     def append_log(self, log_entry: str):
         """Append log to display with color coding."""
@@ -17466,6 +18210,16 @@ class AppGUI(QMainWindow):
             f'<span style="color: {level_colors[level]};">'
             f'{escaped_entry}</span>'
         )
+        # Orbita W5: the same line goes to the current task's own log
+        # (Dashboard task log + Control-tab task log view), so a task's
+        # execution history survives after the run ends.
+        try:
+            worker = getattr(self, 'automation_worker', None)
+            task_id = getattr(worker, 'current_task_id', None) if worker is not None else None
+            if task_id:
+                self.task_queue.append_log(task_id, log_entry)
+        except Exception:
+            pass
         # Keep the entry for the Logs-tab level filter (D7): a filter
         # toggle re-renders from this list instead of re-reading the UI.
         entries = getattr(self, '_log_entries', None)

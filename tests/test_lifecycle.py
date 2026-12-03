@@ -472,7 +472,11 @@ def test_wiring_present():
         ("start_automation claims the slot",
          "self.lifecycle.request_start()" in MAIN_SRC),
         ("start_automation passes lifecycle to the worker",
-         "AutomationWorker(config, self.log_manager, self.lifecycle)" in MAIN_SRC),
+         "AutomationWorker( config, self.log_manager, self.lifecycle,"
+         in " ".join(MAIN_SRC.split())),
+        ("start_automation shares the task queue + pause gate (W5)",
+         "task_queue=self.task_queue" in MAIN_SRC
+         and "pause_controller=self.pause_controller" in MAIN_SRC),
         ("worker confirms the run before launching",
          "self.lifecycle.confirm_started()" in MAIN_SRC),
         ("stop_automation moves to STOPPING",
