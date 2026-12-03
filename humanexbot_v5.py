@@ -38,7 +38,7 @@ try:
         QAbstractItemView, QRadioButton, QButtonGroup, QGridLayout, QStackedWidget,
         QStackedLayout, QFrame, QSlider, QSizePolicy, QDialog
     )
-    from PySide6.QtCore import Qt, QThread, Signal, Slot, QObject
+    from PySide6.QtCore import Qt, QThread, Signal, Slot, QObject, QTimer
     from PySide6.QtGui import QFont, QColor, QPalette, QPixmap, QIcon
     from shiboken6 import isValid
 except ImportError as exc:
@@ -10775,6 +10775,30 @@ class AppGUI(QMainWindow):
     @Slot(bool, str)
     def handle_browser_setup(self, success: bool, message: str) -> None:
         """Update the GUI when the background browser check completes."""
+        # Full sweep B2/B3: ignore a stale result from a check that was
+        # superseded by a Retry after the watchdog fired — it must not
+        # clear the new check's thread refs or stop its watchdog.
+        sender_worker = self.sender()
+        current_worker = getattr(self, '_browser_worker', None)
+        if (
+            sender_worker is not None
+            and current_worker is not None
+            and sender_worker is not current_worker
+        ):
+            return
+        # Full sweep B2: the worker/thread are deleteLater'd on
+        # finished — clear our references here (same pattern as the
+        # activation dialog) so Retry never touches a deleted QThread.
+        # Also stops the B3 watchdog: a finished check needs no timeout.
+        watchdog = getattr(self, '_browser_setup_watchdog', None)
+        if watchdog is not None:
+            try:
+                watchdog.stop()
+            except RuntimeError:
+                pass
+        self._browser_setup_timed_out = False
+        self._browser_thread = None
+        self._browser_worker = None
         panel = getattr(self, 'downloads_panel', None)
         if panel is not None:
             panel.refresh()
@@ -10799,9 +10823,32 @@ class AppGUI(QMainWindow):
     def retry_browser_setup(self) -> None:
         """Re-run browser provisioning without restarting the app."""
         existing_thread = getattr(self, '_browser_thread', None)
-        if existing_thread is not None and existing_thread.isRunning():
-            self.statusBar().showMessage('Browser setup is already running…', 5000)
-            return
+        if existing_thread is not None:
+            try:
+                running = isValid(existing_thread) and existing_thread.isRunning()
+            except RuntimeError:
+                # Full sweep B2: a deleted C++ object raises here —
+                # treat it as gone, never as running.
+                running = False
+            if running:
+                if getattr(self, '_browser_setup_timed_out', False):
+                    # Full sweep B3: the watchdog already fired, so this
+                    # thread is hung (Playwright spawn has no timeout).
+                    # Terminate it so a fresh check can run — the worker
+                    # only probes local executables and holds no locks.
+                    try:
+                        existing_thread.terminate()
+                        existing_thread.wait(2000)
+                    except RuntimeError:
+                        pass
+                    self._browser_thread = None
+                    self._browser_worker = None
+                else:
+                    self.statusBar().showMessage('Browser setup is already running…', 5000)
+                    return
+            else:
+                self._browser_thread = None
+                self._browser_worker = None
         self.retry_browser_setup_btn.setVisible(False)
         self.start_btn.setEnabled(False)
         self.start_btn.setToolTip(
@@ -10821,6 +10868,54 @@ class AppGUI(QMainWindow):
         self._browser_thread = browser_thread
         self._browser_worker = browser_worker
         browser_thread.start()
+        self._start_browser_setup_watchdog()
+
+    _BROWSER_SETUP_TIMEOUT_MS = 60000
+
+    def _start_browser_setup_watchdog(self) -> None:
+        """Arm a one-shot timer that rescues a hung browser check (B3).
+
+        The Playwright driver spawn inside browser_installation_status
+        has no timeout, so a hung worker never emits finished and the
+        user would otherwise sit forever with Start disabled and no
+        Retry button. The timer is stopped by handle_browser_setup
+        when the check reports normally.
+        """
+        old = getattr(self, '_browser_setup_watchdog', None)
+        if old is not None:
+            try:
+                old.stop()
+            except RuntimeError:
+                pass
+        self._browser_setup_timed_out = False
+        timer = QTimer(self)
+        timer.setSingleShot(True)
+        timer.timeout.connect(self._on_browser_setup_timeout)
+        timer.start(self._BROWSER_SETUP_TIMEOUT_MS)
+        self._browser_setup_watchdog = timer
+
+    def _on_browser_setup_timeout(self) -> None:
+        """The browser check never reported back — offer Retry (B3)."""
+        thread = getattr(self, '_browser_thread', None)
+        if thread is None:
+            return
+        try:
+            running = isValid(thread) and thread.isRunning()
+        except RuntimeError:
+            return
+        if not running:
+            return
+        self._browser_setup_timed_out = True
+        self.retry_browser_setup_btn.setVisible(True)
+        self._set_missing_components_banner(True)
+        self.start_btn.setToolTip(
+            'Browser check timed out. Use "Retry browser setup" to re-check.'
+        )
+        self.statusBar().showMessage(
+            'Browser check timed out. Use "Retry browser setup" to re-check, '
+            'or download browsers from the Downloads section.',
+            15000,
+        )
 
     @Slot(str)
     def handle_browser_status(self, message: str) -> None:
@@ -10833,14 +10928,19 @@ class AppGUI(QMainWindow):
         screen = QApplication.primaryScreen()
         available = screen.availableGeometry() if screen else None
         if available:
-            width = min(1600, max(1200, int(available.width() * 0.88)))
-            height = min(1000, max(700, int(available.height() * 0.88)))
+            # Full sweep B4: the 1200x700 floor used to overflow
+            # screens narrower than 1200 px / shorter than 700 px
+            # (window stuck out past the edges and could not be shrunk
+            # to fit). Clamp both the window and its minimum size to
+            # the available geometry.
+            width = min(1600, available.width(), max(1200, int(available.width() * 0.88)))
+            height = min(1000, available.height(), max(700, int(available.height() * 0.88)))
             left = available.left() + max(0, (available.width() - width) // 2)
             top = available.top() + max(0, (available.height() - height) // 2)
             self.setGeometry(left, top, width, height)
             self.setMinimumSize(
-                min(1200, max(900, available.width() - 24)),
-                min(700, max(600, available.height() - 24)),
+                min(available.width(), min(1200, max(900, available.width() - 24))),
+                min(available.height(), min(700, max(600, available.height() - 24))),
             )
         else:
             self.setGeometry(100, 100, 1600, 900)
@@ -14590,6 +14690,19 @@ class AppGUI(QMainWindow):
         if not _COOKIES_CACHE_FILE.exists():
             return
 
+        def _drop_cache_file() -> None:
+            # Full sweep B10: missing_ok only suppresses
+            # FileNotFoundError — a permission error or AV/file lock
+            # raises OSError, which used to propagate out of __init__
+            # into a startup crash. Deleting a bad cache is best-effort.
+            try:
+                _COOKIES_CACHE_FILE.unlink(missing_ok=True)
+            except OSError as exc:
+                self.log_manager.log(
+                    f'Cached cookies load warning: could not delete the cache file: {exc}',
+                    'WARNING',
+                )
+
         try:
             with _COOKIES_CACHE_FILE.open('rb') as f:
                 raw = f.read()
@@ -14606,7 +14719,7 @@ class AppGUI(QMainWindow):
                 'Cached cookies load warning: cache file is empty; ignoring',
                 'WARNING'
             )
-            _COOKIES_CACHE_FILE.unlink(missing_ok=True)
+            _drop_cache_file()
             return
 
         legacy_plaintext = False
@@ -14626,7 +14739,7 @@ class AppGUI(QMainWindow):
                         'ignoring',
                         'WARNING'
                     )
-                    _COOKIES_CACHE_FILE.unlink(missing_ok=True)
+                    _drop_cache_file()
                     return
             else:
                 # Cannot decrypt right now; leave the file in place so
@@ -14654,7 +14767,7 @@ class AppGUI(QMainWindow):
             self.imported_cookies[:] = []
             self._set_cookies_file_label('No file selected', loaded=False)
             self.log_manager.log(f'Cached cookies load warning: {str(e)}', 'WARNING')
-            _COOKIES_CACHE_FILE.unlink(missing_ok=True)
+            _drop_cache_file()
             return
 
         if cookies:
@@ -14699,7 +14812,7 @@ class AppGUI(QMainWindow):
         else:
             self.imported_cookies[:] = []
             self._set_cookies_file_label('No file selected', loaded=False)
-            _COOKIES_CACHE_FILE.unlink(missing_ok=True)
+            _drop_cache_file()
     
     # ========================================================================
     # AD SELECTORS HELPERS
@@ -14977,6 +15090,19 @@ class AppGUI(QMainWindow):
     def closeEvent(self, event):
         """Handle application close."""
         self._save_ad_selectors_settings()
+        # Full sweep B12: never destroy a running QThread — quit + wait
+        # the browser-setup thread before teardown so closing the window
+        # mid-check exits cleanly instead of aborting with
+        # "QThread: Destroyed while thread is still running". Harmless
+        # if the close is then cancelled: Retry can restart the check.
+        browser_thread = getattr(self, '_browser_thread', None)
+        if browser_thread is not None:
+            try:
+                if isValid(browser_thread) and browser_thread.isRunning():
+                    browser_thread.quit()
+                    browser_thread.wait(5000)
+            except RuntimeError:
+                pass
         if self.automation_worker and self.automation_worker.running:
             reply = QMessageBox.question(
                 self, 'Confirm Exit',
@@ -15148,16 +15274,34 @@ def main():
     window._browser_thread = browser_thread
     window._browser_worker = browser_worker
     browser_thread.start()
-    
+    # Full sweep B3: if the check hangs (Playwright spawn has no
+    # timeout), the watchdog reveals Retry after 60 s instead of
+    # leaving Start disabled forever.
+    window._start_browser_setup_watchdog()
+
     sys.exit(app.exec())
 
 
 if __name__ == '__main__':
     try:
         main()
-    except Exception:
+    except Exception as exc:
+        details = traceback.format_exc()
         print("\nApplication failed to start. Full error details:\n")
-        traceback.print_exc()
+        print(details)
+        # Full sweep B9: the frozen build is built with console=False,
+        # so there is no console to review — show the real error in
+        # the dialog and save the full traceback to a file instead of
+        # the fixed text + (usually wrong) Python-version hint.
+        crash_note = ""
+        try:
+            crash_log = app_data_path("startup-crash.log")
+            crash_log.write_text(details, encoding="utf-8")
+            crash_note = f"\n\nFull details were saved to:\n{crash_log}"
+        except Exception:
+            pass
+        error_text = str(exc) or type(exc).__name__
+        shown = False
         try:
             temp_app = QApplication.instance()
             owns_temp_app = False
@@ -15168,14 +15312,28 @@ if __name__ == '__main__':
             crash_msg.setIcon(QMessageBox.Critical)
             crash_msg.setWindowTitle('Startup Error')
             crash_msg.setText('The application failed to start.')
-            crash_msg.setInformativeText(
-                'Please review the console traceback for details.\n\n'
-                'If you are using Python 3.14+, switch to Python 3.8-3.13.'
-            )
+            crash_msg.setInformativeText(f"{error_text}{crash_note}")
             crash_msg.setStandardButtons(QMessageBox.Ok)
             crash_msg.exec()
             if owns_temp_app:
                 temp_app.quit()
+            shown = True
         except Exception:
             pass
+        if not shown:
+            # Qt itself is unavailable (e.g. the PySide6 import failed,
+            # so QApplication does not even exist): fall back to a
+            # native message box so the user still sees the error.
+            try:
+                if os.name == "nt":
+                    import ctypes
+
+                    ctypes.windll.user32.MessageBoxW(
+                        None,
+                        f"The application failed to start.\n\n{error_text}{crash_note}",
+                        "Startup Error",
+                        0x10,  # MB_ICONERROR
+                    )
+            except Exception:
+                pass
         sys.exit(1)
