@@ -22427,37 +22427,32 @@ class AppGUI(QMainWindow):
     def _load_ad_selectors_settings(self) -> List[Dict[str, Any]]:
         """Load ad selector list from bot_settings.json, or return the factory default."""
         try:
-            if _BOT_SETTINGS_FILE.exists():
-                with open(_BOT_SETTINGS_FILE, 'r', encoding='utf-8') as fh:
-                    data = json.load(fh)
-                stored = data.get('ad_selectors')
-                if isinstance(stored, list) and stored:
-                    # Validate each entry
-                    validated = [
-                        {'selector': str(e['selector']), 'enabled': bool(e.get('enabled', True))}
-                        for e in stored
-                        if isinstance(e, dict) and 'selector' in e
-                    ]
-                    if validated:
-                        return validated
-        except Exception:
-            pass
+            data = self._read_bot_settings()
+            stored = data.get('ad_selectors')
+            if isinstance(stored, list) and stored:
+                # Validate each entry
+                validated = [
+                    {'selector': str(e['selector']), 'enabled': bool(e.get('enabled', True))}
+                    for e in stored
+                    if isinstance(e, dict) and 'selector' in e
+                ]
+                if validated:
+                    return validated
+        except Exception as exc:
+            log_manager = getattr(self, 'log_manager', None)
+            if log_manager is not None:
+                log_manager.log(f'Could not load ad selector settings: {exc}', 'WARNING')
+            else:
+                logging.warning('Could not load ad selector settings: %s', exc)
         return [dict(e) for e in AD_SELECTORS]
 
     def _save_ad_selectors_settings(self):
         """Persist the current ad selector list (with checked state) to bot_settings.json."""
         try:
             # Load existing settings so we don't overwrite unrelated keys
-            existing: Dict[str, Any] = {}
-            if _BOT_SETTINGS_FILE.exists():
-                try:
-                    with open(_BOT_SETTINGS_FILE, 'r', encoding='utf-8') as fh:
-                        existing = json.load(fh)
-                except Exception:
-                    pass
+            existing = self._read_bot_settings()
             existing['ad_selectors'] = self._get_ad_selector_data_from_widget()
-            with open(_BOT_SETTINGS_FILE, 'w', encoding='utf-8') as fh:
-                json.dump(existing, fh, indent=2)
+            self._write_bot_settings(existing)
         except Exception as e:
             self.log_manager.log(f'Could not save ad selector settings: {e}', 'WARNING')
 
@@ -22469,29 +22464,24 @@ class AppGUI(QMainWindow):
         existing behaviour is unchanged.
         """
         try:
-            if _BOT_SETTINGS_FILE.exists():
-                with open(_BOT_SETTINGS_FILE, 'r', encoding='utf-8') as fh:
-                    data = json.load(fh)
-                stored = data.get('grid_view')
-                if isinstance(stored, bool):
-                    return stored
-        except Exception:
-            pass
+            data = self._read_bot_settings()
+            stored = data.get('grid_view')
+            if isinstance(stored, bool):
+                return stored
+        except Exception as exc:
+            log_manager = getattr(self, 'log_manager', None)
+            if log_manager is not None:
+                log_manager.log(f'Could not load Grid View setting: {exc}', 'WARNING')
+            else:
+                logging.warning('Could not load Grid View setting: %s', exc)
         return ENABLE_SMART_TILING_DEFAULT
 
     def _save_grid_view_setting(self, _checked: bool = False) -> None:
         """Persist the Grid View checkbox state to bot_settings.json."""
         try:
-            existing: Dict[str, Any] = {}
-            if _BOT_SETTINGS_FILE.exists():
-                try:
-                    with open(_BOT_SETTINGS_FILE, 'r', encoding='utf-8') as fh:
-                        existing = json.load(fh)
-                except Exception:
-                    pass
+            existing = self._read_bot_settings()
             existing['grid_view'] = bool(self.grid_view_check.isChecked())
-            with open(_BOT_SETTINGS_FILE, 'w', encoding='utf-8') as fh:
-                json.dump(existing, fh, indent=2)
+            self._write_bot_settings(existing)
         except Exception as e:
             self.log_manager.log(f'Could not save Grid View setting: {e}', 'WARNING')
 
@@ -22503,29 +22493,24 @@ class AppGUI(QMainWindow):
         ZOOM_OUT_PERCENT_DEFAULT so existing behaviour is unchanged.
         """
         try:
-            if _BOT_SETTINGS_FILE.exists():
-                with open(_BOT_SETTINGS_FILE, 'r', encoding='utf-8') as fh:
-                    data = json.load(fh)
-                stored = data.get('zoom_out_percent')
-                if isinstance(stored, int) and stored in ZOOM_LEVELS:
-                    return stored
-        except Exception:
-            pass
+            data = self._read_bot_settings()
+            stored = data.get('zoom_out_percent')
+            if isinstance(stored, int) and stored in ZOOM_LEVELS:
+                return stored
+        except Exception as exc:
+            log_manager = getattr(self, 'log_manager', None)
+            if log_manager is not None:
+                log_manager.log(f'Could not load Zoom out level setting: {exc}', 'WARNING')
+            else:
+                logging.warning('Could not load Zoom out level setting: %s', exc)
         return ZOOM_OUT_PERCENT_DEFAULT
 
     def _save_zoom_level_setting(self, _index: int = 0) -> None:
         """Persist the Zoom out level combo selection to bot_settings.json."""
         try:
-            existing: Dict[str, Any] = {}
-            if _BOT_SETTINGS_FILE.exists():
-                try:
-                    with open(_BOT_SETTINGS_FILE, 'r', encoding='utf-8') as fh:
-                        existing = json.load(fh)
-                except Exception:
-                    pass
+            existing = self._read_bot_settings()
             existing['zoom_out_percent'] = int(self.zoom_level_combo.currentData())
-            with open(_BOT_SETTINGS_FILE, 'w', encoding='utf-8') as fh:
-                json.dump(existing, fh, indent=2)
+            self._write_bot_settings(existing)
         except Exception as e:
             self.log_manager.log(f'Could not save Zoom out level setting: {e}', 'WARNING')
 
@@ -22533,34 +22518,84 @@ class AppGUI(QMainWindow):
     # DEVICE / ENGINE / CUSTOM-EXECUTABLE SETTINGS HELPERS
     # ========================================================================
 
+    def _read_bot_settings(self) -> Dict[str, Any]:
+        """Read bot_settings.json as a dict ({} when missing/unreadable).
+
+        A corrupt file is quarantined to ``bot_settings.json.corrupt-<ts>``
+        with a WARNING log — never silently dropped (BUG-3: the old code
+        swallowed every read error with a bare ``pass`` and the next launch
+        lost all persisted settings).
+        """
+        try:
+            if _BOT_SETTINGS_FILE.exists():
+                with open(_BOT_SETTINGS_FILE, 'r', encoding='utf-8') as fh:
+                    data = json.load(fh)
+                if not isinstance(data, dict):
+                    raise ValueError('bot_settings.json is not a JSON object')
+                return data
+        except FileNotFoundError:
+            pass  # No saved settings yet — not an error.
+        except Exception as exc:
+            self._quarantine_bot_settings(exc)
+        return {}
+
+    def _write_bot_settings(self, data: Dict[str, Any]) -> None:
+        """Atomically replace bot_settings.json with ``data``.
+
+        Same pattern as ProfileStore._save: write a temp file in the same
+        directory, then os.replace it into place — a crash or power loss
+        mid-write can never leave a truncated bot_settings.json (BUG-3).
+        """
+        settings_path = Path(os.fspath(_BOT_SETTINGS_FILE))
+        settings_path.parent.mkdir(parents=True, exist_ok=True)
+        tmp_path = settings_path.with_name(f'{settings_path.name}.tmp')
+        with open(tmp_path, 'w', encoding='utf-8') as fh:
+            json.dump(data, fh, indent=2)
+        os.replace(tmp_path, settings_path)
+
+    def _quarantine_bot_settings(self, exc: Exception) -> None:
+        """Move a corrupt bot_settings.json aside; never delete user data silently."""
+        try:
+            settings_path = Path(os.fspath(_BOT_SETTINGS_FILE))
+            stamp = datetime.now().strftime('%Y%m%dT%H%M%S')
+            quarantine = settings_path.with_name(f'{settings_path.name}.corrupt-{stamp}')
+            suffix = 1
+            while quarantine.exists():
+                suffix += 1
+                quarantine = settings_path.with_name(
+                    f'{settings_path.name}.corrupt-{stamp}-{suffix}')
+            os.replace(settings_path, quarantine)
+            message = (f'bot_settings.json is corrupt ({exc}) — quarantined to '
+                       f'{quarantine.name}, starting from defaults')
+        except Exception as quarantine_exc:
+            message = (f'bot_settings.json is corrupt ({exc}) — could not quarantine '
+                       f'({quarantine_exc}), starting from defaults')
+        log_manager = getattr(self, 'log_manager', None)
+        if log_manager is not None:
+            log_manager.log(message, 'WARNING')
+        else:
+            logging.warning(message)
+
     def _save_bot_setting(self, key: str, value: Any) -> None:
         """Write one key into bot_settings.json, keeping the other keys."""
         try:
-            existing: Dict[str, Any] = {}
-            if _BOT_SETTINGS_FILE.exists():
-                try:
-                    with open(_BOT_SETTINGS_FILE, 'r', encoding='utf-8') as fh:
-                        existing = json.load(fh)
-                except Exception:
-                    pass
+            existing = self._read_bot_settings()
             existing[key] = value
-            with open(_BOT_SETTINGS_FILE, 'w', encoding='utf-8') as fh:
-                json.dump(existing, fh, indent=2)
+            self._write_bot_settings(existing)
         except Exception as e:
             log_manager = getattr(self, 'log_manager', None)
             if log_manager is not None:
                 log_manager.log(f'Could not save {key} setting: {e}', 'WARNING')
 
     def _load_bot_setting(self, key: str, default: Any) -> Any:
-        """Read one key from bot_settings.json, or the default."""
-        try:
-            if _BOT_SETTINGS_FILE.exists():
-                with open(_BOT_SETTINGS_FILE, 'r', encoding='utf-8') as fh:
-                    data = json.load(fh)
-                if key in data:
-                    return data[key]
-        except Exception:
-            pass
+        """Read one key from bot_settings.json, or the default.
+
+        A corrupt file is quarantined (never silently dropped) and a
+        WARNING is logged; the default is returned.
+        """
+        data = self._read_bot_settings()
+        if key in data:
+            return data[key]
         return default
 
     def _load_device_selection(self) -> List[str]:
