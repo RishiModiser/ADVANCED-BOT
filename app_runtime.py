@@ -549,3 +549,246 @@ def _process_is_running(pid: int) -> bool:
     except OSError:
         return False
     return True
+
+
+class ApplicationLifecycle:
+    """Centralized application lifecycle manager (stability upgrade §1/§2).
+
+    One object owns the answer to "may the app do X right now?" for the
+    whole run: GUI-first startup, a single automation run, a single
+    worker pool, and Playwright's one-driver-per-lifecycle rule. Every
+    transition is guarded by one lock, so the GUI thread (Start/Stop
+    buttons) and the worker thread (run/finish) can never observe a
+    half-changed phase.
+
+    Phases::
+
+        IDLE ----request_start()----> STARTING --confirm_started()--> RUNNING
+          ^                            |    |                         |
+          |                            |    |                         | request_stop()
+          +------ confirm_stopped() ---+    +---- confirm_stopped() -+
+          |                                                  |
+          +------------------ confirm_stopped() <---- STOPPING
+          |
+          +-- mark_shutdown() --> SHUTDOWN (terminal, app is exiting)
+
+    What each guard is for:
+
+    * ``request_start`` — the authoritative double-START gate. The
+      old P3-7 guards in ``start_automation`` check the live worker /
+      thread, but ``stop()`` clears ``worker.running`` immediately
+      while the old run is still closing browsers, and a finished
+      thread reports ``isRunning() == False`` before its
+      ``finished`` signal is processed — in both windows a second
+      START slipped past and overwrote the live worker/thread. This
+      gate stays closed from START until ``automation_finished`` has
+      joined the thread and called ``confirm_stopped``.
+    * ``browser_launch_allowed`` — True only while RUNNING. It is the
+      startup guard: ``BrowserManager.create_context`` (the single
+      funnel for every visible browser launch) refuses to open a
+      window unless a run is active, so no code path — startup check,
+      download worker, half-torn-down run — can open Chrome before
+      START. STARTING is deliberately not enough: the worker confirms
+      RUNNING only once it has actually begun the run.
+    * ``acquire_pool`` / ``release_pool`` — the single-pool guard. The
+      worker acquires its pool in ``run()`` and releases it in the
+      ``finally``; a second pool can never start while one is held,
+      even if a second ``AutomationWorker`` is ever constructed
+      outside the GUI start path. Release is owner-checked, so one
+      worker can never release another's pool.
+    * ``request_stop`` / ``confirm_stopped`` — STOP is single-shot
+      (a second Stop while STOPPING is rejected) and a new START is
+      impossible until the previous instance has fully shut down.
+
+    Driver-crash hook (PR #183 owns the implementation): when that
+    fix decides the Playwright driver is dead (ECONNRESET /
+    "Connection closed while reading from the driver"), the restart
+    itself is ``BrowserManager.restart_playwright()`` — stop the dead
+    driver (3 s cap), close its orphaned windows, fresh driver via
+    ``initialize()``, 2 s cooldown against double restarts. This
+    class is the coordinated entry point for that restart (see
+    ``restart_playwright`` below): it adds the lifecycle's permission
+    — a restart is meaningful only while a run is active — and
+    delegates the work to #183's method. Driver-death DETECTION
+    (``_is_driver_dead_error``) lives in #183's probe/launch code,
+    not here: this class never decides the driver is dead, it only
+    gates and forwards the restart.
+    """
+
+    IDLE = "idle"
+    STARTING = "starting"
+    RUNNING = "running"
+    STOPPING = "stopping"
+    SHUTDOWN = "shutdown"
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._phase = self.IDLE
+        self._generation = 0
+        self._pool_holder = None
+
+    @property
+    def phase(self) -> str:
+        """Current phase (``IDLE`` | ``STARTING`` | ``RUNNING`` | ``STOPPING`` | ``SHUTDOWN``)."""
+        with self._lock:
+            return self._phase
+
+    @property
+    def generation(self) -> int:
+        """Run counter — increments on every accepted ``request_start``."""
+        with self._lock:
+            return self._generation
+
+    @property
+    def pool_holder(self):
+        """Owner token of the live worker pool, or ``None``."""
+        with self._lock:
+            return self._pool_holder
+
+    def request_start(self) -> tuple[bool, str]:
+        """Claim the single automation slot. IDLE -> STARTING.
+
+        Returns ``(True, "")`` on success, else ``(False, reason)``.
+        Callers must NOT proceed on failure, and must call
+        ``confirm_stopped`` (via ``automation_finished``) on every path
+        that accepted a start but never reached RUNNING, or the slot
+        stays claimed.
+        """
+        with self._lock:
+            if self._phase == self.IDLE:
+                self._phase = self.STARTING
+                self._generation += 1
+                return True, ""
+            reasons = {
+                self.STARTING: "automation is already starting",
+                self.RUNNING: "automation is already running",
+                self.STOPPING: (
+                    "the previous run is still stopping — wait for it "
+                    "to finish before starting again"
+                ),
+                self.SHUTDOWN: "the application is shutting down",
+            }
+            return False, reasons.get(self._phase, "automation cannot start right now")
+
+    def confirm_started(self) -> bool:
+        """STARTING -> RUNNING. Called by the worker once the run begins.
+
+        Returns False (no transition) when called outside STARTING —
+        the launch guard then stays closed, so a worker that never
+        confirmed can never open a browser.
+        """
+        with self._lock:
+            if self._phase != self.STARTING:
+                return False
+            self._phase = self.RUNNING
+            return True
+
+    def request_stop(self) -> tuple[bool, str]:
+        """Begin stopping a run. RUNNING/STARTING -> STOPPING.
+
+        Returns ``(True, "")`` on success, else ``(False, reason)``.
+        A second Stop while STOPPING is rejected so the stop watchdog
+        is never re-armed. Stop must never be *blocked* by this gate:
+        callers that see "no automation running" while a worker
+        demonstrably exists should still stop the worker.
+        """
+        with self._lock:
+            if self._phase in (self.RUNNING, self.STARTING):
+                self._phase = self.STOPPING
+                return True, ""
+            reasons = {
+                self.IDLE: "no automation running",
+                self.STOPPING: "stop is already in progress",
+                self.SHUTDOWN: "the application is shutting down",
+            }
+            return False, reasons.get(self._phase, "automation cannot stop right now")
+
+    def confirm_stopped(self) -> bool:
+        """Any live phase -> IDLE. Called once the run is fully over.
+
+        Only ``automation_finished`` calls this, after the worker
+        thread has been joined and its browsers closed — that is what
+        makes "no replacement while the previous instance is still
+        shutting down" true. Accepts RUNNING too (a run that finished
+        on its own never went through STOPPING). Returns False when
+        already IDLE/SHUTDOWN (idempotent — safe to call twice).
+        """
+        with self._lock:
+            if self._phase in (self.STARTING, self.RUNNING, self.STOPPING):
+                self._phase = self.IDLE
+                return True
+            return False
+
+    def mark_shutdown(self) -> None:
+        """Terminal transition: no further start/stop is accepted."""
+        with self._lock:
+            self._phase = self.SHUTDOWN
+
+    def browser_launch_allowed(self) -> bool:
+        """True only while a run is active (RUNNING).
+
+        The startup guard: ``BrowserManager.create_context`` consults
+        this before opening any window. STARTING is not enough — the
+        worker confirms RUNNING first — so nothing can launch between
+        START being accepted and the run actually beginning.
+        """
+        with self._lock:
+            return self._phase == self.RUNNING
+
+    async def restart_playwright(self, browser_manager) -> bool:
+        """Coordinated Playwright-driver restart — the restart entry point.
+
+        Delegates the actual restart to
+        ``BrowserManager.restart_playwright()`` (PR #183: stop the dead
+        driver, close its orphaned windows, start a fresh driver).
+        This gateway adds the lifecycle's permission: a restart is
+        meaningful only while a run is active (RUNNING). Outside a run
+        — IDLE, STARTING, STOPPING, SHUTDOWN — it returns False without
+        touching the driver, so a restart can never race run shutdown
+        or start a driver no run will use. It never launches a browser:
+        contexts are re-created by the normal launch path afterwards.
+
+        Driver-death DETECTION is the caller's job (PR #183's
+        ``_is_driver_dead_error`` in the probe/launch code); this
+        method never decides the driver is dead, it only gates and
+        forwards the restart. Returns the restart's own result.
+        """
+        with self._lock:
+            if self._phase != self.RUNNING:
+                return False
+        return await browser_manager.restart_playwright()
+
+    def acquire_pool(self, owner) -> bool:
+        """Claim the single worker pool for ``owner`` (a worker token).
+
+        Returns False while another pool is live. The pool is held
+        from ``AutomationWorker.run()`` until its ``finally`` — it is
+        independent of the start gate above, so a pool can never be
+        duplicated even by a worker built outside the GUI path.
+        """
+        with self._lock:
+            if self._pool_holder is not None:
+                return False
+            self._pool_holder = owner
+            return True
+
+    def release_pool(self, owner) -> bool:
+        """Release the worker pool. Only the holding owner may release.
+
+        Returns False when ``owner`` does not hold the pool (including
+        when no pool is held) — a worker can never release another
+        worker's pool.
+        """
+        with self._lock:
+            if self._pool_holder is not owner:
+                return False
+            self._pool_holder = None
+            return True
+
+
+# Process-wide lifecycle instance. main() arms it at startup (the
+# launch guard starts closed: no browser before START), AppGUI owns
+# the start/stop transitions, and AutomationWorker/BrowserManager
+# consult it. Constructed here — not lazily — so an import-time
+# failure cannot leave the guard half-built.
+APP_LIFECYCLE = ApplicationLifecycle()
