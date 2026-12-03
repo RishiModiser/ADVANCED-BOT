@@ -5492,6 +5492,11 @@ class BrowserManager:
                     '--disable-infobars',
                     '--test-type',
                     '--disable-automation',
+                    # Never show the "Restore pages?" bubble: a bot
+                    # Chromium whose profile session ended abnormally
+                    # (killed orphan / crash) must not offer to restore
+                    # it. Real Chromium switch; ignored if unrecognised.
+                    '--disable-restore-session-state',
                 ]
                 if not sys.platform.startswith('win'):
                     chromium_args.append('--no-sandbox')
@@ -6019,28 +6024,63 @@ class BrowserManager:
 
 
     @staticmethod
-    def close_orphaned_browsers() -> int:
-        """Close Chromium/Firefox processes left behind by a previous run.
+    @staticmethod
+    def _orphan_browser_where_filter() -> str:
+        """PowerShell Where-Object filter matching ONLY the bot's own browsers.
 
-        Only targets browser processes whose command line references the
-        app's own temp-profile directory (profiles/profile_*), so the
-        user's own Chrome/Firefox is never touched. Best effort — never
-        raises; returns how many processes were stopped (0 when the
-        count is unknown, e.g. on POSIX where pkill reports none).
-        Called at startup (before the GUI appears) and at run start
-        (leftovers from a crash or a terminated thread) and after a
-        forced thread terminate.
+        Two independent signals — either one matches:
+        1. The command line contains the bot's profiles root. Every bot
+           context gets a fresh temp dir under app_data_path("profiles"),
+           passed as --user-data-dir (Chromium/Orbita) or -profile
+           (Firefox), so every bot browser carries it.
+        2. The executable path is under the bot's app-data folder. Bot
+           browsers run from the bot-managed builds
+           (playwright-browsers/ and orbita-browser/ under
+           %APPDATA%\\HumanexBot). The user's own Chrome runs from
+           Program Files and can never match this.
+        Signal 2 matters because Get-CimInstance returns a null
+        CommandLine for elevated/other-user processes: an orphan
+        Chromium launched by an elevated bot run was invisible to the
+        old command-line-only matcher, so it was never killed and sat
+        next to the GUI at every startup looking like Chrome had just
+        opened. Neither signal can match the user's personal Chrome.
+        The script using this filter must define $root (profiles root)
+        and $dataRoot (app-data root) first.
+        """
+        return (
+            "Where-Object { "
+            "($_.CommandLine -and $_.CommandLine.IndexOf($root, [System.StringComparison]::OrdinalIgnoreCase) -ge 0) "
+            "-or ($_.ExecutablePath -and $_.ExecutablePath.StartsWith($dataRoot, [System.StringComparison]::OrdinalIgnoreCase)) "
+            "}"
+        )
+
+    @staticmethod
+    def close_orphaned_browsers_detailed() -> Dict[str, object]:
+        """Close bot-profile browsers left behind by a previous run.
+
+        Same targets as close_orphaned_browsers(), but returns the full
+        result so the caller can log it honestly instead of guessing:
+        {"killed": int, "uninspectable": int, "error": str}.
+        "uninspectable" counts chrome.exe/firefox.exe processes whose
+        command line AND executable path could both not be read — they
+        are left alone (never kill a process that cannot be identified
+        as the bot's). "error" is "" on success, else a short reason
+        (PowerShell failed, output unparsable, ...). Never raises.
         """
         profiles_root = str(app_data_path("profiles"))
+        app_data_root = str(app_data_path())
         if sys.platform.startswith("win"):
+            where_filter = BrowserManager._orphan_browser_where_filter()
             script = (
                 "$root = '" + profiles_root.replace("'", "''") + "'; "
-                "$procs = Get-CimInstance Win32_Process -Filter "
-                "\"Name='chrome.exe' OR Name='firefox.exe'\" | "
-                "Where-Object { $_.CommandLine -and $_.CommandLine.IndexOf($root, [System.StringComparison]::OrdinalIgnoreCase) -ge 0 }; "
+                "$dataRoot = '" + app_data_root.replace("'", "''") + "'; "
+                "$all = Get-CimInstance Win32_Process -Filter "
+                "\"Name='chrome.exe' OR Name='firefox.exe'\"; "
+                "$uninspectable = @($all | Where-Object { -not $_.CommandLine -and -not $_.ExecutablePath }).Count; "
+                "$procs = $all | " + where_filter + "; "
                 "$procs | ForEach-Object { Stop-Process -Id $_.ProcessId -Force "
                 "-ErrorAction SilentlyContinue }; "
-                "$procs.Count"
+                "\"killed=$(@($procs).Count) uninspectable=$uninspectable\""
             )
             try:
                 result = subprocess.run(
@@ -6048,16 +6088,60 @@ class BrowserManager:
                     capture_output=True, text=True, timeout=20,
                     creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
                 )
-                return int((result.stdout or "0").strip().split()[-1])
-            except (OSError, ValueError, subprocess.SubprocessError):
-                return 0
+            except (OSError, subprocess.SubprocessError) as exc:
+                return {"killed": 0, "uninspectable": 0, "error": f"powershell failed: {exc}"}
+            if result.returncode != 0:
+                detail = (result.stderr or "").strip().splitlines()
+                return {
+                    "killed": 0,
+                    "uninspectable": 0,
+                    "error": "powershell exit %d: %s" % (
+                        result.returncode,
+                        detail[-1][:200] if detail else "no stderr",
+                    ),
+                }
+            killed_match = re.search(r"killed=(\d+)", result.stdout or "")
+            uninspectable_match = re.search(r"uninspectable=(\d+)", result.stdout or "")
+            if killed_match is None or uninspectable_match is None:
+                return {
+                    "killed": 0,
+                    "uninspectable": 0,
+                    "error": "unparsable powershell output: %s" % ((result.stdout or "").strip()[:200]),
+                }
+            return {
+                "killed": int(killed_match.group(1)),
+                "uninspectable": int(uninspectable_match.group(1)),
+                "error": "",
+            }
         try:
             subprocess.run(
                 ["pkill", "-f", profiles_root],
                 capture_output=True, text=True, timeout=20,
             )
-            return 0
-        except (OSError, subprocess.SubprocessError):
+            return {"killed": 0, "uninspectable": 0, "error": ""}
+        except (OSError, subprocess.SubprocessError) as exc:
+            return {"killed": 0, "uninspectable": 0, "error": f"pkill failed: {exc}"}
+
+    @staticmethod
+    def close_orphaned_browsers() -> int:
+        """Close Chromium/Firefox processes left behind by a previous run.
+
+        Only targets browser processes whose command line references the
+        app's own temp-profile directory (profiles/profile_*) or whose
+        executable lives under the bot's own app-data folder, so the
+        user's own Chrome/Firefox is never touched. Best effort — never
+        raises; returns how many processes were stopped (0 when the
+        count is unknown, e.g. on POSIX where pkill reports none).
+        Called at startup (before the GUI appears) and at run start
+        (leftovers from a crash or a terminated thread) and after a
+        forced thread terminate. See close_orphaned_browsers_detailed()
+        for the full result (including failures and uninspectable
+        processes); main() uses that one so the startup log proves
+        what happened.
+        """
+        try:
+            return int(BrowserManager.close_orphaned_browsers_detailed()["killed"])
+        except Exception:
             return 0
 
     @staticmethod
@@ -6068,12 +6152,12 @@ class BrowserManager:
         call returns while the window is still dying (~0.5–2 s).
         Launching the pool immediately shows TWO windows (dying
         orphan + new one) until the orphan finishes dying. Poll for
-        matching processes (same profiles-root command-line match
-        as the killer) until none remain or the timeout elapses,
-        then return how many are still present (0 = all gone).
-        Never raises.
+        matching processes (same bot-browser match as the killer)
+        until none remain or the timeout elapses, then return how many
+        are still present (0 = all gone). Never raises.
         """
         profiles_root = str(app_data_path("profiles"))
+        app_data_root = str(app_data_path())
         deadline = time.monotonic() + max(0.0, timeout)
         while True:
             remaining = 0
@@ -6081,10 +6165,11 @@ class BrowserManager:
                 if sys.platform.startswith("win"):
                     script = (
                         "$root = '" + profiles_root.replace("'", "''") + "'; "
+                        "$dataRoot = '" + app_data_root.replace("'", "''") + "'; "
                         "$procs = Get-CimInstance Win32_Process -Filter "
                         "\"Name='chrome.exe' OR Name='firefox.exe'\" | "
-                        "Where-Object { $_.CommandLine -and $_.CommandLine.IndexOf($root, [System.StringComparison]::OrdinalIgnoreCase) -ge 0 }; "
-                        "$procs.Count"
+                        + BrowserManager._orphan_browser_where_filter() + "; "
+                        "@($procs).Count"
                     )
                     # Sweep B7: blocking PowerShell inside async def
                     # stalls the worker loop (Stop cannot be scheduled
@@ -17372,27 +17457,50 @@ def main():
     # in the command line). The count is captured here; the status-bar
     # message after AppGUI() is built still uses it.
     orphaned = 0
+    orphan_error = ""
+    orphan_uninspectable = 0
     try:
-        orphaned = BrowserManager.close_orphaned_browsers()
+        orphan_detail = BrowserManager.close_orphaned_browsers_detailed()
+        orphaned = int(orphan_detail["killed"])
+        orphan_error = str(orphan_detail.get("error") or "")
+        orphan_uninspectable = int(orphan_detail.get("uninspectable") or 0)
     except Exception:
         orphaned = 0
+        orphan_error = "cleanup raised"
     logging.info("startup_lock_acquired=true")
-    if orphaned:
-        logging.info("startup_orphan_cleanup_closed=%d", orphaned)
-        # Round 23: Stop-Process is fire-and-forget — the killed
-        # windows take ~0.5–2 s to die, and the GUI used to appear
-        # while they were still on screen (looked like Chrome opening
-        # before the GUI). Wait until they are actually gone (max
-        # 3 s) before showing anything, so the GUI opens onto a
-        # clean desktop.
-        try:
-            still_there = BrowserManager.wait_for_orphans_gone_sync(timeout=3.0)
-        except Exception:
-            still_there = 0
-        if still_there:
-            logging.info("startup_orphan_cleanup_wait_remaining=%d", still_there)
-    else:
-        logging.info("startup_orphan_cleanup_closed=0")
+    logging.info("startup_orphan_cleanup_closed=%d", orphaned)
+    if orphan_error:
+        # The old code logged closed=0 here too, so a failed cleanup
+        # was indistinguishable from "no orphans" — and a missed
+        # orphan then sat next to the GUI looking like Chrome had
+        # just opened at startup. Say so plainly instead.
+        logging.info("startup_orphan_cleanup_error=%s", orphan_error)
+    if orphan_uninspectable:
+        logging.info(
+            "startup_orphan_cleanup_uninspectable=%d "
+            "(chrome/firefox processes whose command line could not be read — left alone, never killed blind)",
+            orphan_uninspectable,
+        )
+    # Round 23: Stop-Process is fire-and-forget — the killed windows
+    # take ~0.5–2 s to die, and the GUI used to appear while they were
+    # still on screen (looked like Chrome opening before the GUI).
+    # Always verify the desktop is actually clear before showing
+    # anything: the old code only waited when the kill count parsed
+    # above zero, so a miscounted kill left a dying window visible.
+    # 5 s max — a Chromium with many child processes can take longer
+    # than 3 s to exit.
+    try:
+        still_there = BrowserManager.wait_for_orphans_gone_sync(timeout=5.0)
+    except Exception:
+        still_there = 0
+    if still_there:
+        logging.info("startup_orphan_cleanup_wait_remaining=%d", still_there)
+    # Proof for the terminal: no code path between here and app.exec()
+    # launches a browser — only the Start/Stop buttons do (see
+    # start_automation / stop_automation). If a Chrome window is
+    # visible next to the GUI, it is a leftover the cleanup above
+    # could not kill (see the counts above), not a fresh launch.
+    logging.info("startup_no_browser_launched=true")
 
     # Authorization is the first user-facing gate. No browser check,
     # dashboard construction, or automation object is created before it.
