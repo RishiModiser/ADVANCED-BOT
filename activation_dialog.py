@@ -128,6 +128,8 @@ class ActivationDialog(QDialog):
                 border-radius: 10px; padding: 13px; font-size: 14px;
             }
             QLineEdit:focus { border: 1px solid #0f766e; background: #f0fdfa; }
+            QLineEdit:disabled { background: #f1f5f9; color: #94a3b8; }
+            QPushButton:focus { outline: none; border: 2px solid #0b4f4a; }
             QPushButton {
                 background: #0f766e; color: #ffffff; border: 0; border-radius: 10px;
                 padding: 12px 18px; font-weight: 700; min-width: 100px;
