@@ -240,8 +240,20 @@ class SecurityManager:
         try:
             if platform.system() == "Windows":
                 import subprocess
-                result = subprocess.check_output("wmic csproduct get uuid", shell=True)
-                uuid_line = result.decode().split('\n')[1].strip()
+                # Round 23: wmic was removed from Windows (deprecated
+                # in Win 11 24H2+), so this printed "'wmic' is not
+                # recognized" on every fresh hardware-ID lookup.
+                # Get-CimInstance reads the same
+                # Win32_ComputerSystemProduct source, so the UUID value
+                # is identical.
+                result = subprocess.check_output(
+                    ["powershell", "-NoProfile", "-NonInteractive", "-Command",
+                     "(Get-CimInstance Win32_ComputerSystemProduct).UUID"],
+                    stderr=subprocess.DEVNULL,
+                    timeout=15,
+                )
+                text = result.decode(errors="ignore").strip()
+                uuid_line = text.splitlines()[0].strip() if text else ""
                 if uuid_line and uuid_line != "FFFFFFFF-FFFF-FFFF-FFFF-FFFFFFFFFFFF":
                     identifiers.append(uuid_line)
             elif platform.system() == "Linux":
