@@ -101,6 +101,7 @@ from activation_dialog import ActivationDialog
 from startup_diagnostics import configure_startup_logging, log_startup_status
 from script_utils import validate_rpa_script_data
 from app_runtime import (
+    APP_LIFECYCLE,
     SUPPORTED_BROWSERS,
     SingleInstance,
     app_data_path,
@@ -5255,8 +5256,21 @@ def _fingerprint_guard_js(fingerprint: Dict[str, Any]) -> str:
 class BrowserManager:
     """Manages Playwright browser instances using persistent contexts."""
     
-    def __init__(self, log_manager: LogManager):
+    def __init__(self, log_manager: LogManager, lifecycle=None):
         self.log_manager = log_manager
+        # Centralized lifecycle manager (stability §1/§2): the launch
+        # guard in create_context and the init-once guard in
+        # initialize() consult it. Defaults to the process-wide
+        # singleton; AutomationWorker passes its own reference down.
+        self.lifecycle = lifecycle if lifecycle is not None else APP_LIFECYCLE
+        # Playwright init-once state (stability §2): the lock serializes
+        # concurrent first-wave starts (asyncio.Lock binds to its loop
+        # lazily, so constructing it here on the GUI thread is safe on
+        # Python 3.10+); the flag makes a repeat initialize() a no-op.
+        # Both are cleared by close()/force_close_all() so the next
+        # run — or a driver restart — starts a fresh driver.
+        self._playwright_init_lock = asyncio.Lock()
+        self._playwright_started = False
         # Cache of detected Chrome major per executable path, so the
         # --version probe for an engine browser (e.g. Orbita 157) runs
         # once per distinct executable, not once per profile.
@@ -5296,7 +5310,24 @@ class BrowserManager:
             pass
 
     async def initialize(self):
-        """Initialize Playwright only (no browser launch with persistent contexts)."""
+        """Initialize Playwright only (no browser launch with persistent contexts).
+
+        Init-once per lifecycle (stability §2): the first wave of slots
+        used to race here — each saw ``self.playwright`` unset and
+        started its own driver, and the second overwrote the reference,
+        leaking the first driver process. The lock serializes starts
+        and the flag makes a repeat call a no-op, so concurrent
+        ``create_context`` calls share exactly one driver.
+        """
+        if self.playwright is not None and self._playwright_started:
+            return True
+        async with self._playwright_init_lock:
+            return await self._initialize_locked()
+
+    async def _initialize_locked(self):
+        """Driver start itself; caller must hold ``_playwright_init_lock``."""
+        if self.playwright is not None and self._playwright_started:
+            return True
         try:
             self.log_manager.log('━━━ Browser Initialization Started ━━━')
             browser_root = configure_browser_environment()
@@ -5316,12 +5347,18 @@ class BrowserManager:
                     f'(exists: {_exe.exists()})'
                 )
             self.log_manager.log('━━━ Browser Initialization Complete ━━━')
-            
+            self._playwright_started = True
+
             return True
-            
+
         except Exception as e:
             error_msg = str(e)
             self.log_manager.log(f'Playwright initialization error: {error_msg}', 'ERROR')
+            # A half-started driver must never be kept: clear the
+            # reference so the next attempt starts fresh instead of
+            # reusing a dead object.
+            self.playwright = None
+            self._playwright_started = False
             return False
 
     @staticmethod
@@ -5453,6 +5490,20 @@ class BrowserManager:
                     NOT overridden by any single config value — so the
                     launched browser is the device the user selected.
         """
+        # Lifecycle §1 — startup / launch guard: this is the single
+        # funnel for every visible browser launch (all three call sites
+        # go through here), and a window may open only while a run is
+        # active. A call from startup code, a download worker, or a
+        # half-torn-down run is refused instead of opening Chrome
+        # before START. The worker confirms RUNNING before the pool
+        # opens its first browser (see run_automation).
+        if not self.lifecycle.browser_launch_allowed():
+            self.log_manager.log(
+                'Refusing to launch a browser: no automation run is '
+                f'active (lifecycle phase={self.lifecycle.phase})',
+                'WARNING',
+            )
+            return None
         # B6: the cleanup close below catches plain Exception, so no
         # Playwright-specific import is needed here anymore.
         try:
@@ -6305,6 +6356,17 @@ class BrowserManager:
                 except Exception as stop_error:
                     self.log_manager.log(f'⚠ Playwright stop failed: {stop_error}', 'WARNING')
 
+            # Lifecycle §2: a stopped driver must never be kept — the
+            # reference and the started flag are cleared so a later
+            # initialize() (next run, or a driver restart) starts a
+            # fresh driver instead of reusing a dead one. The legacy
+            # single browser/context references are cleared too: they
+            # were just closed above.
+            self.playwright = None
+            self.browser = None
+            self.context = None
+            self._playwright_started = False
+
             self.log_manager.log('Browser closed')
     
     async def force_close_all(self):
@@ -6403,7 +6465,14 @@ class BrowserManager:
                     await asyncio.wait_for(self.playwright.stop(), timeout=1.0)
                 except (PlaywrightError, PlaywrightTimeoutError, asyncio.TimeoutError) as close_error:
                     self.log_manager.log(f'⚠ Playwright stop failed: {close_error}', 'WARNING')
-            
+
+            # Lifecycle §2: same stale-reference clear as close() — a
+            # stopped driver must never be reused by a later initialize().
+            self.playwright = None
+            self.browser = None
+            self.context = None
+            self._playwright_started = False
+
             self.log_manager.log('All browsers forcefully closed')
             
         except Exception as e:
@@ -6625,13 +6694,22 @@ class AutomationWorker(QObject):
         'signin', 'sign-in', 'register', 'purchase', 'buy now', 'order',
     )
     
-    def __init__(self, config: Dict[str, Any], log_manager: LogManager):
+    def __init__(self, config: Dict[str, Any], log_manager: LogManager, lifecycle=None):
         super().__init__()
         self.config = config
         self.log_manager = log_manager
         self.running = False
         self._run_error = None
-        self.browser_manager = BrowserManager(log_manager)
+        # Centralized lifecycle manager (stability §1/§2); defaults to
+        # the process-wide singleton. AppGUI passes its own reference.
+        self.lifecycle = lifecycle if lifecycle is not None else APP_LIFECYCLE
+        self.browser_manager = BrowserManager(log_manager, self.lifecycle)
+        # Per-slot in-flight launch guard (stability §2): slot numbers
+        # with a context launch currently in progress. A retry racing
+        # the original launch for the same slot is refused instead of
+        # opening a second window for that slot (see
+        # _create_context_for_slot).
+        self._launch_in_flight: set = set()
         # Pass imported useragents and cookies to browser manager
         self.browser_manager.imported_useragents = config.get('imported_useragents', [])
         self.browser_manager.imported_cookies = config.get('imported_cookies', [])
@@ -7229,6 +7307,31 @@ class AutomationWorker(QObject):
 
     # Sweep B8: overall budget for one search visit (seconds).
     SEARCH_VISIT_TIMEOUT_S = 300
+
+    async def _create_context_for_slot(self, slot_num, **kwargs):
+        """Launch one browser context for a slot, guarded against duplicates.
+
+        Stability §2: a slot must never have two context launches in
+        flight at once — a retry racing the original launch used to
+        open two windows for one slot. The guard is per-slot, so
+        concurrent slots still launch in parallel, and a sequential
+        retry after a failed launch is unaffected (the guard is
+        released in the finally). Returns None on a duplicate launch
+        request, exactly like a failed launch, so callers handle it
+        with their existing ``if not context`` path.
+        """
+        if slot_num in self._launch_in_flight:
+            self.emit_log(
+                f'[Browser {slot_num}] Launch already in progress — '
+                'ignoring duplicate launch request',
+                'WARNING',
+            )
+            return None
+        self._launch_in_flight.add(slot_num)
+        try:
+            return await self.browser_manager.create_context(**kwargs)
+        finally:
+            self._launch_in_flight.discard(slot_num)
 
     async def _run_slot_pool(self, make_slot, num_concurrent: int) -> None:
         """Run exactly N browser slots, respawning failed ones.
@@ -9837,7 +9940,8 @@ class AutomationWorker(QObject):
                 self.emit_log(f'[Browser {profile_num}] Stop requested — not launching a browser', 'INFO')
                 return False
             self.emit_log(f'[Browser {profile_num}] Launching...')
-            context = await self.browser_manager.create_context(
+            context = await self._create_context_for_slot(
+                profile_num,
                 platform,
                 proxy_override=proxy_override,
                 engine=engine,
@@ -11082,7 +11186,8 @@ class AutomationWorker(QObject):
                 self.emit_log(f'[Browser {profile_num}] Stop requested — not launching a browser', 'INFO')
                 return False
             self.emit_log(f'[Browser {profile_num}] Launching...')
-            context = await self.browser_manager.create_context(
+            context = await self._create_context_for_slot(
+                profile_num,
                 platform,
                 proxy_override=proxy_override,
                 engine=engine,
@@ -11652,6 +11757,17 @@ class AutomationWorker(QObject):
                 return
             self._stop_requested = False
             self.running = True
+            # Lifecycle §1/§2: the run is active only from here — this
+            # is what opens the browser-launch guard (create_context
+            # refuses while the phase is STARTING), and what lets the
+            # next START be rejected until automation_finished releases
+            # the slot. If confirm_started() fails the phase was never
+            # STARTING (e.g. the run was already stopped); abort before
+            # any browser opens rather than running unguarded.
+            if not self.lifecycle.confirm_started():
+                self.emit_log('Lifecycle did not confirm this run as started — aborting before any browser opens', 'WARNING')
+                self.running = False
+                return
             self.emit_log('Starting automation...')
 
             # Close any browsers orphaned by a previous run (crash or a
@@ -11900,7 +12016,8 @@ class AutomationWorker(QObject):
                         window_bounds = self._get_grid_window_bounds(concurrent_num, num_concurrent, platform)
                         # Rotate through selected engines, like single-profile mode.
                         _engines = self.config.get('selected_browser_engines') or ['Chromium']
-                        context = await self.browser_manager.create_context(
+                        context = await self._create_context_for_slot(
+                            concurrent_num,
                             platform=platform,
                             use_proxy=proxy_manager.proxy_enabled,
                             proxy_override=retry_proxy,
@@ -12315,6 +12432,15 @@ class AutomationWorker(QObject):
     
     def run(self):
         """Entry point for thread execution."""
+        # Lifecycle §2 — single worker pool: a second pool can never
+        # start while one is live, even if a second AutomationWorker is
+        # ever constructed outside the GUI start path. On refusal, emit
+        # finished so the GUI re-enables Start (automation_finished
+        # releases the start gate via confirm_stopped).
+        if not self.lifecycle.acquire_pool(self):
+            self.emit_log('Another automation pool is already running — refusing to start a second pool', 'ERROR')
+            self.finished_signal.emit('error', 'Another automation pool is already running')
+            return
         # H9: keep a handle on the worker event loop so stop() (called from
         # the GUI thread) can schedule the async force-close on it.
         loop = asyncio.new_event_loop()
@@ -12337,6 +12463,10 @@ class AutomationWorker(QObject):
                 loop.run_until_complete(self._shutdown_cleanly())
             except Exception:
                 pass
+            # Lifecycle §2: release the pool only now — after the
+            # shutdown above — so no replacement pool can start while
+            # this run's browsers are still closing.
+            self.lifecycle.release_pool(self)
             self._event_loop = None
             loop.close()
 
@@ -13120,6 +13250,10 @@ class AppGUI(QMainWindow):
                 )
         self.automation_thread = None
         self.automation_worker = None
+        # Centralized lifecycle manager (stability §1/§2): the single
+        # automation slot, the single worker pool and the browser-launch
+        # guard all consult this one object.
+        self.lifecycle = APP_LIFECYCLE
         # Sweep B5/B14: run-generation counter — the stop watchdog only
         # acts on the run it was armed for, and automation_finished()
         # bumps it so a stale timer can never overwrite "● Ready".
@@ -16340,17 +16474,32 @@ class AppGUI(QMainWindow):
                     'high_cpc_stay_time': self.high_cpc_stay_time_input.value(),
                 }
             
+            # Lifecycle §1/§2 — claim the single automation slot. This
+            # is the authoritative double-START gate, placed here (after
+            # all config validation, before any thread exists) so a
+            # rejected validation can never leave the slot claimed. It
+            # also rejects a START while the previous run is still
+            # stopping — worker.running is already False then, so the
+            # P3-7 guards above cannot see it. automation_finished()
+            # releases the slot (confirm_stopped) once the thread has
+            # been joined and its browsers closed.
+            _started, _start_reason = self.lifecycle.request_start()
+            if not _started:
+                self.log_manager.log(f'Cannot start automation: {_start_reason}.', 'WARNING')
+                self.start_btn.setEnabled(True)
+                return
+
             # Update UI
             self.start_btn.setEnabled(False)
             self.stop_btn.setEnabled(True)
             self._set_status_pill('running', '● Running…')
-            
+
             # Create and start worker thread
             self._run_generation += 1
             self._run_log_start = len(getattr(self, '_log_entries', []))
             self._start_run_stats_timer()
             self.automation_thread = QThread()
-            self.automation_worker = AutomationWorker(config, self.log_manager)
+            self.automation_worker = AutomationWorker(config, self.log_manager, self.lifecycle)
             
             # Configure proxy manager BEFORE starting thread
             if config['proxy_enabled']:
@@ -16578,6 +16727,19 @@ class AppGUI(QMainWindow):
         if not getattr(self, 'stop_btn', None) or not self.stop_btn.isEnabled():
             return
         if self.automation_worker:
+            # Lifecycle §2 — move RUNNING/STARTING -> STOPPING. A second
+            # Stop while already stopping is rejected here (the B5
+            # single-shot disable above already prevents it from the
+            # button; this covers programmatic calls) so the watchdog is
+            # never re-armed. Stop is never *blocked* by this gate: if
+            # the lifecycle says IDLE while a worker demonstrably
+            # exists, the worker is still stopped below.
+            _stop_ok, _stop_reason = self.lifecycle.request_stop()
+            if not _stop_ok and self.lifecycle.phase == self.lifecycle.STOPPING:
+                self.log_manager.log(f'Stop request ignored: {_stop_reason}.', 'WARNING')
+                return
+            if not _stop_ok:
+                self.log_manager.log(f'Stop lifecycle note: {_stop_reason} — proceeding with stop anyway.', 'WARNING')
             self.stop_btn.setEnabled(False)
             self.automation_worker.stop()
             self.append_log('Stop requested...')
@@ -16676,6 +16838,12 @@ class AppGUI(QMainWindow):
             self.automation_thread = None
 
         self.automation_worker = None
+        # Lifecycle §2: the run is fully over only now — the worker
+        # thread has been joined above and its browsers closed in the
+        # worker's own shutdown — so release the single automation slot
+        # and let the next START be accepted. Idempotent: a second call
+        # (direct call + finished signal) is a no-op once IDLE.
+        self.lifecycle.confirm_stopped()
 
     def _start_run_stats_timer(self) -> None:
         """Start the 2 s live-counter refresh for the Control tab (B14)."""
@@ -18257,7 +18425,11 @@ def main():
     # start_automation / stop_automation). If a Chrome window is
     # visible next to the GUI, it is a leftover the cleanup above
     # could not kill (see the counts above), not a fresh launch.
+    # The lifecycle guard enforces this structurally too:
+    # BrowserManager.create_context refuses to open a window unless a
+    # run is active (APP_LIFECYCLE.browser_launch_allowed()).
     logging.info("startup_no_browser_launched=true")
+    logging.info("startup_lifecycle_guard=armed (browser launch requires an active run)")
 
     # Authorization is the first user-facing gate. No browser check,
     # dashboard construction, or automation object is created before it.
