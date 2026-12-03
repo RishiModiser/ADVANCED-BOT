@@ -482,7 +482,7 @@ class DragDropTextEdit(QTextEdit):
         if event.mimeData().hasUrls():
             for url in event.mimeData().urls():
                 file_path = url.toLocalFile()
-                if file_path.lower().endswith('.txt'):
+                if file_path.lower().endswith(('.txt', '.json')):
                     try:
                         file_size = os.path.getsize(file_path)
                         if file_size > self.MAX_DROP_FILE_SIZE:
@@ -490,7 +490,7 @@ class DragDropTextEdit(QTextEdit):
                             self, 'Check input',
                                 f"'{os.path.basename(file_path)}' is "
                                 f"{file_size / (1024 * 1024):.1f} MB; "
-                                "only .txt files up to 1 MB can be dropped here."
+                                "only .txt/.json files up to 1 MB can be dropped here."
                             )
                             continue
                         chunks = []
@@ -501,11 +501,45 @@ class DragDropTextEdit(QTextEdit):
                                     break
                                 chunks.append(chunk)
                         content = ''.join(chunks)
-                        current_text = self.toPlainText()
-                        if current_text.strip():
-                            self.setPlainText(current_text + '\n' + content)
-                        else:
+                        # L8: a dropped file that parses as a complete JSON
+                        # document REPLACES the editor instead of appending
+                        # (appending would create two root objects — invalid
+                        # JSON). A .json drop goes through the load path
+                        # (validate + normalize); a .txt drop replaces with
+                        # the raw text when it parses as JSON, and appends
+                        # only otherwise.
+                        parsed = None
+                        parses_as_json = False
+                        try:
+                            parsed = json.loads(content)
+                            parses_as_json = isinstance(parsed, (dict, list))
+                        except (json.JSONDecodeError, ValueError):
+                            parses_as_json = False
+                        if file_path.lower().endswith('.json'):
+                            if not parses_as_json:
+                                QMessageBox.warning(
+                                    self, 'Check input',
+                                    f"'{os.path.basename(file_path)}' is not valid JSON.\n\nFix the file, then drop it again."
+                                )
+                                continue
+                            try:
+                                validate_rpa_script_data(parsed)
+                                normalized = normalize_rpa_script(parsed)
+                            except ValueError as err:
+                                QMessageBox.warning(
+                                    self, 'Check input',
+                                    f"'{os.path.basename(file_path)}' is not a valid RPA script: {err}\n\nFix the file, then drop it again."
+                                )
+                                continue
+                            self.setPlainText(json.dumps(normalized, indent=2))
+                        elif parses_as_json:
                             self.setPlainText(content)
+                        else:
+                            current_text = self.toPlainText()
+                            if current_text.strip():
+                                self.setPlainText(current_text + '\n' + content)
+                            else:
+                                self.setPlainText(content)
                     except OSError as e:
                         QMessageBox.warning(
                             self, 'Error',
@@ -873,7 +907,7 @@ class HumanBehavior:
         await asyncio.sleep(delay)
     
     @staticmethod
-    async def scroll_page(page: Page, depth_percent: int = None, position: str = 'Intermediate', scroll_type: str = 'Smooth', min_speed: int = 100, max_speed: int = 500):
+    async def scroll_page(page: Page, depth_percent: int = None, position: str = 'Intermediate', scroll_type: str = 'Smooth', min_speed: int = 100, max_speed: int = 500, should_stop=None):
         """Scroll page with enhanced human-like behavior - viewport-based, random direction, pauses, mouse movement.
         
         Args:
@@ -883,6 +917,8 @@ class HumanBehavior:
             scroll_type: Type of scroll - 'Smooth' or 'Auto'
             min_speed: Minimum speed (pause duration in ms) between scroll steps
             max_speed: Maximum speed (pause duration in ms) between scroll steps
+            should_stop: Optional callable returning True when the run should
+                stop — checked each scroll iteration (M6). None = never stop.
         """
         try:
             # A closed page has nothing left to scroll: exit quietly
@@ -914,6 +950,16 @@ class HumanBehavior:
                 min_speed, max_speed = max_speed, min_speed
             if position not in ('Top', 'Bottom', 'Intermediate'):
                 position = 'Intermediate'
+
+            # M6: Stop support — a tall page scrolls for minutes without
+            # this; the callable is checked each loop iteration below.
+            def _stop_requested() -> bool:
+                if should_stop is None:
+                    return False
+                try:
+                    return bool(should_stop())
+                except Exception:
+                    return False
 
             # Get page and viewport info
             page_height = await page.evaluate('document.documentElement.scrollHeight')
@@ -952,12 +998,16 @@ class HumanBehavior:
                 start_position,
             )
             await asyncio.sleep(0.5)
+            if _stop_requested():
+                return False
             
             current_position = start_position
             
             # Scroll in steps towards target with variable speed
             while (scroll_direction == 1 and current_position < target_scroll) or \
                   (scroll_direction == -1 and current_position > target_scroll):
+                if _stop_requested():
+                    return False
                 # Random step size based on viewport (more realistic)
                 step = int(viewport_height * random.uniform(0.3, 0.8)) * scroll_direction
                 next_position = current_position + step
@@ -1008,6 +1058,8 @@ class HumanBehavior:
                 if random.random() < READING_PAUSE_CHANCE:
                     await asyncio.sleep(random.uniform(1.5, 4.0))
             
+            if _stop_requested():
+                return False
             # Final idle pause
             await asyncio.sleep(random.uniform(0.8, 2.5))
             return True
@@ -2214,6 +2266,10 @@ class ScriptExecutor:
     DEFAULT_WHILE_TIMEOUT_MS = 60000
     MAX_WHILE_TIMEOUT_MS = 600000
     MAX_NESTING_DEPTH = 10
+    # H3: typing caps — a pasted text at the builder's 5000 ms/char max
+    # would otherwise type for minutes with Stop unable to interrupt it.
+    MAX_INPUT_TEXT_CHARS = 2000
+    MAX_INPUT_TYPING_SECONDS = 120
 
     def __init__(self, log_manager: LogManager, consent_manager: Optional['ConsentManager'] = None,
                  should_stop=None, proxy_error_handler=None):
@@ -2236,6 +2292,10 @@ class ScriptExecutor:
         # Set when the script was stopped by the user (R3): the caller
         # checks this so a stop is not counted as a failure.
         self.was_stopped = False
+        # H1: set when a quitBrowser step ends the run — the caller checks
+        # this (like was_stopped) so the slot does not relaunch a browser
+        # and does not count the quit as a failure.
+        self.was_quit = False
         # Last error swallowed by execute_script (R19 A): the caller
         # checks it so a user-closed browser (TargetClosedError) is
         # recognised instead of counting as a script failure. None
@@ -2262,6 +2322,39 @@ class ScriptExecutor:
             return bool(self.should_stop is not None and self.should_stop())
         except Exception:
             return False
+
+    async def _type_text(self, selector: str, text: str, typing_delay: float, idx: int) -> Optional[str]:
+        """Type *text* into *selector* one character at a time.
+
+        H3: Stop is checked inside the character loop (the per-step check
+        cannot interrupt a long paste), and each pass is capped at
+        MAX_INPUT_TYPING_SECONDS so a slow typing delay can never block
+        the run for minutes. Returns 'stop' when the user stopped the
+        run, else None. A timeout breaks out early — the caller's
+        verification then fails the step with a clear message instead of
+        hanging.
+        """
+        deadline = time.monotonic() + self.MAX_INPUT_TYPING_SECONDS
+        for char in text:
+            if self._check_stop():
+                self.was_stopped = True
+                self.log_manager.log(
+                    f'■ Step {idx + 1}: Typing interrupted by stop', 'INFO'
+                )
+                return 'stop'
+            if time.monotonic() >= deadline:
+                self.log_manager.log(
+                    f'⚠ Step {idx + 1}: Typing timed out after '
+                    f'{self.MAX_INPUT_TYPING_SECONDS}s — typed text is '
+                    'incomplete',
+                    'WARNING',
+                )
+                break
+            await self.current_page.type(
+                selector, char,
+                delay=random.uniform(typing_delay * 0.8, typing_delay * 1.2),
+            )
+        return None
 
     @staticmethod
     def _is_proxy_error_text(error: Exception) -> bool:
@@ -2469,6 +2562,7 @@ class ScriptExecutor:
             self.context = context
             self.failed_step_count = 0
             self.was_stopped = False
+            self.was_quit = False
             self.last_error = None
             steps = script.get('steps', [])
 
@@ -2487,6 +2581,12 @@ class ScriptExecutor:
                 self.was_stopped = True
                 self.log_manager.log('■ RPA script stopped by user')
                 return False
+            if signal == 'quit':
+                # H1: quitBrowser ends the whole run by design — the quit
+                # itself is not a failure; any earlier failed steps still
+                # count via failed_step_count below.
+                self.was_quit = True
+                self.log_manager.log('■ RPA script ended by quitBrowser')
 
             if self.failed_step_count > 0:
                 self.log_manager.log(
@@ -2507,13 +2607,16 @@ class ScriptExecutor:
             self.log_manager.log(f'Script execution error: {e}', 'ERROR')
             return False
 
-    async def _execute_steps(self, steps: List[Dict[str, Any]], start_idx: int, end_idx: int, _depth: int = 0):
+    async def _execute_steps(self, steps: List[Dict[str, Any]], start_idx: int, end_idx: int, _depth: int = 0, _deadline: float = None):
         """Execute a range of steps, recursing into nested step lists.
 
         Returns a control signal: None when the range ran to the end,
         'break' when a 'break' step was hit (the innermost enclosing
-        loop consumes it; an 'if' propagates it), or 'quit' when a
-        'quitBrowser' step ended the run (propagates out of everything).
+        loop consumes it; an 'if' propagates it), 'quit' when a
+        'quitBrowser' step ended the run (propagates out of everything),
+        'stop' when the user stopped the run, or 'timeout' when the
+        _deadline passed down by an enclosing 'while' loop expired
+        (L4: checked between steps, inside nested loops too).
 
         Nested-step depth is capped at MAX_NESTING_DEPTH so a malicious
         or malformed script cannot recurse forever. Per-step errors are
@@ -2530,17 +2633,28 @@ class ScriptExecutor:
 
         idx = start_idx
         while idx < end_idx:
-            step = steps[idx]
-            step_type = step.get('type')
-            self.log_manager.log(f'▶ Starting step {idx + 1}/{len(steps)}: {step_type}')
+            # L4: a deadline passed down by an enclosing 'while' loop is
+            # honoured between steps, not just between loop iterations.
+            if _deadline is not None and time.monotonic() >= _deadline:
+                return 'timeout'
             # R3: Stop must interrupt a running script — check before
             # every step, not just between browsers.
             if self._check_stop():
                 self.was_stopped = True
                 self.log_manager.log('■ RPA script stopped by user', 'INFO')
                 return 'stop'
-            
+
             try:
+                # L5: the step fetch lives inside the per-step try, so a
+                # malformed (non-dict) step fails just that step instead
+                # of aborting the whole script.
+                step = steps[idx]
+                if not isinstance(step, dict):
+                    raise TypeError(
+                        f"step must be an object, got {type(step).__name__}"
+                    )
+                step_type = step.get('type')
+                self.log_manager.log(f'▶ Starting step {idx + 1}/{len(steps)}: {step_type}')
                 if step_type == 'newPage':
                     # Always create a new page when newPage action is used
                     # This ensures New Tab action works properly in RPA Script Creator
@@ -2655,7 +2769,8 @@ class ScriptExecutor:
                             position,
                             scroll_type=scroll_type,
                             min_speed=min_speed,
-                            max_speed=max_speed
+                            max_speed=max_speed,
+                            should_stop=self._check_stop
                         )
                         if scrolled:
                             self.log_manager.log(f'✓ Step {idx + 1}: Scrolled to depth {depth}% from {position} ({scroll_type} type)')
@@ -2736,9 +2851,22 @@ class ScriptExecutor:
                             # Clear existing text
                             await self.current_page.fill(selector, '')
 
-                            # Type with human-like delay
-                            for char in text:
-                                await self.current_page.type(selector, char, delay=random.uniform(typing_delay * 0.8, typing_delay * 1.2))
+                            # H3: cap the text — an unbounded paste at the
+                            # builder's 5000 ms/char max would type for
+                            # minutes; only the first MAX_INPUT_TEXT_CHARS
+                            # are typed (and verified against).
+                            if len(text) > self.MAX_INPUT_TEXT_CHARS:
+                                self.log_manager.log(
+                                    f'⚠ Step {idx + 1}: Input text capped at '
+                                    f'{self.MAX_INPUT_TEXT_CHARS} characters '
+                                    f'({len(text)} given)',
+                                    'WARNING',
+                                )
+                                text = text[:self.MAX_INPUT_TEXT_CHARS]
+                            # Type with human-like delay (H3: stop-checked
+                            # per character, time-capped — see _type_text).
+                            if await self._type_text(selector, text, typing_delay, idx) == 'stop':
+                                return 'stop'
 
                             # R1: verify the typed value actually landed —
                             # a swallowed / mistyped value must never be
@@ -2750,8 +2878,8 @@ class ScriptExecutor:
                             if typed_value is None or typed_value != text:
                                 try:
                                     await self.current_page.fill(selector, '')
-                                    for char in text:
-                                        await self.current_page.type(selector, char, delay=random.uniform(typing_delay * 0.8, typing_delay * 1.2))
+                                    if await self._type_text(selector, text, typing_delay, idx) == 'stop':
+                                        return 'stop'
                                     typed_value = await self.current_page.input_value(selector)
                                 except Exception:
                                     typed_value = None
@@ -2766,34 +2894,61 @@ class ScriptExecutor:
                 
                 elif step_type == 'closePage':
                     if self.current_page:
-                        await self.current_page.close()
+                        # L2: drop the reference BEFORE closing — if
+                        # close() raises, later steps must not keep acting
+                        # on the closed page object.
+                        page = self.current_page
                         self.current_page = None
-                        self.log_manager.log(f'✓ Step {idx + 1}: Page closed')
+                        try:
+                            await page.close()
+                        except Exception as e:
+                            self._step_error(idx, f'Failed to close page: {e}')
+                        else:
+                            self.log_manager.log(f'✓ Step {idx + 1}: Page closed')
                     else:
                         self._step_error(idx, 'No page to close')
                 
                 elif step_type == 'refresh':
-                    # Refresh Webpage
+                    # Refresh Webpage — checked like navigate (L3): a 4xx/5xx
+                    # or browser error page is a step error, not a success.
                     if self.current_page:
-                        await self.current_page.reload(wait_until='domcontentloaded')
-                        self.log_manager.log(f'✓ Step {idx + 1}: Page refreshed')
-                        
-                        # Handle consent popups after refresh if consent manager is available
-                        if self.consent_manager:
-                            try:
-                                self.consent_manager.reset_handled_popups()
-                                await self.consent_manager.handle_consents(self.current_page)
-                            except Exception as e:
-                                self.log_manager.log(f'Consent handler error: {e}', 'WARNING')
+                        timeout = step.get('timeout', 30000)
+                        try:
+                            response = await self.current_page.reload(wait_until='domcontentloaded', timeout=timeout)
+                        except Exception as e:
+                            self._step_error(idx, f'Refresh failed: {e}')
+                        else:
+                            status = response.status if response is not None else None
+                            landed_url = self.current_page.url or ''
+                            if status is not None and status >= 400:
+                                self._step_error(idx, f'Refresh failed: page returned HTTP {status}')
+                            elif landed_url.startswith('chrome-error://'):
+                                self._step_error(idx, 'Refresh failed: browser error page')
+                            else:
+                                self.log_manager.log(f'✓ Step {idx + 1}: Page refreshed')
+
+                                # Handle consent popups after refresh if consent manager is available
+                                if self.consent_manager:
+                                    try:
+                                        self.consent_manager.reset_handled_popups()
+                                        await self.consent_manager.handle_consents(self.current_page)
+                                    except Exception as e:
+                                        self.log_manager.log(f'Consent handler error: {e}', 'WARNING')
                     else:
                         self._step_error(idx, 'No page available')
                 
                 elif step_type == 'closeTab':
                     # Close Tab (same as closePage)
                     if self.current_page:
-                        await self.current_page.close()
+                        # L2: drop the reference BEFORE closing (see closePage).
+                        page = self.current_page
                         self.current_page = None
-                        self.log_manager.log(f'✓ Step {idx + 1}: Tab closed')
+                        try:
+                            await page.close()
+                        except Exception as e:
+                            self._step_error(idx, f'Failed to close tab: {e}')
+                        else:
+                            self.log_manager.log(f'✓ Step {idx + 1}: Tab closed')
                     else:
                         self._step_error(idx, 'No tab to close')
                 
@@ -2801,8 +2956,11 @@ class ScriptExecutor:
                     # Quit Browser - close all pages in context
                     if self.context:
                         try:
-                            await self.context.close()
+                            # L2: drop the page reference before closing,
+                            # so a close() failure cannot leave later steps
+                            # acting on a closed page.
                             self.current_page = None
+                            await self.context.close()
                             self.log_manager.log(f'✓ Step {idx + 1}: Browser quit')
                             return 'quit'  # End the whole run, even from inside a loop/if
                         except Exception as e:
@@ -2823,9 +2981,10 @@ class ScriptExecutor:
                         f'{branch_key} ({len(branch)} step(s))'
                     )
                     signal = await self._execute_steps(
-                        branch, 0, len(branch), _depth=_depth + 1
+                        branch, 0, len(branch), _depth=_depth + 1,
+                        _deadline=_deadline
                     )
-                    if signal in ('break', 'quit', 'stop'):
+                    if signal in ('break', 'quit', 'stop', 'timeout'):
                         return signal
 
                 elif step_type == 'forLoopElements':
@@ -2851,10 +3010,9 @@ class ScriptExecutor:
                                 f'capped at {self.MAX_LOOP_ELEMENTS}',
                                 'WARNING',
                             )
-                        elements = await self.current_page.query_selector_all(selector)
-                        # R6: wait briefly for elements to appear — a
-                        # slow page must not produce a silent 0-iteration
-                        # loop.
+                        # M2: wait FIRST, then query — querying before the
+                        # wait snapshots an empty DOM on slow pages and the
+                        # loop silently runs 0 iterations.
                         try:
                             await self.current_page.wait_for_selector(selector, timeout=3000)
                         except Exception:
@@ -2862,6 +3020,7 @@ class ScriptExecutor:
                                 f'⚠ Step {idx + 1}: No elements appeared for {selector!r} within 3 s',
                                 'WARNING',
                             )
+                        elements = await self.current_page.query_selector_all(selector)
                         take = min(len(elements), limit)
                         self.log_manager.log(
                             f'▶ Step {idx + 1}: For-each loop over '
@@ -2874,7 +3033,8 @@ class ScriptExecutor:
                                 self.loop_element = elements[element_idx]
                                 self.loop_index = element_idx
                                 signal = await self._execute_steps(
-                                    nested, 0, len(nested), _depth=_depth + 1
+                                    nested, 0, len(nested), _depth=_depth + 1,
+                                    _deadline=_deadline
                                 )
                                 if signal == 'break':
                                     self.log_manager.log(
@@ -2887,6 +3047,8 @@ class ScriptExecutor:
                                     return 'quit'
                                 if signal == 'stop':
                                     return 'stop'
+                                if signal == 'timeout':
+                                    return 'timeout'
                         finally:
                             self.loop_element, self.loop_index = prev_element, prev_index
 
@@ -2914,7 +3076,8 @@ class ScriptExecutor:
                     )
                     for iteration in range(count):
                         signal = await self._execute_steps(
-                            nested, 0, len(nested), _depth=_depth + 1
+                            nested, 0, len(nested), _depth=_depth + 1,
+                            _deadline=_deadline
                         )
                         if signal == 'break':
                             self.log_manager.log(
@@ -2926,6 +3089,8 @@ class ScriptExecutor:
                             return 'quit'
                         if signal == 'stop':
                             return 'stop'
+                        if signal == 'timeout':
+                            return 'timeout'
                     else:
                         self.log_manager.log(
                             f'✓ Step {idx + 1}: Loop finished '
@@ -2975,7 +3140,8 @@ class ScriptExecutor:
                             stop_reason = 'condition_false'
                             break
                         signal = await self._execute_steps(
-                            nested, 0, len(nested), _depth=_depth + 1
+                            nested, 0, len(nested), _depth=_depth + 1,
+                            _deadline=deadline
                         )
                         iteration += 1
                         if signal == 'break':
@@ -2985,6 +3151,9 @@ class ScriptExecutor:
                             return 'quit'
                         if signal == 'stop':
                             return 'stop'
+                        if signal == 'timeout':
+                            stop_reason = 'timeout'
+                            break
                     if stop_reason == 'timeout':
                         self.log_manager.log(
                             f'⚠ Step {idx + 1}: While loop stopped by '
@@ -3018,7 +3187,7 @@ class ScriptExecutor:
                     return 'break'
                 
                 else:
-                    self.log_manager.log(f'⚠ Step {idx + 1}: Unknown step type: {step_type}', 'WARNING')
+                    self._step_error(idx, f'Unknown step type: {step_type}')
                 
             except Exception as e:
                 self.failed_step_count += 1
@@ -9386,6 +9555,7 @@ class AutomationWorker(QObject):
                     context = None
                     is_browser_open = False
                     used_proxy = None
+                    quit_requested = False
                     try:
                         # Check stop immediately at start of each iteration
                         if not self.running:
@@ -9515,6 +9685,14 @@ class AutomationWorker(QObject):
                             self.emit_log(f'[Browser {concurrent_num}] ✗ RPA script had errors', 'WARNING')
                             consecutive_failures += 1
                         
+                        if script_executor.was_quit:
+                            # H1: quitBrowser ends the whole run — do not
+                            # restart this slot (and do not count it as a
+                            # failure); the pool must not respawn it either.
+                            quit_requested = True
+                            self._slot_exit_reason[concurrent_num] = 'quit'
+                            self.emit_log(f'[Browser {concurrent_num}] ■ RPA script ended by quitBrowser — slot finished')
+
                         # Script finished (success or clean error) — use fresh proxy next time
                         retry_proxy = None
                         proxy_retries = 0
@@ -9571,6 +9749,13 @@ class AutomationWorker(QObject):
                         if should_restart:
                             self.emit_log(f'[Browser {concurrent_num}] ⟳ Immediately launching replacement browser...')
                             # Immediate restart — no delay maintains the configured concurrent count
+
+                    # H1: quitBrowser ended the run — break out of the slot
+                    # loop instead of launching a replacement browser.
+                    # (should_restart alone cannot stop the loop: the next
+                    # iteration would launch a fresh browser.)
+                    if quit_requested:
+                        break
 
                     # C3: exponential backoff after consecutive failures so
                     # a fast-failing slot cannot spin up browsers in a loop.
@@ -10149,11 +10334,12 @@ def normalize_step_config(step_type: str, config: Dict[str, Any]) -> Dict[str, A
     else:
         normalized = config.copy()
 
-    # Preserve any additional properties not specifically mapped
-    # IMPORTANT: Don't preserve 'type' as it may conflict with step type.
+    # Preserve any additional properties not specifically mapped.
+    # 'type' is not preserved as it may conflict with step type.
     # 'count' is folded into 'iterations' for forLoopTimes, so it is not
-    # preserved separately there.
-    excluded_keys = ['remark', 'description', 'type']
+    # preserved separately there. L6: 'remark'/'description' ARE preserved
+    # now — dropping them made every save/load round-trip lossy.
+    excluded_keys = ['type']
     if step_type == 'forLoopTimes':
         excluded_keys.append('count')
     for key, value in config.items():
@@ -10268,15 +10454,33 @@ def normalize_rpa_script(data: Any) -> Dict[str, Any]:
             normalized_steps.append(normalized_step)
     
     # Return in expected format
-    return {
+    result = {
         'name': data.get('name', 'Loaded Script') if isinstance(data, dict) else 'Loaded Script',
         'description': data.get('description', 'Script loaded from JSON') if isinstance(data, dict) else 'Script loaded from JSON',
         'steps': normalized_steps
     }
+    # L6: unknown top-level keys (version, author, variables, ...) ride
+    # through untouched so a save/load round-trip is not lossy. Only for
+    # real script objects (with a 'steps' list) — a bare single step must
+    # not leak its own fields to the top level.
+    if isinstance(data, dict) and 'steps' in data:
+        for key, value in data.items():
+            if key not in result:
+                result[key] = value
+    return result
 
 
 def normalize_playwright_cookies(raw_cookies: Any) -> tuple[List[Dict[str, Any]], int]:
     """Normalize imported cookies to Playwright-compatible format."""
+    if isinstance(raw_cookies, dict):
+        # L7a: accept a single cookie object or a {"cookies": [...]}
+        # wrapper instead of rejecting every non-list outright.
+        if isinstance(raw_cookies.get('cookies'), list):
+            raw_cookies = raw_cookies['cookies']
+        elif isinstance(raw_cookies.get('name'), str) and 'value' in raw_cookies:
+            raw_cookies = [raw_cookies]
+        else:
+            return [], 0
     if not isinstance(raw_cookies, list):
         return [], 0
 
@@ -10321,6 +10525,13 @@ def normalize_playwright_cookies(raw_cookies: Any) -> tuple[List[Dict[str, Any]]
                 except (TypeError, ValueError):
                     expires_parsed = None
             if expires_parsed is not None and math.isfinite(expires_parsed):
+                # L7b: some exporters store expires in milliseconds. A value
+                # past year 2100 in seconds is ms ONLY when dividing by 1000
+                # still leaves a future date — a plain divide would also
+                # destroy far-future second sentinels (e.g. 9999999999 or
+                # year-9999), turning them into 1970s dates.
+                if expires_parsed > 4102444800 and expires_parsed / 1000 > time.time():
+                    expires_parsed /= 1000
                 if expires_parsed > 0 and expires_parsed <= time.time():
                     # Expired cookie: the browser would drop it (or
                     # Playwright would reject the whole batch) — skip it
@@ -10391,7 +10602,7 @@ def parse_netscape_cookies(text: str) -> tuple[List[Dict[str, Any]], int]:
         if len(parts) < 7:
             skipped += 1
             continue
-        domain, _flag, path, secure, expires_raw, name = parts[:6]
+        domain, flag, path, secure, expires_raw, name = parts[:6]
         value = parts[6]
         if len(parts) > 7:
             value = '\t'.join(parts[6:]) if '\t' in line else ' '.join(parts[6:])
@@ -10399,6 +10610,10 @@ def parse_netscape_cookies(text: str) -> tuple[List[Dict[str, Any]], int]:
             expires = float(expires_raw)
         except (TypeError, ValueError):
             expires = 0
+        # L7c: the Netscape flag (TRUE = subdomains included) is preserved
+        # as a leading-dot domain instead of being dropped.
+        if flag.strip().upper() == 'TRUE' and not domain.startswith('.'):
+            domain = '.' + domain
         cookie: Dict[str, Any] = {
             'domain': domain,
             'path': path or '/',
@@ -12521,6 +12736,10 @@ class AppGUI(QMainWindow):
         """)
         self.script_editor.textChanged.connect(self._on_script_text_changed)
         json_layout.addWidget(self.script_editor, 1)
+        # M5: inline JSON-sync error line (set by _set_script_sync_error).
+        self.script_sync_status = QLabel('')
+        self.script_sync_status.setWordWrap(True)
+        json_layout.addWidget(self.script_sync_status)
         
         script_tabs.addTab(json_widget, 'JSON Editor')
         
@@ -12568,6 +12787,7 @@ class AppGUI(QMainWindow):
         # Initialize workflow data storage
         self.workflow_steps = []
         self.syncing = False  # Prevent recursive syncing
+        self._json_sync_failed = False  # M5: last JSON → visual sync failed
 
         scroll_area.setWidget(widget)
         return scroll_area
@@ -13053,7 +13273,13 @@ class AppGUI(QMainWindow):
                 # Validate and normalize RPA script JSON
                 try:
                     raw_script = json.loads(rpa_script_text)
-                    
+
+                    # M1: validate like save/load do — a builder-default
+                    # step (empty selector / missing condition) must fail
+                    # here with a clear 'Check input' warning instead of
+                    # reaching the generic start handler.
+                    validate_rpa_script_data(raw_script)
+
                     # Normalize the script to handle different formats
                     rpa_script = normalize_rpa_script(raw_script)
                     
@@ -13069,6 +13295,10 @@ class AppGUI(QMainWindow):
                         
                 except json.JSONDecodeError as e:
                     QMessageBox.warning(self, 'Check input', f'RPA script has invalid JSON syntax: {str(e)}\n\nFix the JSON syntax, then try again.')
+                    self.start_btn.setEnabled(True)
+                    return
+                except ValueError as e:
+                    QMessageBox.warning(self, 'Check input', f'RPA script is invalid: {e}\n\nFix the script in the RPA Script Creator, then try again.')
                     self.start_btn.setEnabled(True)
                     return
                 
@@ -13534,7 +13764,7 @@ class AppGUI(QMainWindow):
             )
             
             if file_path:
-                with open(file_path, 'w') as f:
+                with open(file_path, 'w', encoding='utf-8') as f:
                     f.write(script_text)
                 QMessageBox.information(self, 'Done', 'Script saved successfully')
                 
@@ -13551,7 +13781,7 @@ class AppGUI(QMainWindow):
             )
             
             if file_path:
-                with open(file_path, 'r') as f:
+                with open(file_path, 'r', encoding='utf-8-sig') as f:
                     script_text = f.read()
                 
                 # Parse JSON
@@ -13652,6 +13882,14 @@ class AppGUI(QMainWindow):
     
     def show_step_config(self, step: Dict[str, Any]):
         """Show configuration panel for selected step."""
+        # H2: resolve the live step by id — a JSON sync may have rebuilt
+        # the workflow since this panel's step object was captured.
+        step_id = step.get('id') if isinstance(step, dict) else None
+        if step_id is not None:
+            step = next(
+                (s for s in self.workflow_steps if s.get('id') == step_id),
+                step,
+            )
         self.clear_step_config()
         
         step_type = step['type']
@@ -13882,9 +14120,19 @@ class AppGUI(QMainWindow):
     
     def update_step_config(self, step: Dict[str, Any], key: str, value: Any):
         """Update step configuration."""
-        if 'config' not in step:
-            step['config'] = {}
-        step['config'][key] = value
+        # H2: the panel closes over a step dict that sync_json_to_visual
+        # may have rebuilt — resolve the live step by id so edits land on
+        # the step the workflow actually holds, not an orphaned dict.
+        live_step = step
+        step_id = step.get('id') if isinstance(step, dict) else None
+        if step_id is not None:
+            live_step = next(
+                (s for s in self.workflow_steps if s.get('id') == step_id),
+                step,
+            )
+        if 'config' not in live_step:
+            live_step['config'] = {}
+        live_step['config'][key] = value
         
         # Sync to JSON
         self.sync_visual_to_json()
@@ -13929,6 +14177,11 @@ class AppGUI(QMainWindow):
         Rebuilding the visual builder on every keystroke loses selection
         and config-panel state, so wait 400 ms after the last keystroke.
         """
+        # H2: a programmatic setPlainText (from sync_visual_to_json) must
+        # not arm the reverse sync — without this guard every config edit
+        # rebuilds the workflow 400 ms later and orphans the panel.
+        if self.syncing:
+            return
         from PySide6.QtCore import QTimer
         timer = getattr(self, '_json_sync_timer', None)
         if timer is None:
@@ -13937,6 +14190,23 @@ class AppGUI(QMainWindow):
             timer.timeout.connect(self.sync_json_to_visual)
             self._json_sync_timer = timer
         timer.start(400)
+
+    def _set_script_sync_error(self, message: Optional[str]):
+        """Show (or clear) the inline JSON-sync error under the editor.
+
+        M5: a failed JSON → visual sync must be visible, not a silent
+        ``pass`` that leaves a stale builder on screen.
+        """
+        self._json_sync_failed = message is not None
+        label = getattr(self, 'script_sync_status', None)
+        if label is None:
+            return
+        if message:
+            label.setText(f'⚠ {message}')
+            label.setStyleSheet('color: #b91c1c; font-weight: bold;')
+        else:
+            label.setText('')
+            label.setStyleSheet('')
 
     def sync_json_to_visual(self):
         """Sync JSON editor to visual builder with normalization support."""
@@ -13948,6 +14218,13 @@ class AppGUI(QMainWindow):
         try:
             json_text = self.script_editor.toPlainText().strip()
             if not json_text:
+                # M4: an emptied editor clears the workflow — otherwise
+                # Start re-syncs the stale steps back and runs a script
+                # the user just deleted.
+                self.workflow_list.clear()
+                self.workflow_steps = []
+                self.clear_step_config()
+                self._set_script_sync_error(None)
                 return
             
             # Parse JSON
@@ -14006,6 +14283,15 @@ class AppGUI(QMainWindow):
                     if self.workflow_list.item(row).data(Qt.UserRole) == selected_id:
                         self.workflow_list.setCurrentRow(row)
                         break
+                # H2: re-show the panel for the selected step so its fields
+                # track the rebuilt workflow instead of the orphaned step
+                # object the panel previously closed over.
+                selected_step = next(
+                    (s for s in self.workflow_steps if s.get('id') == selected_id),
+                    None,
+                )
+                if selected_step is not None:
+                    self.show_step_config(selected_step)
             
             # Update JSON editor with normalized format (only if it changed)
             normalized_text = json.dumps(normalized_script, indent=2)
@@ -14014,17 +14300,38 @@ class AppGUI(QMainWindow):
                 self.syncing = False
                 self.script_editor.setPlainText(normalized_text)
                 self.syncing = True
-        
-        except json.JSONDecodeError:
-            pass  # Invalid JSON, don't update visual
+            self._set_script_sync_error(None)
+
+        except json.JSONDecodeError as e:
+            # M5: never fail silently — show the error inline so the
+            # visual builder is visibly stale instead of trusted.
+            self._set_script_sync_error(f'Invalid JSON: {e}')
         except Exception as e:
-            pass  # Other errors, don't update visual
+            self._set_script_sync_error(f'Could not sync JSON to visual builder: {e}')
         
         finally:
             self.syncing = False
     
     def force_sync(self):
-        """Force synchronization from visual builder to JSON editor."""
+        """Force synchronization between the JSON editor and the visual builder.
+
+        M5: a pending debounced JSON edit is flushed FIRST (sync JSON →
+        visual) so clicking Sync within the 400 ms window cannot overwrite
+        the just-typed JSON with the stale visual workflow. If that JSON is
+        invalid, the visual builder is left untouched.
+        """
+        timer = getattr(self, '_json_sync_timer', None)
+        if timer is not None and timer.isActive():
+            timer.stop()
+            self.sync_json_to_visual()
+        if getattr(self, '_json_sync_failed', False):
+            QMessageBox.warning(
+                self, 'Check input',
+                'The JSON editor has an error (see the message under the '
+                'editor). Fix it first — the visual builder was not '
+                'overwritten.'
+            )
+            return
         # Sync visual to JSON
         self.sync_visual_to_json()
         QMessageBox.information(self, 'Done', 'Visual builder synced to JSON editor')
@@ -14068,7 +14375,15 @@ class AppGUI(QMainWindow):
             'scroll': 'Scroll',
             'click': 'Click Element',
             'input': 'Input Text',
-            'closePage': 'Close Page'
+            'closePage': 'Close Page',
+            'refresh': 'Refresh Webpage',
+            'closeTab': 'Close Tab',
+            'if': 'Statement If',
+            'forLoopElements': 'For Loop Elements',
+            'forLoopTimes': 'For Loop Times',
+            'while': 'While Loop',
+            'break': 'Exit Loop',
+            'quitBrowser': 'Quit Browser'
         }
         return mapping.get(step_type, step_type)
     
@@ -14076,7 +14391,7 @@ class AppGUI(QMainWindow):
         """Get default configuration for step type."""
         defaults = {
             'navigate': {'url': 'https://example.com', 'timeout': 30000},
-            'wait': {'duration': 2000, 'mode': 'Fixed'},
+            'wait': {'duration': 2000, 'mode': 'Fixed', 'min_duration': 2000, 'max_duration': 5000},
             'scroll': {'depth': 50, 'scroll_type': 'Smooth', 'min_speed': 100, 'max_speed': 500},
             'click': {'selector': ''},
             'input': {'selector': '', 'text': ''},

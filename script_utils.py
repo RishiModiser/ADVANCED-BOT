@@ -12,6 +12,24 @@ from typing import Any, Dict, List, Optional
 # Step types that act on a page element and therefore need a selector.
 SELECTOR_STEP_TYPES = frozenset({"click", "input"})
 
+# Step types the executor understands (ScriptExecutor._execute_steps),
+# plus the legacy aliases normalize_action_type maps to them — validation
+# runs on raw data, so an alias must not be rejected here (M3).
+KNOWN_STEP_TYPES = frozenset({
+    # Canonical executor types (all 15).
+    "newPage", "navigate", "wait", "scroll", "click", "input",
+    "closePage", "refresh", "closeTab", "if", "forLoopElements",
+    "forLoopTimes", "while", "break", "quitBrowser",
+    # Legacy aliases accepted by normalize_action_type.
+    "gotoUrl", "goto", "gotoURL", "goToUrl", "openUrl",
+    "waitTime", "waitFor", "delay", "sleep", "pause",
+    "scrollPage", "pageScroll", "scrollTo",
+    "clickElement", "clickOn",
+    "inputText", "typeText", "enterText",
+    "openPage", "createPage", "newTab", "openTab",
+    "close", "closeCurrentPage",
+})
+
 # Condition kinds understood by ScriptExecutor._evaluate_condition.
 # Structured conditions are written as condition_type / condition_value /
 # condition_selector on the step (flat, or inside its 'config' dict).
@@ -133,6 +151,12 @@ def _validate_steps(steps: List[Any], label: str, depth: int) -> None:
         step_type = step.get("type")
         if not isinstance(step_type, str) or not step_type.strip():
             raise ValueError(f"{step_label} must define a non-empty 'type'")
+        # M3: a typo'd type must fail validation instead of running a
+        # script that does nothing and reports success.
+        if step_type.strip() not in KNOWN_STEP_TYPES:
+            raise ValueError(
+                f"{step_label}: unknown step type '{step_type}'"
+            )
 
         if step_type in SELECTOR_STEP_TYPES:
             selector = _step_field(step, "selector")
