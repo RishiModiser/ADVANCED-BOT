@@ -630,13 +630,20 @@ class SystemRequirementsPanel(QGroupBox):
             target.unlink(missing_ok=True)
             return False, "Downloaded Visual C++ installer failed verification."
         progress_cb(-1, "Installing\u2026")
-        result = subprocess.run(
-            [str(target), "/install", "/quiet", "/norestart"],
-            capture_output=True,
-            text=True,
-            check=False,
-            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
-        )
+        try:
+            result = subprocess.run(
+                [str(target), "/install", "/quiet", "/norestart"],
+                capture_output=True,
+                text=True,
+                check=False,
+                # R24 F2: a hung installer used to sit on "Installing…"
+                # forever with no error and no Retry. 10 minutes, then
+                # fail so the row shows an error + Retry.
+                timeout=600,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            )
+        except subprocess.TimeoutExpired:
+            return False, "Visual C++ installer timed out after 10 minutes — Retry to try again."
         return (
             result.returncode in (0, 1638, 3010) and vcredist_status().status == "Installed",
             "Microsoft Visual C++ Runtime installation completed."

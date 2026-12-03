@@ -4,9 +4,12 @@ from __future__ import annotations
 
 import os
 import platform
+import queue
 import re
 import subprocess
 import sys
+import threading
+import time
 from pathlib import Path
 from typing import Callable, Dict, Iterable
 
@@ -262,6 +265,12 @@ def run_command_streaming(
     soon as the child writes it, so callers can report REAL download
     progress parsed from the installer's own output. Returns the
     CompletedProcess with the full merged output in ``stdout``.
+
+    R24 F2: a network stall used to hang the Downloads worker forever —
+    the read loop waited for EOF and ``proc.wait()`` had no timeout, so
+    the row never errored and Retry never became available. Now, if no
+    output arrives for 300 s, the child is killed and a non-zero
+    CompletedProcess with the partial output is returned instead.
     """
     flags = {"creationflags": getattr(subprocess, "CREATE_NO_WINDOW", 0)}
     proc = subprocess.Popen(
@@ -270,10 +279,35 @@ def run_command_streaming(
     chunks: list[str] = []
     buf = ""
     assert proc.stdout is not None
+    # The blocking read runs in a daemon thread feeding a queue, so the
+    # main loop can enforce the inactivity deadline (read1 itself takes
+    # no timeout, and select() does not work on Windows pipes).
+    out_queue: queue.Queue[bytes | None] = queue.Queue()
+
+    def _reader() -> None:
+        try:
+            while True:
+                data = proc.stdout.read1(8192)
+                if not data:
+                    break
+                out_queue.put(data)
+        except Exception:
+            pass
+        finally:
+            out_queue.put(None)
+
+    threading.Thread(target=_reader, daemon=True).start()
+    deadline = time.monotonic() + 300
+    timed_out = False
     while True:
-        data = proc.stdout.read1(8192)
-        if not data:
+        try:
+            data = out_queue.get(timeout=max(0, deadline - time.monotonic()))
+        except queue.Empty:
+            timed_out = True
             break
+        if data is None:
+            break
+        deadline = time.monotonic() + 300  # any output resets the deadline
         text = data.decode("utf-8", errors="replace")
         chunks.append(text)
         buf += text
@@ -282,24 +316,16 @@ def run_command_streaming(
         for part in parts:
             if part.strip():
                 on_output(part)
+    if timed_out:
+        proc.kill()
+        if buf.strip():
+            on_output(buf)
+        proc.wait()
+        return subprocess.CompletedProcess(command, 1, "".join(chunks), "")
     if buf.strip():
         on_output(buf)
     proc.wait()
     return subprocess.CompletedProcess(command, proc.returncode, "".join(chunks), "")
-
-
-def install_missing_browsers(
-    browsers: Iterable[str] = SUPPORTED_BROWSERS,
-) -> subprocess.CompletedProcess[str]:
-    """Install missing browsers through the bundled or source Playwright CLI."""
-    configure_browser_environment()
-    return subprocess.run(
-        _browser_install_command(browsers),
-        capture_output=True,
-        text=True,
-        check=False,
-        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
-    )
 
 
 def install_missing_browsers_streaming(
