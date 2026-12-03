@@ -13,6 +13,7 @@ a = Analysis(
         ('assets/humanex_bot_v5.svg', 'assets'),
         ('assets/humanex_bot_v5.ico', 'assets'),
         ('version.json', '.'),
+        ('requirements.txt', '.'),
         *browser_data,
     ],
     hiddenimports=[
