@@ -174,6 +174,14 @@ class LicenseClient:
         self.api_url = (configured_url or PRODUCTION_API_URL).strip()
         parsed = urllib.parse.urlparse(self.api_url)
         if parsed.scheme != "https" or not parsed.netloc:
+            # Full sweep B6: name the file so the user knows what to
+            # delete/fix instead of facing a dead-end dialog.
+            if config_path:
+                raise LicenseConfigurationError(
+                    f"The license service endpoint in {config_path} must use HTTPS. "
+                    "Delete the file or use 'Reset license settings' to use the "
+                    "default license server."
+                )
             raise LicenseConfigurationError("The license service endpoint must use HTTPS.")
         self.timeout = max(1, int(timeout))
         self.identity = identity or DeviceIdentity()
@@ -185,10 +193,20 @@ class LicenseClient:
         except FileNotFoundError:
             return ""
         except (OSError, json.JSONDecodeError) as exc:
-            raise LicenseConfigurationError("License configuration could not be read.") from exc
+            # Full sweep B6: name the file — the dialog offers a
+            # "Reset license settings" button that deletes it.
+            raise LicenseConfigurationError(
+                f"License configuration file could not be read: {config_path}. "
+                "Delete the file or use 'Reset license settings' to use the "
+                "default license server."
+            ) from exc
         value = data.get("api_url") if isinstance(data, dict) else None
         if value is not None and not isinstance(value, str):
-            raise LicenseConfigurationError("License configuration contains an invalid endpoint.")
+            raise LicenseConfigurationError(
+                f"License configuration contains an invalid endpoint: {config_path}. "
+                "Delete the file or use 'Reset license settings' to use the "
+                "default license server."
+            )
         return value or ""
 
     def verify(self, license_key: str) -> LicenseResult:

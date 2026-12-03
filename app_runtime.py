@@ -191,7 +191,15 @@ def resource_path(*parts: str) -> Path:
 
 
 def app_data_path(*parts: str) -> Path:
-    """Return a writable per-user application-data path."""
+    """Return a writable per-user application-data path.
+
+    Full sweep B8: if the app-data folder cannot be created (redirected
+    folder on a dead network path, permissions, disk full), fall back
+    to the local temp dir instead of aborting startup — the app can
+    still run without file logging. If even the temp dir cannot be
+    created, the path is returned uncreated and individual callers
+    fail on their own terms instead of crashing startup here.
+    """
     if platform.system() == "Windows":
         root = Path(os.environ.get("APPDATA", Path.home() / "AppData" / "Roaming"))
     elif platform.system() == "Darwin":
@@ -199,7 +207,16 @@ def app_data_path(*parts: str) -> Path:
     else:
         root = Path(os.environ.get("XDG_CONFIG_HOME", Path.home() / ".config"))
     root = root / APP_NAME
-    root.mkdir(parents=True, exist_ok=True)
+    try:
+        root.mkdir(parents=True, exist_ok=True)
+    except OSError:
+        import tempfile
+
+        root = Path(tempfile.gettempdir()) / APP_NAME
+        try:
+            root.mkdir(parents=True, exist_ok=True)
+        except OSError:
+            pass
     return root.joinpath(*parts)
 
 
@@ -214,7 +231,13 @@ def browser_root() -> Path:
 def configure_browser_environment() -> Path:
     """Point Playwright at the application-managed browser directory."""
     root = browser_root()
-    root.mkdir(parents=True, exist_ok=True)
+    try:
+        root.mkdir(parents=True, exist_ok=True)
+    except OSError:
+        # Full sweep B8: same unwritable-app-data fallback as
+        # app_data_path — the env var is still set and the browser
+        # check worker reports the failure instead of crashing startup.
+        pass
     os.environ.setdefault("PLAYWRIGHT_BROWSERS_PATH", str(root))
     return root
 
@@ -350,7 +373,12 @@ class SingleInstance:
         self._owns_lock = False
 
     def acquire(self) -> bool:
-        self.path.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            self.path.parent.mkdir(parents=True, exist_ok=True)
+        except OSError:
+            # Full sweep B8: cannot create the lock dir at all — treat
+            # as "cannot acquire" rather than crashing startup.
+            return False
         for _ in range(3):
             try:
                 # "x+" creates exclusively (atomic) and allows re-reading
@@ -410,13 +438,53 @@ class SingleInstance:
             self._owns_lock = False
             try:
                 self.path.unlink()
-            except FileNotFoundError:
+            except (FileNotFoundError, OSError):
+                # Full sweep B8: an undeletable lock file must not
+                # crash shutdown; the next launch treats a lock whose
+                # owner is gone as stale.
                 pass
+
+
+def _windows_process_is_running(pid: int) -> bool:
+    """True when the Windows process ``pid`` exists and has not exited.
+
+    Full sweep B1: ``os.kill(pid, 0)`` is a POSIX existence check — on
+    Windows CPython implements any signal other than CTRL_C/BREAK_EVENT
+    with ``OpenProcess`` + ``TerminateProcess``, i.e. it KILLS the
+    target. A liveness check must never terminate anything, so use
+    ``OpenProcess(SYNCHRONIZE)`` + ``GetExitCodeProcess`` and compare
+    against STILL_ACTIVE instead (access-denied still counts as
+    running, so an elevated live instance is never mistaken for a
+    stale lock).
+    """
+    import ctypes
+    from ctypes import wintypes
+
+    kernel32 = ctypes.windll.kernel32
+    handle = kernel32.OpenProcess(0x00100000, False, pid)  # SYNCHRONIZE
+    if not handle:
+        # Access denied means the process exists but we may not query
+        # it (e.g. an elevated first instance): treat it as running,
+        # same as the old PermissionError branch — never mistake a live
+        # instance for a stale lock. Any other open failure (bad PID,
+        # already gone) means not running.
+        return kernel32.GetLastError() == 5  # ERROR_ACCESS_DENIED
+    try:
+        exit_code = wintypes.DWORD()
+        if not kernel32.GetExitCodeProcess(handle, ctypes.byref(exit_code)):
+            return False
+        return exit_code.value == 259  # STILL_ACTIVE
+    finally:
+        kernel32.CloseHandle(handle)
 
 
 def _process_is_running(pid: int) -> bool:
     if pid <= 0 or pid == os.getpid():
         return pid == os.getpid()
+    if os.name == "nt":
+        # Full sweep B1: never os.kill(pid, 0) on Windows — it
+        # terminates the process it is meant to check.
+        return _windows_process_is_running(pid)
     try:
         os.kill(pid, 0)
     except ProcessLookupError:

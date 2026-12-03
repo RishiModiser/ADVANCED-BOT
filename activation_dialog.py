@@ -52,7 +52,12 @@ class _VerificationWorker(QObject):
     def run(self) -> None:
         try:
             result = self.client.verify(self.key)
-        except (OSError, RuntimeError, ValueError):
+        except Exception:
+            # Full sweep B7: catch-all, matching _BrowserSetupWorker —
+            # a malformed server response can raise http.client
+            # exceptions that are not OSError, and an uncaught raise
+            # here means finished is never emitted and the dialog
+            # wedges in "Verifying..." forever with no Retry.
             result = LicenseResult("error", False, "License verification failed. Please retry.")
         self.finished.emit(result)
 
@@ -71,7 +76,11 @@ class ActivationDialog(QDialog):
         self.setWindowTitle(f"HumanexBot v{_load_app_version()} - Activation Required")
         self.setWindowIcon(QIcon(str(icon_path))) if icon_path and icon_path.exists() else None
         self.setModal(True)
-        self.setFixedSize(460, 520)
+        # Full sweep B13: minimum size, not fixed — with large system
+        # fonts / text scaling the stacked labels and buttons can need
+        # more than 520 px height, and a fixed size clipped them.
+        self.setMinimumSize(460, 520)
+        self._license_config_path = license_config_path
         self._thread: Optional[QThread] = None
         self._worker: Optional[_VerificationWorker] = None
         # Expiry of the last verified key (D2, P2): main() reads this
@@ -80,17 +89,26 @@ class ActivationDialog(QDialog):
         # Set when the user asks for a different key while a
         # verification is in flight — its result is then ignored.
         self._ignore_verification = False
+        # True while the stop of an in-flight verification has already
+        # been requested (full sweep B12): quit+wait runs at most once
+        # per verification, even if both closeEvent and reject fire.
+        self._verification_stop_requested = False
         # True while the "✓ Verified" success state is on screen
         # (700ms window before accept) — blocks a re-verify click.
         self._success_shown = False
         self._store = SecureActivationStore()
         self._client: Optional[LicenseClient] = None
         self._build_ui(logo_path)
+        self.resize(460, 520)
         try:
             self._client = LicenseClient(config_path=license_config_path)
         except LicenseConfigurationError as exc:
             self._set_error(str(exc))
             self._set_busy(False)
+            # Full sweep B6: offer a way out instead of a dead-end
+            # dialog — the button deletes the broken config and falls
+            # back to the production license server.
+            self.reset_license_button.setVisible(True)
             return
         saved = self._client.saved_activation(self._store)
         if saved:
@@ -164,6 +182,14 @@ class ActivationDialog(QDialog):
         self.retry_button.clicked.connect(self._activate)
         self.retry_button.setVisible(False)
         layout.addWidget(self.retry_button)
+        # Full sweep B6: only shown when the license configuration
+        # itself is broken — deletes license_config.json and falls
+        # back to the production license server.
+        self.reset_license_button = QPushButton("Reset license settings")
+        self.reset_license_button.setObjectName("toggle")
+        self.reset_license_button.clicked.connect(self._reset_license_config)
+        self.reset_license_button.setVisible(False)
+        layout.addWidget(self.reset_license_button)
         self.progress = QProgressBar()
         self.progress.setRange(0, 0)
         self.progress.setFixedHeight(3)
@@ -213,12 +239,20 @@ class ActivationDialog(QDialog):
         self.progress.setVisible(busy)
         if busy:
             self.retry_button.setVisible(False)
-        self.activate_button.setEnabled(
-            not busy and self._client is not None and bool(self.key_input.text().strip())
+        # Full sweep B11: only enable Activate/Retry when no
+        # verification thread is alive — _set_busy(False) used to
+        # enable them while a stale thread was still running, so the
+        # button looked live but _activate silently swallowed the click.
+        # _verification_thread_finished re-enables via _update_button
+        # once the thread is really gone.
+        can_activate = (
+            not busy
+            and self._client is not None
+            and self._thread is None
+            and bool(self.key_input.text().strip())
         )
-        self.retry_button.setEnabled(
-            not busy and self._client is not None and bool(self.key_input.text().strip())
-        )
+        self.activate_button.setEnabled(can_activate)
+        self.retry_button.setEnabled(can_activate)
         if message:
             self._set_status(message, error=False)
 
@@ -231,7 +265,12 @@ class ActivationDialog(QDialog):
         self.retry_button.setVisible(retry)
 
     def _activate(self) -> None:
-        if self._client is None or self._thread is not None:
+        if self._client is None:
+            return
+        if self._thread is not None:
+            # Full sweep B11: say so instead of silently swallowing
+            # the click while the previous verification is still alive.
+            self._set_status("Still verifying the previous key — please wait…", error=False)
             return
         if getattr(self, '_success_shown', False):
             return
@@ -242,9 +281,68 @@ class ActivationDialog(QDialog):
         self._set_busy(True, "Connecting to license server...")
         self._start_verification(key)
 
+    def _reset_license_config(self) -> None:
+        """Delete a broken license_config.json and use the production server (B6)."""
+        path = getattr(self, '_license_config_path', None)
+        if path is not None:
+            try:
+                Path(path).unlink(missing_ok=True)
+            except OSError:
+                self._set_error(f"Could not delete the license configuration file: {path}")
+                return
+        try:
+            self._client = LicenseClient()
+        except LicenseConfigurationError as exc:
+            self._set_error(str(exc))
+            return
+        self.reset_license_button.setVisible(False)
+        self._set_status(
+            "License settings reset to the default server. "
+            "Enter your license key to continue.",
+            error=False,
+        )
+        self._update_button()
+        saved = self._client.saved_activation(self._store)
+        if saved:
+            self.key_input.setText(str(saved["license_key"]))
+            self._set_busy(True, "Verifying saved activation...")
+            self._start_verification(str(saved["license_key"]))
+
+    def _stop_verification_thread(self) -> None:
+        """Quit + wait the verification thread before the dialog goes away (B12).
+
+        Destroying a running QThread aborts the process with
+        "QThread: Destroyed while thread is still running". quit()
+        cannot interrupt the worker's blocking network call, so the
+        wait is bounded (5 s): the common case — a verify that is
+        nearly done — exits cleanly, and a still-blocked worker is at
+        most left behind instead of aborting teardown.
+        """
+        thread = self._thread
+        if thread is None or getattr(self, '_verification_stop_requested', False):
+            return
+        self._verification_stop_requested = True
+        self._ignore_verification = True
+        try:
+            running = thread.isRunning()
+        except RuntimeError:
+            return
+        if running:
+            thread.quit()
+            thread.wait(5000)
+
+    def reject(self) -> None:
+        self._stop_verification_thread()
+        super().reject()
+
+    def closeEvent(self, event) -> None:
+        self._stop_verification_thread()
+        super().closeEvent(event)
+
     def _start_verification(self, key: str) -> None:
         if self._client is None:
             return
+        self._verification_stop_requested = False
         self._thread = QThread(self)
         self._worker = _VerificationWorker(self._client, key)
         self._worker.moveToThread(self._thread)
