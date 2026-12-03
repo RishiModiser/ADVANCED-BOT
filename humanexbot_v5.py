@@ -2801,6 +2801,14 @@ class ScriptExecutor:
         execute_script can return False when any step failed (R4).
         """
         self.failed_step_count += 1
+        # F5: most branch-level failures (navigate/click/input/close)
+        # are swallowed here, never reaching execute_script's outer
+        # handler — so last_error stayed None and the slot's R19 A
+        # user-closed-browser check never fired. Record a
+        # closed-target failure so the caller can tell it apart from
+        # a real script failure (other messages never match).
+        if _is_closed_target_error(message):
+            self.last_error = message
         self.log_manager.log(f'✗ Step {idx + 1}: {message}', 'ERROR')
 
     def _check_stop(self) -> bool:
@@ -3678,6 +3686,13 @@ class ScriptExecutor:
                 
             except Exception as e:
                 self.failed_step_count += 1
+                # F5: same as _step_error above — an exception escaping
+                # a branch (scroll, forLoopElements query, ...) was
+                # swallowed here, leaving last_error None so the slot
+                # could not recognise a user-closed browser. The slot
+                # filters with _is_closed_target_error, so recording
+                # every swallowed exception here is safe.
+                self.last_error = e
                 self.log_manager.log(f'✗ Step {idx + 1} error: {e}', 'ERROR')
                 # Continue to next step even on error
             
@@ -3910,6 +3925,14 @@ class ProxyManager:
             self.proxy_queue = [p for p in self.proxy_list]
             self.proxy_queue_index = 0
             self._loop_passes_done = 0
+            # F1: a fresh queue is a fresh failure state. The set was
+            # never cleared, so (a) a proxy failed in run 1 stayed
+            # failed in run 2 until the app restarted, and (b) after
+            # _validate_proxies rebuilds proxy_list with only the
+            # working proxies, stale indices pointed at WORKING
+            # proxies and the run skipped them (or stopped at once
+            # with 'No more proxies').
+            self.failed_proxies.clear()
 
     def get_proxy_config(self) -> Optional[Dict[str, str]]:
         """Get a proxy according to the configured mode (thread-safe).
@@ -3942,6 +3965,8 @@ class ProxyManager:
                 self.proxy_queue = list(self.proxy_list)
                 self.proxy_queue_index = 0
                 self._loop_passes_done = 0
+                # F1: same fresh-queue rule as initialize_queue().
+                self.failed_proxies.clear()
 
             if not self.proxy_queue:
                 return None
@@ -4022,7 +4047,20 @@ class ProxyManager:
     def mark_proxy_failed(self, proxy_config: Dict[str, str]):
         """Mark a proxy as failed (for logging purposes, doesn't affect queue)."""
         try:
-            idx = self.proxy_list.index(proxy_config)
+            # F2: match by identity first. Duplicates are separate
+            # queue entries (PR #170), and list.index() returns the
+            # FIRST equal entry — marking the 2nd duplicate used to
+            # fail the 1st one's queue index instead (and the dead
+            # duplicate stayed usable). All call sites pass the
+            # exact dict object from the queue, so identity works;
+            # equality is only a fallback for a copied dict.
+            idx = next(
+                (i for i, p in enumerate(self.proxy_list)
+                 if p is proxy_config),
+                None,
+            )
+            if idx is None:
+                idx = self.proxy_list.index(proxy_config)
             self.failed_proxies.add(idx)
         except ValueError:
             pass
@@ -6122,7 +6160,7 @@ class AutomationWorker(QObject):
         self._visit_proxy_failed_by_slot: Dict[int, bool] = {}  # B1: visit died on a proxy error
         self._search_open_failed_by_slot: Dict[int, bool] = {}  # search engine never opened (about:blank bug)
         self._search_via_search_by_slot: Dict[int, bool] = {}  # S1: target reached from search results
-        self._slot_exit_reason: Dict[int, str] = {}  # B2: slot_num -> 'failures' | 'proxies' | 'stopped'
+        self._slot_exit_reason: Dict[int, str] = {}  # B2: slot_num -> 'failures' | 'proxies' | 'stopped' | 'failed' (F3: RPA terminal failure stop)
         # R19 A: last profile error per slot, so the slot loop can tell
         # a user-closed browser (TargetClosedError) from a real failure.
         # execute_single_profile resets it to None at the start of every
@@ -6454,7 +6492,11 @@ class AutomationWorker(QObject):
         deterministically failing slot cannot loop forever. A slot
         that stops because proxies ran out is NOT respawned (there is
         nothing to run with), and a slot that stops because the user
-        pressed Stop is not respawned either. After the first wave
+        pressed Stop is not respawned either. A slot that reports
+        reason 'failed' (F3: an RPA slot that stopped on repeated
+        failures of the same script) is likewise terminal —
+        respawning it would only re-run the same failing script.
+        After the first wave
         opens, the REAL open-window count is logged against the
         requested number — never silently under or over.
         """
@@ -6574,6 +6616,17 @@ class AutomationWorker(QObject):
                     )
                     # Round 20 (S2): the survivors keep their old cells
                     # unless re-tiled — close the hole they leave behind.
+                    await self.retile_live_windows()
+                elif reason == 'failed':
+                    # F3: an RPA slot that stopped on repeated failures
+                    # of the same script — respawning would only re-run
+                    # that script. Terminal, like 'proxies' (re-tile
+                    # the hole it leaves), never respawned.
+                    self.emit_log(
+                        f'[Browser {slot_num}] ⛔ Slot stopped permanently after repeated failures — '
+                        'the script keeps failing; fix the script and Start again.',
+                        'ERROR',
+                    )
                     await self.retile_live_windows()
                 elif reason == 'proxies':
                     # Round 20 (S2): proxy exhaustion also leaves a hole
@@ -10869,12 +10922,16 @@ class AutomationWorker(QObject):
                 self.emit_log('✗ Cannot start RPA mode: platforms list is empty — select at least one platform', 'ERROR')
                 return
             
-            # Create consent manager if enabled — M5: one shared
-            # instance per worker run, not a fresh one per page/visit
-            # (a fresh manager resets handled_popups every time).
-            consent_manager = self._get_shared_consent_manager() if enable_consent else None
-            if consent_manager:
-                self.emit_log('✓ Consent popup handler enabled')
+            # F4: consent handling is per RPA slot, NOT one manager
+            # shared by all slots. handled_popups is keyed by button
+            # content (tag|id|class|text), so a shared manager makes
+            # slot B skip the consent dialog slot A already handled
+            # when both run the same script on the same site. Each
+            # slot builds its own manager below (kept across its
+            # restarts, so within-slot dedup still works); the shared
+            # worker manager stays a normal-mode concern.
+            if enable_consent:
+                self.emit_log('✓ Consent popup handler enabled (one manager per RPA slot)')
             
             # Check proxy configuration
             proxy_manager = self.browser_manager.proxy_manager
@@ -10932,7 +10989,9 @@ class AutomationWorker(QObject):
                 """Run a single RPA browser slot with automatic continuous restart and proxy retry."""
                 nonlocal active_browser_count
                 # Default exit reason: a slot that dies did so on failures
-                # (respawned by the pool); proxy exhaustion sets 'proxies'.
+                # (respawned by the pool); proxy exhaustion sets 'proxies',
+                # and the no-proxy consecutive-failure stop below sets
+                # 'failed' (terminal — the pool must not respawn it).
                 self._slot_exit_reason[concurrent_num] = 'failures'
                 retry_proxy = None   # Proxy to retry on crash (None = get fresh from queue)
                 proxy_retries = 0    # Retry counter to avoid infinite loops on same proxy
@@ -10949,6 +11008,11 @@ class AutomationWorker(QObject):
                 # keeps its device across restarts (was random.choice
                 # per loop iteration).
                 slot_platform = platforms[(concurrent_num - 1) % len(platforms)]
+                # F4: one ConsentManager per slot (see run_rpa_mode
+                # note above) — created once, kept across restarts.
+                slot_consent_manager = (
+                    ConsentManager(self.log_manager) if enable_consent else None
+                )
 
                 # Continuous loop - runs indefinitely until stopped or no more proxies
                 while self.running:
@@ -10969,10 +11033,22 @@ class AutomationWorker(QObject):
                                 # genuinely exhausted — tell the pool not
                                 # to respawn.
                                 self._slot_exit_reason[concurrent_num] = 'proxies'
+                            else:
+                                # F3: no-proxy mode — the slot stopped
+                                # because the SAME script failed 5x in a
+                                # row. 'failures' would make the pool
+                                # respawn the slot up to 100x, re-running
+                                # the same broken script (~500 browser
+                                # launches). 'failed' is terminal.
+                                self._slot_exit_reason[concurrent_num] = 'failed'
                             self.emit_log(
                                 f'[Browser {concurrent_num}] ⛔ Stopping slot after '
                                 f'{MAX_CONSECUTIVE_FAILURES} consecutive failures '
-                                f'— no proxies left to try',
+                                f'— no proxies left to try'
+                                if proxy_manager.proxy_enabled else
+                                f'[Browser {concurrent_num}] ⛔ Stopping slot after '
+                                f'{MAX_CONSECUTIVE_FAILURES} consecutive failures '
+                                f'— the script keeps failing',
                                 'ERROR',
                             )
                             break
@@ -11067,7 +11143,7 @@ class AutomationWorker(QObject):
                         # Execute RPA script
                         script_executor = ScriptExecutor(
                             self.log_manager,
-                            consent_manager,
+                            slot_consent_manager,
                             should_stop=lambda: not self.running,
                             proxy_error_handler=lambda ctx: self._mark_visit_proxy_failed(ctx),
                         )
