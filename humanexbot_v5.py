@@ -3709,7 +3709,42 @@ class ProxyManager:
         # is kept for compatibility and is always 0.
         self.last_parse_malformed = 0
         self.last_parse_duplicates = 0
+        # Proxy distribution mode + loop count (Rotating/Sticky
+        # selector in the proxy section; persisted in
+        # bot_settings.json, applied at Start):
+        # - 'rotating': walk the list line by line, then loop back
+        #   and repeat it for proxy_loop_count passes. Even a single
+        #   proxy is fetched again and again (the proxy rotates the
+        #   IP on its side each time).
+        # - 'sticky': walk the list line by line once, no loop back —
+        #   each fetch takes the next line (a new proxy each time).
+        # The loop-count input sits next to the mode selector in both
+        # modes; it extends the run in Rotating mode.
+        self.proxy_mode = 'rotating'
+        self.proxy_loop_count = 1
+        # Passes completed in the current queue cycle (Rotating only).
+        self._loop_passes_done = 0
     
+    def set_proxy_mode(self, mode: str) -> None:
+        """Set the proxy distribution mode ('rotating' or 'sticky').
+
+        Unknown values fall back to 'rotating' so a bad stored value
+        can never break proxy distribution.
+        """
+        self.proxy_mode = mode if mode in ('rotating', 'sticky') else 'rotating'
+
+    def set_proxy_loop_count(self, count) -> None:
+        """Set how many passes over the proxy list Rotating mode runs.
+
+        Clamped to 1..1000. 1 = one pass (the old behaviour: each
+        proxy handed out once, then the run stops on exhaustion).
+        """
+        try:
+            count = int(count)
+        except (TypeError, ValueError):
+            count = 1
+        self.proxy_loop_count = max(1, min(1000, count))
+
     @staticmethod
     def _parse_proxy_line(line: str) -> Dict[str, str]:
         """Parse ONE proxy line into a Playwright proxy config.
@@ -3866,20 +3901,35 @@ class ProxyManager:
         return proxies
 
     def initialize_queue(self):
-        """Initialize proxy queue from proxy list (call after parsing proxies)."""
+        """Initialize proxy queue from proxy list (call after parsing proxies).
+
+        Also resets the loop-pass counter, so a fresh run starts its
+        Rotating loops from pass 0.
+        """
         with self._queue_lock:
             self.proxy_queue = [p for p in self.proxy_list]
             self.proxy_queue_index = 0
+            self._loop_passes_done = 0
 
     def get_proxy_config(self) -> Optional[Dict[str, str]]:
-        """Get next proxy from queue (thread-safe sequential distribution).
+        """Get a proxy according to the configured mode (thread-safe).
 
-        Each call returns the NEXT proxy in sequence (each queue entry
-        is handed out once, in order). Duplicate entries — the same
-        proxy pasted twice — are separate queue entries and are each
-        handed out in turn, so rotating proxies get one use per pasted
-        line. Returns None when all proxies are consumed.
-        This ensures each concurrent browser gets a proxy entry and bot stops when proxies run out.
+        Modes (ProxyManager.proxy_mode, set at Start from the proxy
+        section; the loop count is proxy_loop_count, default 1):
+        - 'rotating' (default): walk the list line by line, then loop
+          back and repeat it for proxy_loop_count passes. Even a
+          single proxy is fetched again and again (the proxy rotates
+          the IP on its side each time). Returns None once the loops
+          are done or every proxy is failed.
+        - 'sticky': walk the list line by line once, no loop back —
+          each fetch takes the next line (a new proxy each time).
+          Returns None when the list is exhausted.
+        Failed proxies are skipped in both modes. The queue index is
+        used directly for the failed check (not proxy_list.index),
+        so duplicate entries — the same proxy pasted twice — are
+        independent queue entries and are each handed out in turn.
+        Returns None when proxies are disabled or no usable proxy
+        exists.
         """
         with self._queue_lock:
             if not self.proxy_enabled:
@@ -3891,33 +3941,83 @@ class ProxyManager:
             if not self.proxy_queue and self.proxy_list:
                 self.proxy_queue = list(self.proxy_list)
                 self.proxy_queue_index = 0
+                self._loop_passes_done = 0
 
-            # Check if we have proxies left in queue
-            if self.proxy_queue_index >= len(self.proxy_queue):
-                return None  # All proxies consumed
+            if not self.proxy_queue:
+                return None
+            total = len(self.proxy_queue)
 
-            # L12: skip proxies previously marked failed (the set
-            # was write-only before — marking a proxy failed now
-            # keeps it out of later slots).
-            while self.proxy_queue_index < len(self.proxy_queue):
-                proxy = self.proxy_queue[self.proxy_queue_index]
-                self.proxy_queue_index += 1
-                try:
-                    queue_idx = self.proxy_list.index(proxy)
-                except ValueError:
-                    queue_idx = -1
-                if queue_idx not in self.failed_proxies:
-                    return proxy
+            if self.proxy_mode == 'sticky':
+                # One pass, line by line, no wrap: each fetch takes
+                # the next line (a new proxy each time).
+                while self.proxy_queue_index < total:
+                    queue_idx = self.proxy_queue_index
+                    proxy = self.proxy_queue[queue_idx]
+                    self.proxy_queue_index += 1
+                    if queue_idx not in self.failed_proxies:
+                        return proxy
+                return None
+
+            # Rotating: line by line, wrapping to the start at the end
+            # of each pass, for proxy_loop_count passes. A pass is
+            # complete when the scan has covered the whole list, even
+            # if the tail lines were failed — so a failed tail cannot
+            # make the loop spin forever.
+            while self._loop_passes_done < self.proxy_loop_count:
+                # Scan forward from the current index to the end of
+                # the list, handing out the first usable proxy.
+                while self.proxy_queue_index < total:
+                    queue_idx = self.proxy_queue_index
+                    proxy = self.proxy_queue[queue_idx]
+                    self.proxy_queue_index += 1
+                    if queue_idx not in self.failed_proxies:
+                        # Handing out the last line completes a pass.
+                        if self.proxy_queue_index >= total:
+                            self.proxy_queue_index = 0
+                            self._loop_passes_done += 1
+                        return proxy
+                # Reached the end without a usable proxy: the pass is
+                # over (the rest were failed). Count it, then either
+                # start the next pass or stop.
+                self._loop_passes_done += 1
+                if self._loop_passes_done >= self.proxy_loop_count:
+                    return None
+                self.proxy_queue_index = 0
             return None
 
     def get_remaining_proxies(self) -> int:
-        """Get number of remaining proxies in queue."""
+        """Get number of proxies still usable by the run.
+
+        Sticky: the usable proxies from the current index onward
+        (one pass, no wrap) — the run stops when this hits 0.
+        Rotating: the usable proxies in the whole list while a loop
+        pass remains (the queue cycles, so any usable proxy can be
+        handed out again) — 0 once the loops are done or every proxy
+        is failed. The run keeps looping while this is > 0.
+        Uses the queue index directly for the failed check, so
+        duplicate entries are counted independently.
+        """
         if not self.proxy_enabled:
             return 0
         with self._queue_lock:
             if not self.proxy_queue and self.proxy_list:
                 return len(self.proxy_list)
-            return max(0, len(self.proxy_queue) - self.proxy_queue_index)
+            if not self.proxy_queue:
+                return 0
+            if self.proxy_mode == 'sticky':
+                remaining = 0
+                for queue_idx in range(self.proxy_queue_index, len(self.proxy_queue)):
+                    if queue_idx not in self.failed_proxies:
+                        remaining += 1
+                return remaining
+            # Rotating: loops remain and a usable proxy exists.
+            if self._loop_passes_done >= self.proxy_loop_count:
+                return 0
+            usable = 0
+            for queue_idx in range(len(self.proxy_queue)):
+                if queue_idx not in self.failed_proxies:
+                    usable += 1
+            return usable
     
     def mark_proxy_failed(self, proxy_config: Dict[str, str]):
         """Mark a proxy as failed (for logging purposes, doesn't affect queue)."""
@@ -11216,7 +11316,10 @@ class AutomationWorker(QObject):
                 if proxy_count > 0:
                     proxy_manager.initialize_queue()
                     self.emit_log(f'✓ Proxy configuration loaded: {proxy_count} proxies available')
-                    self.emit_log(f'✓ Worker pool mode: {num_concurrent} concurrent browsers will run until all proxies consumed')
+                    if proxy_manager.proxy_mode == 'sticky':
+                        self.emit_log(f'✓ Worker pool mode: {num_concurrent} concurrent browsers, sticky proxy (one pass through the list)')
+                    else:
+                        self.emit_log(f'✓ Worker pool mode: {num_concurrent} concurrent browsers, rotating proxy (looping the list {proxy_manager.proxy_loop_count}x)')
                 else:
                     self.emit_log('⚠ Proxy enabled but no proxies loaded', 'WARNING')
             else:
@@ -13926,7 +14029,35 @@ class AppGUI(QMainWindow):
         self.proxy_enabled_check.setChecked(False)
         self.proxy_enabled_check.stateChanged.connect(self.toggle_proxy_inputs)
         proxy_enable_layout.addWidget(self.proxy_enabled_check)
-        
+
+        # Proxy mode + loop count (Rotating/Sticky). The loop-count
+        # input sits next to the mode selector so it can be set in
+        # either mode; both are persisted in bot_settings.json.
+        proxy_mode_row = QHBoxLayout()
+        proxy_mode_row.addWidget(QLabel('Proxy mode:'))
+        self.proxy_mode_combo = QComboBox()
+        self.proxy_mode_combo.addItem('Rotating', 'rotating')
+        self.proxy_mode_combo.addItem('Sticky', 'sticky')
+        _saved_mode_idx = self.proxy_mode_combo.findData(self._load_proxy_mode_setting())
+        self.proxy_mode_combo.setCurrentIndex(_saved_mode_idx if _saved_mode_idx >= 0 else 0)
+        self.proxy_mode_combo.currentIndexChanged.connect(self._save_proxy_mode_setting)
+        self.proxy_mode_combo.setEnabled(False)
+        proxy_mode_row.addWidget(self.proxy_mode_combo)
+        proxy_mode_row.addWidget(QLabel('Loop count:'))
+        self.proxy_loop_count_spin = QSpinBox()
+        self.proxy_loop_count_spin.setRange(1, 1000)
+        self.proxy_loop_count_spin.setValue(self._load_proxy_loop_count_setting())
+        self.proxy_loop_count_spin.setToolTip('How many loops (passes over the proxy list) to run in Rotating mode')
+        self.proxy_loop_count_spin.valueChanged.connect(self._save_proxy_loop_count_setting)
+        self.proxy_loop_count_spin.setEnabled(False)
+        proxy_mode_row.addWidget(self.proxy_loop_count_spin)
+        proxy_mode_row.addStretch()
+        proxy_enable_layout.addLayout(proxy_mode_row)
+        proxy_mode_hint = QLabel('Rotating: loop through the list in order, repeating it for the loop count (even 1 proxy is fetched again — it rotates the IP). Sticky: use each proxy once, line by line, no repeat.')
+        proxy_mode_hint.setObjectName('hintLabel')
+        proxy_mode_hint.setWordWrap(True)
+        proxy_enable_layout.addWidget(proxy_mode_hint)
+
         proxy_enable_layout.addStretch()
         proxy_enable_group.setLayout(proxy_enable_layout)
         layout.addWidget(proxy_enable_group)
@@ -13968,7 +14099,7 @@ class AppGUI(QMainWindow):
         info_layout = QVBoxLayout()
         info_layout.setSpacing(5)
         
-        info_label = QLabel('• Timezone and fingerprints will be set according to proxy location\n• Each profile uses a unique proxy for maximum authenticity\n• Failed proxies are automatically skipped')
+        info_label = QLabel('• Timezone and fingerprints will be set according to proxy location\n• Rotating loops through the proxy list (loop count); Sticky uses each proxy once, line by line\n• Failed proxies are automatically skipped')
         info_label.setObjectName('hintLabel')
         info_label.setWordWrap(True)
         info_layout.addWidget(info_label)
@@ -13988,6 +14119,8 @@ class AppGUI(QMainWindow):
         enabled = state in (Qt.Checked, Qt.Checked.value)
         self.proxy_list_input.setEnabled(enabled)
         self.proxy_import_btn.setEnabled(enabled)
+        self.proxy_mode_combo.setEnabled(enabled)
+        self.proxy_loop_count_spin.setEnabled(enabled)
     
     def update_proxy_count(self):
         """Update proxy count label based on current input."""
@@ -14020,7 +14153,45 @@ class AppGUI(QMainWindow):
         except Exception as e:
             self.proxy_count_label.setText(f'📊 Proxies loaded: 0 (Error parsing)')
             self.proxy_count_label.setStyleSheet('color: #dc2626; font-weight: bold; font-size: 12px;')
-    
+
+    def _load_proxy_mode_setting(self) -> str:
+        """Load the saved proxy mode, defaulting to 'rotating'.
+
+        Same bot_settings.json pattern as the other persisted
+        settings; a missing or invalid stored value falls back to
+        'rotating'.
+        """
+        stored = self._load_bot_setting('proxy_mode', 'rotating')
+        return stored if stored in ('rotating', 'sticky') else 'rotating'
+
+    def _save_proxy_mode_setting(self, _index: int = 0) -> None:
+        """Persist the proxy mode combo selection to bot_settings.json."""
+        mode = self.proxy_mode_combo.currentData()
+        if mode not in ('rotating', 'sticky'):
+            mode = 'rotating'
+        self._save_bot_setting('proxy_mode', mode)
+
+    def _load_proxy_loop_count_setting(self) -> int:
+        """Load the saved proxy loop count, defaulting to 1.
+
+        Same bot_settings.json pattern; a missing, non-numeric, or
+        out-of-range stored value falls back to 1.
+        """
+        stored = self._load_bot_setting('proxy_loop_count', 1)
+        try:
+            count = int(stored)
+        except (TypeError, ValueError):
+            return 1
+        return max(1, min(1000, count))
+
+    def _save_proxy_loop_count_setting(self, _value: int = 0) -> None:
+        """Persist the proxy loop count to bot_settings.json."""
+        try:
+            count = int(self.proxy_loop_count_spin.value())
+        except (TypeError, ValueError):
+            count = 1
+        self._save_bot_setting('proxy_loop_count', max(1, min(1000, count)))
+
     def import_proxies_from_file(self):
         """Import proxies from a text file."""
         file_path, _ = QFileDialog.getOpenFileName(
@@ -15061,7 +15232,15 @@ class AppGUI(QMainWindow):
                 self.automation_worker.browser_manager.proxy_manager.proxy_list = \
                     self.automation_worker.browser_manager.proxy_manager.parse_proxy_list(config['proxy_list'])
 
-                # Initialize proxy queue for sequential distribution
+                # Proxy mode + loop count from the proxy section.
+                # Rotating loops the list for the loop count; Sticky
+                # walks it once, line by line. Set before
+                # initialize_queue() so the loop counter starts at 0.
+                _pm = self.automation_worker.browser_manager.proxy_manager
+                _pm.set_proxy_mode(self.proxy_mode_combo.currentData())
+                _pm.set_proxy_loop_count(self.proxy_loop_count_spin.value())
+
+                # Initialize proxy queue for distribution
                 self.automation_worker.browser_manager.proxy_manager.initialize_queue()
 
                 proxy_count = len(self.automation_worker.browser_manager.proxy_manager.proxy_list)
@@ -15073,7 +15252,7 @@ class AppGUI(QMainWindow):
                     )
                     self.automation_finished()
                     return
-                self.log_manager.log(f'✓ Proxy configuration complete: {proxy_count} proxies loaded')
+                self.log_manager.log(f'✓ Proxy configuration complete: {proxy_count} proxies loaded (mode: {_pm.proxy_mode}, loops: {_pm.proxy_loop_count})')
             else:
                 self.log_manager.log('Proxy disabled, using direct connection')
             
