@@ -71,6 +71,7 @@ def _pinned_requirements() -> Dict[str, str]:
                 name, version = line.split("==", 1)
                 pinned[name.strip().lower()] = f"{name.strip()}=={version.strip()}"
     except OSError:
+        # Unreadable requirements file — no pins known; the check proceeds unconstrained.
         pass
     return pinned
 
@@ -400,6 +401,7 @@ def _authenticode_signer_subject(path: Path) -> Optional[str]:
                     None, ctypes.byref(action), ctypes.byref(data)
                 )
             except Exception:
+                # Releasing the verification state is best-effort cleanup.
                 pass
         if status != 0:
             return None

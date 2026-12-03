@@ -431,8 +431,15 @@ class ActiveProfileRegistry:
                 # Only remove our own marker — never another holder's.
                 if marker is None or marker.get("profile_id") in (None, profile_id):
                     path.unlink()
-        except OSError:
-            pass
+        except OSError as exc:
+            # The marker stays: the next acquire sees our own (live) pid in
+            # it and refuses the profile as "already in use" until the bot
+            # restarts. Say so instead of hiding it.
+            logging.warning(
+                'could not remove profile lock file %s (%s) — the profile '
+                'may report "already in use" until the bot restarts',
+                path, type(exc).__name__,
+            )
 
     def is_in_use(self, profile_id: str, user_data_dir: Optional[Path] = None) -> bool:
         """True when the profile is held in memory or by a live lock file."""
@@ -688,6 +695,7 @@ class ProfileStore:
             record["metadata"]["updated"] = _utcnow_iso()
             self._save()
         except Exception:
+            # last_used is metadata only — a failed save surfaces on the next mutating save.
             pass
 
     # -- writes ---------------------------------------------------------
