@@ -11,6 +11,7 @@ import re
 import shutil
 import subprocess
 import sys
+import threading
 import traceback
 import urllib.error
 import urllib.request
@@ -103,6 +104,38 @@ def _download_url(url: str, target: Path, reporthook=None,
                 downloaded += len(chunk)
                 if reporthook is not None:
                     reporthook(max(1, downloaded // block_size), block_size, total_size)
+
+
+# Quick fix (c): two Downloads rows can run pip at the same time
+# ("Required Libraries" + one "Library: ..." row, or "Download all
+# missing"). On Windows the second pip fails with file-in-use errors
+# while the first one is installing into the same site-packages, so
+# serialize pip installs across worker threads. The lock is only ever
+# held for one bounded pip run (run_command_streaming returns after
+# its 300 s inactivity deadline at the latest), and only worker
+# threads take it — never the GUI thread — so it cannot freeze the UI.
+_PIP_INSTALL_LOCK = threading.Lock()
+
+
+def _run_pip_install(args: list[str],
+                     progress_cb: Callable[[int, str], None],
+                     ) -> subprocess.CompletedProcess[str]:
+    """Run one pip command, serialized against other Downloads rows.
+
+    If another row's pip install is already running, this row reports
+    "Waiting for another install to finish…" until its turn comes
+    instead of racing it over the same site-packages.
+    """
+    if not _PIP_INSTALL_LOCK.acquire(blocking=False):
+        progress_cb(-1, "Waiting for another install to finish\u2026")
+        _PIP_INSTALL_LOCK.acquire()
+    try:
+        return run_command_streaming(
+            [sys.executable, "-m", "pip", *args],
+            _streaming_installer_progress(progress_cb),
+        )
+    finally:
+        _PIP_INSTALL_LOCK.release()
 
 
 @dataclass(frozen=True)
@@ -675,6 +708,31 @@ class _DownloadRow(QWidget):
             self._state.setStyleSheet("color: #dc2626; font-weight: bold;")
 
 
+def _shutdown_worker_threads(threads: list[QThread]) -> None:
+    """Quit + wait worker threads so the app can exit cleanly.
+
+    Quick fix: a QThread destroyed while still running aborts the
+    app with "QThread: Destroyed while thread is still running".
+    quit() asks the thread's event loop to exit once the current
+    action returns; a worker stuck in a hung installer is terminated
+    after the wait — the same pattern the app already uses for the
+    automation thread — so the app can always exit. A terminated pip
+    install can leave a half-installed package; the next launch
+    re-probes it as Broken and offers Repair.
+    """
+    for thread in list(threads):
+        try:
+            if not thread.isRunning():
+                continue
+            thread.quit()
+            if not thread.wait(3000):
+                thread.terminate()
+                thread.wait(3000)
+        except RuntimeError:
+            # Already-deleted C++ object — nothing to stop.
+            pass
+
+
 class _InstallWorker(QObject):
     """Run one install action on a worker thread, streaming real progress.
 
@@ -713,6 +771,17 @@ class _InstallWorker(QObject):
 def _streaming_installer_progress(progress_cb: Callable[[int, str], None]):
     """Return an on_output callback that reports real installer progress."""
     def _on_output(segment: str) -> None:
+        # Quick fix (c): once pip has finished downloading, it prints
+        # "Installing collected packages: ..." and then works silently
+        # for a while — no MB/% for _parse_download_progress to report.
+        # The row used to sit at "Downloading… 4 MB of 4 MB" (100%)
+        # through the whole install phase. Say Installing… instead, so
+        # the label matches what is actually happening.
+        lowered = segment.lower()
+        if ("installing collected packages" in lowered
+                or "installing build dependencies" in lowered):
+            progress_cb(-1, "Installing\u2026")
+            return
         parsed = _parse_download_progress(segment)
         if parsed is not None:
             percent, label = parsed
@@ -742,7 +811,11 @@ class SystemRequirementsPanel(QGroupBox):
     all_installed_changed = Signal(bool)
 
     def __init__(self, parent=None) -> None:
-        super().__init__("System Requirements & Downloads", parent)
+        # Quick fix (a): a single "&" in a Qt widget title is a
+        # mnemonic marker, not a literal ampersand — "System
+        # Requirements & Downloads" rendered as "System Requirements
+        # _Downloads" (the D underlined). "&&" renders a real "&".
+        super().__init__("System Requirements && Downloads", parent)
         self._threads: list[QThread] = []
         self._workers: list[_InstallWorker] = []
         # Live download jobs: worker -> (row, thread). The finished
@@ -869,10 +942,7 @@ class SystemRequirementsPanel(QGroupBox):
             return True, "All required libraries are installed."
         pinned = _pinned_requirements()
         specs = [pinned.get(name.lower(), name) for name in missing]
-        result = run_command_streaming(
-            [sys.executable, "-m", "pip", "install", *specs],
-            _streaming_installer_progress(progress_cb),
-        )
+        result = _run_pip_install(["install", *specs], progress_cb)
         still_missing = [item.name for item in package_status()
                        if item.status in ("Missing", "Broken")]
         if not still_missing:
@@ -884,10 +954,7 @@ class SystemRequirementsPanel(QGroupBox):
         # Install the version pinned in requirements.txt, not latest.
         # (No --upgrade: upgrading past the pinned version can break the app.)
         spec = _pinned_requirements().get(package.lower(), package)
-        result = run_command_streaming(
-            [sys.executable, "-m", "pip", "install", spec],
-            _streaming_installer_progress(progress_cb),
-        )
+        result = _run_pip_install(["install", spec], progress_cb)
         try:
             version = importlib.metadata.version(package)
             importlib.import_module({"python-dateutil": "dateutil"}.get(package, package))
@@ -987,6 +1054,15 @@ class SystemRequirementsPanel(QGroupBox):
                        or "Microsoft Visual C++ Runtime installation failed.")
         return ok, message
 
+    def shutdown_workers(self) -> None:
+        """Stop all live download worker threads (called from closeEvent).
+
+        Quick fix: without this, closing the app mid-download
+        destroyed the panels' QThreads while they were still running
+        ("QThread: Destroyed while thread is still running").
+        """
+        _shutdown_worker_threads(self._threads)
+
     def _download_all_missing(self) -> None:
         # Start a download for every row that needs one (Missing or
         # Broken, has an action, not already downloading) — each on
@@ -1018,6 +1094,14 @@ class SystemRequirementsPanel(QGroupBox):
         # Disable this row's button straight away so a fast
         # double-click cannot spawn a second worker for the same row.
         row.button.setEnabled(False)
+        # Quick fix (b): show the row as working straight away. The
+        # button is disabled here, but it only disappears once the
+        # installer emits a progress segment the parser understands —
+        # a browser download can go a long time without one, leaving
+        # the row on its stale "Missing" text with a greyed-out
+        # Download button that looks broken. Set the working state
+        # now; real progress replaces it as it arrives.
+        row.set_progress(-1, "Downloading\u2026")
         thread = QThread(self)
         worker = _InstallWorker(row.action)
         worker.moveToThread(thread)
@@ -1095,6 +1179,24 @@ class SystemRequirementsPanel(QGroupBox):
 
     def refresh(self, finished_row: Optional[_DownloadRow] = None,
                 finished_ok: Optional[bool] = None) -> None:
+        # Quick fix (ask 1): flip the finished row FIRST, before the
+        # slow browser re-probe below. refresh() used to probe both
+        # browsers (driver spawn + two --version probes, up to ~80 s
+        # under an AV scan) BEFORE reaching the loop that flips the
+        # row — so a download that had already reached 100% sat at
+        # "Downloading..." for the whole probe, and a burst of
+        # finishing rows queued one full probe each. The row's own
+        # action already verified success with the same probe the UI
+        # shows, so flipping it now is correct; the probe below only
+        # updates the other rows and the summary.
+        if finished_row is not None and finished_ok:
+            _finished_name = next(
+                (n for n, r in self._rows.items() if r is finished_row),
+                None,
+            )
+            if _finished_name is not None:
+                finished_row.set_status(
+                    RequirementStatus(_finished_name, "Installed"))
         # Round 12: a refresh during a download must not re-enable
         # the downloading row's button via set_status (that is how the
         # Orbita Download button came back mid-download). Parallel
@@ -1177,6 +1279,15 @@ class BrowserComponentsPanel(QGroupBox):
             self._rows["orbita"] = row
         self.refresh()
 
+    def shutdown_workers(self) -> None:
+        """Stop all live download worker threads (called from closeEvent).
+
+        Quick fix: same reason as SystemRequirementsPanel
+        .shutdown_workers — the missing-browsers dialog's rows run
+        on the same worker/thread pattern.
+        """
+        _shutdown_worker_threads(self._threads)
+
     def missing_browsers(self) -> list[str]:
         health = browser_health()
         missing = [name for name, state in health.items() if state != "installed"]
@@ -1189,6 +1300,19 @@ class BrowserComponentsPanel(QGroupBox):
 
     def refresh(self, finished_row: Optional[_DownloadRow] = None,
                 finished_ok: Optional[bool] = None) -> None:
+        # Quick fix (ask 1): flip the finished row FIRST, before the
+        # browser re-probe below — same reason as
+        # SystemRequirementsPanel.refresh: the probe can take ~80 s
+        # under an AV scan, and the row must not sit at 100%
+        # "Downloading..." while it runs.
+        if finished_row is not None and finished_ok:
+            _finished_key = next(
+                (k for k, r in self._rows.items() if r is finished_row),
+                None,
+            )
+            if _finished_key is not None:
+                finished_row.set_status(
+                    RequirementStatus(_finished_key, "Installed"))
         health = browser_health()
         # Parallel downloads: only rows with a live job are busy —
         # skip those rows so set_status cannot overwrite their live
@@ -1230,6 +1354,11 @@ class BrowserComponentsPanel(QGroupBox):
         # Disable this row's button straight away so a fast
         # double-click cannot spawn a second worker for the same row.
         row.button.setEnabled(False)
+        # Quick fix (b): show the row as working straight away — see
+        # SystemRequirementsPanel._start_action for why the stale
+        # "Missing" text + greyed-out button must never be visible
+        # while a download is actually running.
+        row.set_progress(-1, "Downloading\u2026")
         thread = QThread(self)
         worker = _InstallWorker(row.action)
         worker.moveToThread(thread)

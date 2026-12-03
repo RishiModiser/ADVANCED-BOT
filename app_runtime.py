@@ -143,9 +143,33 @@ def _browser_exe_paths() -> Dict[str, str]:
             finally:
                 await instance.stop()
 
-        return asyncio.run(_exe_paths())
+        # Quick fix (b): async_playwright().start() spawns the driver
+        # with no timeout — a wedged spawn used to hang the caller
+        # forever. A Downloads worker stuck here never emits finished,
+        # so its row sat at 100% "Downloading..." with no Retry, and a
+        # refresh() stuck here froze the whole GUI. Bound it to 60 s
+        # (same as the startup watchdog): on timeout the probe reports
+        # "missing" and the row fails honestly instead of wedging.
+        return asyncio.run(asyncio.wait_for(_exe_paths(), timeout=60))
     except Exception:
         return {}
+
+
+# Quick fix (ask 1): refresh() re-probes both browsers on every call
+# (driver spawn + two --version probes, up to ~80 s under an AV scan),
+# and a burst of finishing downloads used to queue one full refresh
+# per row — minutes of frozen GUI with rows stuck at 100%. Cache the
+# last probe briefly so back-to-back refreshes share one result. The
+# cache is cleared whenever an install runs (see
+# install_missing_browsers_streaming), so a verification probe right
+# after an install is always fresh.
+_BROWSER_HEALTH_CACHE_TTL_SECONDS = 30
+_BROWSER_HEALTH_CACHE: dict = {"time": 0.0, "details": None}
+
+
+def _invalidate_browser_health_cache() -> None:
+    _BROWSER_HEALTH_CACHE["time"] = 0.0
+    _BROWSER_HEALTH_CACHE["details"] = None
 
 
 def browser_health_details() -> Dict[str, tuple]:
@@ -154,18 +178,31 @@ def browser_health_details() -> Dict[str, tuple]:
     ``reason`` is "" unless the state is 'broken', in which case it is
     the short probe failure reason from _probe_executable_version, so
     the Downloads UI can say why instead of only "does not run".
+    Results are cached briefly (see _BROWSER_HEALTH_CACHE_TTL_SECONDS)
+    so a burst of Downloads refreshes shares one probe.
     """
+    cached_details = _BROWSER_HEALTH_CACHE["details"]
+    if cached_details is not None and (
+        time.monotonic() - _BROWSER_HEALTH_CACHE["time"]
+        < _BROWSER_HEALTH_CACHE_TTL_SECONDS
+    ):
+        return cached_details
     paths = _browser_exe_paths()
     if not paths:
-        return {name: ("missing", "") for name in SUPPORTED_BROWSERS}
-    health: Dict[str, tuple] = {}
-    for name, exe in paths.items():
-        if not exe or not Path(exe).is_file():
-            health[name] = ("missing", "")
-            continue
-        ok, reason = _probe_executable_version(Path(exe))
-        health[name] = ("installed", "") if ok else ("broken", reason)
-    return health
+        details: Dict[str, tuple] = {
+            name: ("missing", "") for name in SUPPORTED_BROWSERS
+        }
+    else:
+        details = {}
+        for name, exe in paths.items():
+            if not exe or not Path(exe).is_file():
+                details[name] = ("missing", "")
+                continue
+            ok, reason = _probe_executable_version(Path(exe))
+            details[name] = ("installed", "") if ok else ("broken", reason)
+    _BROWSER_HEALTH_CACHE["time"] = time.monotonic()
+    _BROWSER_HEALTH_CACHE["details"] = details
+    return details
 
 
 def browser_health() -> Dict[str, str]:
@@ -264,7 +301,11 @@ def browser_installation_status() -> Dict[str, bool]:
             finally:
                 await instance.stop()
 
-        return asyncio.run(inspect())
+        # Quick fix (b): same 60 s bound as _browser_exe_paths — a
+        # wedged driver spawn must not hang the startup check (or
+        # start_automation, which calls this on the GUI thread)
+        # forever.
+        return asyncio.run(asyncio.wait_for(inspect(), timeout=60))
     except Exception:
         return {name: False for name in SUPPORTED_BROWSERS}
 
@@ -361,7 +402,13 @@ def install_missing_browsers_streaming(
     download progress (percent / MB) instead of a fake animation.
     """
     configure_browser_environment()
-    return run_command_streaming(_browser_install_command(browsers), on_output)
+    result = run_command_streaming(_browser_install_command(browsers), on_output)
+    # Quick fix (ask 1): a browser install changes what the health
+    # probe reports — drop the cached result so the verification probe
+    # right after this install (and the next refresh) is fresh instead
+    # of a stale pre-install "missing".
+    _invalidate_browser_health_cache()
+    return result
 
 
 class SingleInstance:
