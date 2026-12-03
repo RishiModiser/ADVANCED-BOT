@@ -172,6 +172,19 @@ CONSENT_REJECT_SETTINGS_TEXTS = [
 # was wrongly reported as "Successfully handled consent".)
 CONSENT_BUTTON_TEXTS = CONSENT_ACCEPT_BUTTON_TEXTS
 
+# Bare generic words that are only meaningful INSIDE a consent container
+# (dialog/banner). The unscoped page-wide scan (Strategy 1) must not click
+# them: a plain "OK" / "Continue" / "Yes" button on an ordinary page is not
+# a consent control. They stay in CONSENT_ACCEPT_BUTTON_TEXTS so the
+# dialog-scoped Strategy 2 can still use them (R24 F1).
+CONSENT_UNSCOPED_DROPPED = (
+    'ok', 'yes', 'continue', 'proceed', 'got it', 'confirm', 'enable',
+)
+CONSENT_UNSCOPED_BUTTON_TEXTS = [
+    text for text in CONSENT_ACCEPT_BUTTON_TEXTS
+    if text not in CONSENT_UNSCOPED_DROPPED
+]
+
 ZOOM_OUT_PERCENT_DEFAULT = 25
 AUTO_GRID_LAYOUT_DEFAULT = True
 AUTO_ZOOM_DEFAULT = False
@@ -988,10 +1001,14 @@ class HumanBehavior:
                 # ENHANCED: Add mouse movement during scroll (simulating user moving mouse while scrolling)
                 try:
                     viewport_width = await page.evaluate('window.innerWidth')
-                    x = random.randint(100, viewport_width - 100)
-                    y = random.randint(100, viewport_height - 100)
+                    # R24 F3: clamp the range — a viewport < 200 px made
+                    # randint(100, width - 100) raise ValueError, so mouse
+                    # movement was silently skipped on every scroll step
+                    # for small windows.
+                    x = random.randint(0, max(0, viewport_width - 1))
+                    y = random.randint(0, max(0, viewport_height - 1))
                     await page.mouse.move(x, y)
-                except:
+                except Exception:
                     pass
                 
                 # Use scroll behavior based on scroll_type
@@ -1226,11 +1243,14 @@ class HumanBehavior:
                     
                     # Calculate highlight start and end positions
                     # Start somewhere in the middle-left of the element
-                    start_x = int(box['x'] + random.uniform(10, box['width'] * 0.3))
+                    # R24 F3: clamp both ranges — a narrow element (< ~33 px
+                    # wide for the start, < 20 px for the end) made uniform
+                    # raise ValueError and log an ERROR on every attempt.
+                    start_x = int(box['x'] + random.uniform(10, max(10, box['width'] * 0.3)))
                     start_y = int(box['y'] + box['height'] / 2 + random.randint(-5, 5))
                     
                     # End somewhere in the middle-right (simulating reading direction)
-                    end_x = int(box['x'] + random.uniform(box['width'] * 0.5, box['width'] - 10))
+                    end_x = int(box['x'] + random.uniform(box['width'] * 0.5, max(box['width'] * 0.5, box['width'] - 10)))
                     end_y = int(box['y'] + box['height'] / 2 + random.randint(-5, 5))
                     
                     # Move mouse to start position with natural movement
@@ -1269,8 +1289,10 @@ class HumanBehavior:
                     if random.random() < 0.5:
                         viewport_width = await page.evaluate('window.innerWidth')
                         viewport_height = await page.evaluate('window.innerHeight')
-                        random_x = random.randint(100, viewport_width - 100)
-                        random_y = random.randint(100, viewport_height - 100)
+                        # R24 F3: same clamp as scroll_page — a viewport
+                        # < 200 px raised ValueError here too.
+                        random_x = random.randint(0, max(0, viewport_width - 1))
+                        random_y = random.randint(0, max(0, viewport_height - 1))
                         await page.mouse.click(random_x, random_y)
                         await asyncio.sleep(random.uniform(0.3, 0.8))
                     
@@ -1512,18 +1534,54 @@ class ConsentManager:
         except Exception as e:
             self.log_manager.log(f'⚠️  Consent handler error: {e}', 'ERROR')
             return False
-    
+
+    async def _is_inside_consent_container(self, element) -> bool:
+        """True when the element sits inside a consent container.
+
+        A consent container is an ancestor (or the element itself) with
+        role dialog/alertdialog/alert, aria-modal="true", or a class/id
+        containing cookie/consent/gdpr/privacy/banner/notice. The unscoped
+        strategies (text scan, iframes) must only click elements that pass
+        this check, so an ordinary page's "OK" / "Continue" button is never
+        clicked as if it were a cookie banner (R24 F1).
+        """
+        try:
+            return await element.evaluate(
+                """(el) => {
+                    const re = /cookie|consent|gdpr|privacy|banner|notice/i;
+                    let node = el;
+                    while (node) {
+                        if (node.getAttribute) {
+                            const role = (node.getAttribute('role') || '').toLowerCase();
+                            if (role === 'dialog' || role === 'alertdialog' || role === 'alert') return true;
+                            if ((node.getAttribute('aria-modal') || '').toLowerCase() === 'true') return true;
+                            const cls = (typeof node.className === 'string' ? node.className : '');
+                            const id = node.id || '';
+                            if (re.test(cls) || re.test(id)) return true;
+                        }
+                        node = node.parentElement;
+                    }
+                    return false;
+                }"""
+            )
+        except Exception:
+            return False
+
     async def _handle_text_based_buttons(self, page: Page) -> bool:
         """Strategy 1: Detect buttons by text content.
 
-        Only accept/allow/agree texts (CONSENT_ACCEPT_BUTTON_TEXTS) count as
-        a handled consent. Reject/settings texts are never clicked here.
-        Text matching uses locator.filter(has_text=...) so texts containing
-        quotes (e.g. "j'accepte") need no selector escaping (M15).
+        Only accept/allow/agree texts count as a handled consent. Reject /
+        settings texts are never clicked here. Bare generic words ('ok',
+        'yes', 'continue', ...) are dropped from this page-wide scan
+        (CONSENT_UNSCOPED_BUTTON_TEXTS) and every candidate must sit inside
+        a consent container, so an ordinary page's "OK" button is never
+        clicked as if it were a cookie banner (R24 F1). Text matching uses
+        locator.filter(has_text=...) so texts containing quotes (e.g.
+        "j'accepte") need no selector escaping (M15).
         """
         try:
             base_locators = ['button', 'a', '[role="button"]', 'div[onclick]', 'span[onclick]']
-            for text in CONSENT_ACCEPT_BUTTON_TEXTS:
+            for text in CONSENT_UNSCOPED_BUTTON_TEXTS:
                 for base in base_locators:
                     try:
                         elements = await page.locator(base).filter(has_text=text).all()
@@ -1531,6 +1589,12 @@ class ConsentManager:
                             # Check if element is visible and clickable
                             is_visible = await element.is_visible()
                             if is_visible:
+                                # R24 F1: only click inside a consent
+                                # container (dialog/banner); an ordinary
+                                # page's button with the same text is not
+                                # a consent control.
+                                if not await self._is_inside_consent_container(element):
+                                    continue
                                 # Stable identifier (tag/id/class/text) instead
                                 # of outerHTML[:100], which collides and churns.
                                 element_id = await element.evaluate(
@@ -1641,6 +1705,12 @@ class ConsentManager:
                                 for element in elements:
                                     is_visible = await element.is_visible()
                                     if is_visible:
+                                        # R24 F1: same container check
+                                        # inside each frame — an "OK" in
+                                        # an ad/chat/login frame is not a
+                                        # consent control.
+                                        if not await self._is_inside_consent_container(element):
+                                            continue
                                         await HumanBehavior.random_delay(500, 1500)
                                         if await self._click_consent(element, f'iframe: {text}'):
                                             return True
@@ -1653,70 +1723,94 @@ class ConsentManager:
             return False
     
     async def _handle_modal_overlays(self, page: Page) -> bool:
-        """Strategy 5: Handle modal overlays and backdrops."""
+        """Strategy 5: Handle modal overlays and backdrops.
+
+        R24 F1: the accept button is searched for INSIDE the high-z-index
+        overlay elements only. The old code collected the overlays and then
+        clicked the first page-wide button with a matching label — which
+        could be an ordinary page button nowhere near the overlay.
+        """
         try:
-            # Look for elements with high z-index (typically popups/modals)
-            high_z_elements = await page.evaluate("""
-                () => {
-                    const elements = Array.from(document.querySelectorAll('*'));
-                    return elements
-                        .filter(el => {
-                            const style = window.getComputedStyle(el);
-                            const zIndex = parseInt(style.zIndex);
-                            return zIndex > 1000 && style.display !== 'none' && style.visibility !== 'hidden';
-                        })
-                        .map(el => el.outerHTML.substring(0, 100));
-                }
-            """)
-            
-            if high_z_elements and len(high_z_elements) > 0:
-                # Try to find and click accept buttons in high z-index elements
-                for text in ['accept', 'agree', 'allow', 'ok', 'okay', 'got it']:
+            # High-z elements (typically popups/modals) as handles, so the
+            # button search below can be scoped inside each one.
+            array_handle = await page.evaluate_handle("""() => {
+                const elements = Array.from(document.querySelectorAll('*'));
+                return elements.filter(el => {
+                    const style = window.getComputedStyle(el);
+                    const zIndex = parseInt(style.zIndex);
+                    return zIndex > 1000 && style.display !== 'none' && style.visibility !== 'hidden';
+                });
+            }""")
+            try:
+                props = await array_handle.get_properties()
+                # Document order: parents before children, so the first
+                # handles are the outermost overlays. Cap the work.
+                for key in sorted((k for k in props if k.isdigit()), key=int)[:20]:
+                    element = props[key].as_element()
+                    if element is None:
+                        continue
                     try:
-                        buttons = await page.locator('button').filter(has_text=text).all()
-                        if buttons:
-                            button = buttons[0]
-                            is_visible = await button.is_visible()
-                            if is_visible:
-                                await HumanBehavior.random_delay(500, 1500)
-                                if await self._click_consent(button, text):
-                                    return True
+                        buttons = await element.query_selector_all('button, a, [role="button"]')
                     except Exception:
                         continue
+                    for button in buttons:
+                        try:
+                            text = (await button.inner_text()).lower()
+                            if any(word in text for word in ['accept', 'agree', 'allow', 'ok', 'okay', 'got it']):
+                                if await button.is_visible():
+                                    await HumanBehavior.random_delay(500, 1500)
+                                    if await self._click_consent(button, text[:30]):
+                                        return True
+                        except Exception:
+                            continue
+            finally:
+                await array_handle.dispose()
             return False
         except Exception:
             return False
     
     async def _handle_shadow_dom_consents(self, page: Page) -> bool:
-        """Strategy 6: Handle consents in Shadow DOM elements."""
+        """Strategy 6: Handle consents in Shadow DOM elements.
+
+        R24 F1: whole-word matching only — the old substring test matched
+        "Book now", "Cookie settings" and "Look" on the bare 'ok'. The
+        button must be visible, and the click goes through _click_consent
+        (which verifies the dialog actually closed) instead of a raw
+        button.click() that returned True unconditionally.
+        """
         try:
-            # Check for shadow roots and consent buttons inside them
-            shadow_buttons = await page.evaluate("""
-                () => {
-                    const shadowHosts = Array.from(document.querySelectorAll('*'))
-                        .filter(el => el.shadowRoot);
-                    
-                    for (const host of shadowHosts) {
-                        const shadowRoot = host.shadowRoot;
-                        const buttons = shadowRoot.querySelectorAll('button, a, [role="button"]');
-                        
-                        for (const button of buttons) {
-                            const text = button.textContent.toLowerCase();
-                            if (text.includes('accept') || text.includes('agree') || 
-                                text.includes('allow') || text.includes('ok')) {
-                                button.click();
-                                return true;
-                            }
+            button_handle = await page.evaluate_handle("""() => {
+                const re = /\\b(accept|agree|allow|consent)\\b/i;
+                const hosts = Array.from(document.querySelectorAll('*'))
+                    .filter(el => el.shadowRoot);
+                for (const host of hosts) {
+                    const buttons = host.shadowRoot.querySelectorAll('button, a, [role="button"]');
+                    for (const button of buttons) {
+                        const label = (button.textContent || '').trim().toLowerCase();
+                        const style = window.getComputedStyle(button);
+                        const rect = button.getBoundingClientRect();
+                        const visible = rect.width > 0 && rect.height > 0
+                            && style.visibility !== 'hidden' && style.display !== 'none';
+                        if (!visible) continue;
+                        if (re.test(label) || label === 'ok' || label === 'okay') {
+                            return button;
                         }
                     }
-                    return false;
                 }
-            """)
-            
-            if shadow_buttons:
-                self.log_manager.log('✓ Clicked Shadow DOM consent')
-                return True
-            return False
+                return null;
+            }""")
+            try:
+                element = button_handle.as_element()
+                if element is None:
+                    return False
+                try:
+                    label = (await element.inner_text())[:30]
+                except Exception:
+                    label = 'shadow-dom consent'
+                await HumanBehavior.random_delay(500, 1500)
+                return await self._click_consent(element, label)
+            finally:
+                await button_handle.dispose()
         except Exception:
             return False
     
@@ -14146,6 +14240,11 @@ class AppGUI(QMainWindow):
             )
             
             if file_path:
+                # R24 F4: refuse oversized files (same 5 MB cap as the
+                # proxy import) instead of reading an unbounded file
+                # into memory on the GUI thread.
+                if os.path.getsize(file_path) > 5 * 1024 * 1024:
+                    raise ValueError('User agent file is larger than 5 MB.')
                 with open(file_path, 'r', encoding='utf-8-sig') as f:
                     useragents = [line.strip() for line in f if line.strip()]
                 
@@ -14198,6 +14297,11 @@ class AppGUI(QMainWindow):
             )
 
             if file_path:
+                # R24 F4: same 5 MB cap as the proxy import — a huge
+                # cookies export must not freeze the GUI with an
+                # unbounded read + json.loads.
+                if os.path.getsize(file_path) > 5 * 1024 * 1024:
+                    raise ValueError('Cookie file is larger than 5 MB.')
                 with open(file_path, 'r', encoding='utf-8-sig') as f:
                     raw_text = f.read()
 
