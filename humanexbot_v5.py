@@ -3701,6 +3701,12 @@ class ProxyManager:
         # Guards proxy_queue / proxy_queue_index: get_proxy_config is called
         # from concurrent workers and the increment is not atomic (H11).
         self._queue_lock = threading.Lock()
+        # Stats from the last parse_proxy_list() call: how many lines
+        # were actually malformed vs merely duplicated. The counter
+        # (update_proxy_count) reads these so a repeated proxy is
+        # never reported as "invalid" — only rejected lines are.
+        self.last_parse_malformed = 0
+        self.last_parse_duplicates = 0
     
     @staticmethod
     def _parse_proxy_line(line: str) -> Dict[str, str]:
@@ -3820,6 +3826,8 @@ class ProxyManager:
         """
         proxies = []
         seen_keys = set()
+        malformed = 0
+        duplicates = 0
         lines = proxy_text.strip().split('\n')
 
         for line_num, line in enumerate(lines, 1):
@@ -3839,6 +3847,7 @@ class ProxyManager:
                     "Skipping malformed proxy on line %d: %s",
                     line_num, e,
                 )
+                malformed += 1
                 continue
 
             # L10: dedup by server+auth (keep first) so the counter
@@ -3851,8 +3860,18 @@ class ProxyManager:
             if dedup_key not in seen_keys:
                 seen_keys.add(dedup_key)
                 proxies.append(proxy_config)
+            else:
+                # A repeated line is a valid proxy, just a duplicate —
+                # count it separately so the counter never reports it
+                # as "invalid" (a pasted list with the same proxy
+                # twice used to show "N line(s) invalid").
+                duplicates += 1
             logging.info("Proxy parsed successfully: %s", proxy_config['server'])
 
+        # Remember the split for the counter: only malformed lines are
+        # invalid; duplicates are valid-but-repeated.
+        self.last_parse_malformed = malformed
+        self.last_parse_duplicates = duplicates
         return proxies
 
     def initialize_queue(self):
@@ -13988,18 +14007,20 @@ class AppGUI(QMainWindow):
             # the counter always agrees with what a run would load).
             proxies = self._proxy_count_manager.parse_proxy_list(proxy_text)
             count = len(proxies)
-            # Lines that are neither blank nor comments are proxy entries;
-            # anything the parser rejected is invalid and must be visible
-            # — a box full of text with a "0" counter means a bad line,
-            # not an empty list.
-            total_lines = sum(
-                1 for line in proxy_text.strip().split('\n')
-                if line.strip() and not line.strip().startswith('#')
-            )
-            invalid = total_lines - count
+            # Only lines the parser actually rejected are invalid.
+            # Duplicates are deduped by parse_proxy_list (keep first) —
+            # they are valid proxies, just repeated, so they must NOT
+            # count as invalid (a pasted list with the same proxy twice
+            # used to show "N line(s) invalid" for the repeats).
+            invalid = getattr(self._proxy_count_manager, 'last_parse_malformed', 0)
+            duplicates = getattr(self._proxy_count_manager, 'last_parse_duplicates', 0)
             if invalid > 0:
                 self.proxy_count_label.setText(
                     f'📊 Proxies loaded: {count} ({invalid} line(s) invalid — check format ip:port)'
+                )
+            elif duplicates > 0:
+                self.proxy_count_label.setText(
+                    f'📊 Proxies loaded: {count} ({duplicates} duplicate(s) skipped)'
                 )
             else:
                 self.proxy_count_label.setText(f'📊 Proxies loaded: {count}')
