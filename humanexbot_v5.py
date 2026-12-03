@@ -6719,6 +6719,37 @@ class AutomationWorker(QObject):
         self._stop_requested = False
         self._slot_contexts: Dict[int, Tuple[Any, str]] = {}  # Round 20 (S2): slot_num -> (live context, device) for re-tiling
         self.active_pages = []     # Track open pages for stop cleanup
+        # D1 (spec §6): the three cleanup sites in
+        # execute_single_profile / execute_high_cpc_mode /
+        # run_rpa_concurrent call self.active_browsers.remove(context)
+        # and self.active_contexts.remove(context) — but neither list
+        # was ever created on the worker, so every profile cleanup
+        # raised AttributeError inside a finally (not ValueError, so
+        # the except did not catch it). The lines after it in the
+        # finally never ran: browser_manager.remove_context() was
+        # skipped (the manager's live-window count leaked upward
+        # forever), _slot_contexts was never popped (stale live-slot
+        # entries), and the temp profile dir was never deleted. These
+        # are aliases of the manager's single live list, so the
+        # removes actually drop the context and the later
+        # remove_context() call stays a safe no-op (it swallows
+        # ValueError); nothing else in the file assigns them.
+        self.active_browsers = self.browser_manager.active_contexts
+        self.active_contexts = self.browser_manager.active_contexts
+        # D1 (spec §6): explicit per-slot concurrency state. Slot
+        # numbers are 1-based and stable across respawns; each slot
+        # task only ever writes its own number, so no two slots can
+        # claim the same browser. The lock exists because stop()
+        # marks slots 'stopping' from the GUI thread while the pool
+        # mutates the same dict on the worker loop thread. States:
+        # 'idle' | 'launching' | 'active' | 'failed' | 'stopping'.
+        self._slot_states: Dict[int, str] = {}
+        self._slot_state_lock = threading.Lock()
+        # D1 (spec §7): per-slot (proxy server, failure class, count)
+        # for the identical-failure rule — after N identical failures
+        # on one proxy the slot rotates instead of retrying it.
+        # Keyed by slot number; cleared at pool start/end.
+        self._slot_same_proxy_failure: Dict[int, Tuple[str, str, int]] = {}
         # B9: listener registration is keyed by the context object
         # itself (WeakKeyDictionary — the entry vanishes when the
         # context is GC'd), NEVER by id(context): CPython reuses ids
@@ -7298,12 +7329,222 @@ class AutomationWorker(QObject):
             self.emit_log(f'⚠ Starting with {len(working)} working prox(y/ies); {len(dead) + len(detected_dead)} dead prox(y/ies) removed from the queue.', 'WARNING')
         return True
 
-    # R18 amend: the cap below applies ONLY when proxies are disabled.
-    # While proxies remain, a failed slot is respawned WITHOUT a cap —
-    # the stop condition is proxy exhaustion, not a failure count (see
-    # _run_slot_pool). 100 still bounds a deterministically failing
-    # slot in no-proxy mode (there is no proxy list to drain there).
+    # D1 (spec §6/§7): the replacement cap below now applies in ALL
+    # modes, not only with proxies disabled (the old R18 rule respawned
+    # WITHOUT a cap while proxies remained). That was safe for the
+    # normal case — an in-loop slot cycles the proxy list itself and
+    # only exits on proxy exhaustion / Stop — so a slot that exits
+    # with reason 'failures' while proxies remain is a task-level
+    # crash (an exception escaping the slot coroutine), and an
+    # uncapped respawn of a deterministically crashing slot is an
+    # infinite loop. 100 respawns per slot still bounds that crash
+    # while leaving proxy-cycling behaviour untouched (those slots
+    # never exit the coroutine, so they never consume a replacement).
     MAX_SLOT_REPLACEMENTS = 100
+
+    # D1 (spec §7): slot/browser retry policy. Same-proxy retries are
+    # capped (default 3, GUI spinbox 'Max retries per proxy', config
+    # key max_same_proxy_retries, 0 = never retry the same proxy);
+    # consecutive failures stop a slot (default 5, config key
+    # max_consecutive_failures); backoff is exponential with a hard
+    # maximum delay cap (2s doubling: 2, 4, 8, 16, capped at 30s).
+    MAX_SAME_PROXY_RETRIES = 3
+    MAX_CONSECUTIVE_FAILURES = 5
+    SLOT_BACKOFF_BASE_S = 2
+    SLOT_BACKOFF_MAX_S = 30
+    # D1 (spec §6): a slot that dies faster than this after spawning
+    # is a rapid/crash failure — its replacement is delayed by the
+    # backoff below, which also gives the previous browser time to
+    # finish shutting down. How long a respawn waits, at most, for a
+    # dead slot's previous context to close before it may launch.
+    SLOT_RAPID_FAILURE_S = 5.0
+    SLOT_SHUTDOWN_WAIT_S = 5.0
+
+    @staticmethod
+    def _slot_backoff_seconds(failures: int) -> int:
+        """Exponential backoff for one slot (spec §7): 2s doubling,
+        capped at SLOT_BACKOFF_MAX_S, so a fast-failing slot can never
+        spin up browsers in a tight loop. 0 failures = no backoff."""
+        if failures <= 0:
+            return 0
+        return min(
+            AutomationWorker.SLOT_BACKOFF_MAX_S,
+            AutomationWorker.SLOT_BACKOFF_BASE_S * (2 ** (failures - 1)),
+        )
+
+    def _max_same_proxy_retries(self) -> int:
+        """Configured max same-proxy retries per slot (default 3)."""
+        try:
+            value = int(self.config.get(
+                'max_same_proxy_retries', self.MAX_SAME_PROXY_RETRIES))
+        except (TypeError, ValueError):
+            value = self.MAX_SAME_PROXY_RETRIES
+        return max(0, min(10, value))
+
+    def _max_consecutive_failures(self) -> int:
+        """Configured consecutive-failure threshold per slot (default 5)."""
+        try:
+            value = int(self.config.get(
+                'max_consecutive_failures', self.MAX_CONSECUTIVE_FAILURES))
+        except (TypeError, ValueError):
+            value = self.MAX_CONSECUTIVE_FAILURES
+        return max(1, min(20, value))
+
+    def _classify_slot_failure(self, error: Optional[Exception]) -> str:
+        """Short, safe reason for one slot failure (spec §7: a clear
+        failure reason logged per attempt).
+
+        Driver death is checked first, via #183's
+        BrowserManager._is_driver_dead_error: it is neither a proxy
+        failure nor a profile failure, and the slot branches on it
+        before anything else. Proxy-class errors use the shared probe
+        classifier (fixed phrases only — the raw detail is never
+        logged, it may contain a proxy URL with credentials). That is
+        safe here: when _is_proxy_error is True the text contains
+        'proxy' or 'net::err', so the classifier always hits a
+        fixed-phrase branch and its raw-detail fallback is
+        unreachable. Anything else gets a coarse class, never the raw
+        exception text.
+        """
+        if error is None:
+            return 'no error recorded'
+        if _is_closed_target_error(error):
+            return 'browser closed by user'
+        if self.browser_manager._is_driver_dead_error(error):
+            return 'Playwright driver died'
+        if AutomationWorker._is_proxy_error(error):
+            return AutomationWorker._proxy_failure_reason(str(error))
+        return 'browser/profile error (' + type(error).__name__ + ')'
+
+    def _note_same_proxy_failure(
+        self, slot_num: int, proxy_server: str, reason_class: str,
+    ) -> bool:
+        """Record one failure of (proxy, reason) for a slot.
+
+        Returns True when the SAME proxy has now failed with the SAME
+        reason more than max_same_proxy_retries times in a row — the
+        caller must rotate to the next proxy instead of retrying this
+        one (spec §7: skip permanently unavailable proxies). A
+        different proxy or a different reason restarts the count. The
+        server string is kept in memory only and never logged.
+        """
+        key = (proxy_server or '', reason_class or '')
+        prev_server, prev_reason, count = self._slot_same_proxy_failure.get(
+            slot_num, ('', '', 0))
+        count = count + 1 if (prev_server, prev_reason) == key else 1
+        self._slot_same_proxy_failure[slot_num] = (key[0], key[1], count)
+        return count > self._max_same_proxy_retries()
+
+    def _reset_same_proxy_failure(self, slot_num: int) -> None:
+        """Forget a slot's identical-failure count (fresh proxy, success)."""
+        self._slot_same_proxy_failure.pop(slot_num, None)
+
+    def _same_proxy_retry_allowed(
+        self, slot_num: int, proxy_server: str, reason_class: str,
+    ) -> bool:
+        """True when this slot may retry the SAME proxy once more
+        (spec §7): allowed only below the configured retry cap and
+        only while the identical-failure threshold has not been hit.
+        Call exactly once per failure — it records the failure."""
+        if self._max_same_proxy_retries() <= 0:
+            return False
+        return not self._note_same_proxy_failure(
+            slot_num, proxy_server, reason_class)
+
+    def _set_slot_state(self, slot_num: int, state: str) -> None:
+        """Record one slot's concurrency state (spec §6). Lock-guarded:
+        stop() writes from the GUI thread while the pool writes from
+        the worker loop thread."""
+        try:
+            with self._slot_state_lock:
+                self._slot_states[int(slot_num)] = state
+        except (TypeError, ValueError):
+            pass
+
+    def _mark_all_slots_stopping(self) -> None:
+        """Mark every known slot 'stopping' (called by stop())."""
+        try:
+            with self._slot_state_lock:
+                slot_nums = list(self._slot_states)
+            for slot_num in slot_nums:
+                self._set_slot_state(slot_num, 'stopping')
+        except Exception:
+            pass
+
+    def _slot_counts(self, requested: int) -> Dict[str, int]:
+        """Accurate slot counts (spec §6): requested vs live states."""
+        try:
+            with self._slot_state_lock:
+                states = list(self._slot_states.values())
+        except Exception:
+            states = []
+        counts = {
+            'requested': int(requested), 'active': 0, 'launching': 0,
+            'failed': 0, 'stopping': 0, 'idle': 0,
+        }
+        for state in states:
+            if state in counts:
+                counts[state] += 1
+        return counts
+
+    def _emit_slot_status(self, requested: int) -> None:
+        """Log the live slot counts (spec §6 example)."""
+        counts = self._slot_counts(requested)
+        self.emit_log(
+            f"📊 Slots — Requested: {counts['requested']} | "
+            f"Active: {counts['active']} | "
+            f"Launching: {counts['launching']} | "
+            f"Failed: {counts['failed']} | "
+            f"Stopping: {counts['stopping']}"
+        )
+
+    async def _await_slot_shutdown(self, slot_num: int) -> bool:
+        """Wait for a dead slot's previous browser to finish shutting
+        down before a replacement may launch (spec §6: never launch a
+        replacement while the previous instance is still shutting
+        down).
+
+        The slot's live context is registered in _slot_contexts by
+        both modes and popped by their finally blocks only after the
+        close returns — so an entry still present after the slot task
+        ended means the previous instance has not shut down yet. Its
+        close is awaited here, bounded by SLOT_SHUTDOWN_WAIT_S.
+        Returns True when the slot is clear to respawn. False only
+        when the close is still running after the wait (shutdown did
+        not complete — the pool skips that respawn round rather than
+        opening a second browser for the slot). Any other close error
+        means the context is already dead/closed, so the slot is
+        clear; a leftover window is swept by the run-end force-close
+        and orphan sweep. The stale entry is popped either way so it
+        can never block a later respawn.
+        """
+        entry = self._slot_contexts.get(slot_num)
+        if entry is None:
+            return True
+        context = entry[0]
+        try:
+            await asyncio.wait_for(
+                context.close(), timeout=self.SLOT_SHUTDOWN_WAIT_S)
+        except asyncio.TimeoutError:
+            self.emit_log(
+                f'[Browser {slot_num}] Previous browser is still '
+                f'shutting down after {self.SLOT_SHUTDOWN_WAIT_S:.0f}s — '
+                'replacement skipped this round (no second browser '
+                'for this slot)',
+                'WARNING',
+            )
+            return False
+        except Exception as exc:
+            self.emit_log(
+                f'[Browser {slot_num}] Previous browser close did not '
+                f'confirm cleanly ({type(exc).__name__}) — treating the '
+                'slot as shut down; any leftover window is swept at '
+                'run end',
+                'DEBUG',
+            )
+        finally:
+            self._slot_contexts.pop(slot_num, None)
+        return True
 
     # Sweep B8: overall budget for one search visit (seconds).
     SEARCH_VISIT_TIMEOUT_S = 300
@@ -7339,21 +7580,29 @@ class AutomationWorker(QObject):
         ``make_slot(slot_num)`` returns the coroutine for one slot
         (slot numbers are 1-based and stable across respawns). A slot
         that dies on repeated failures is respawned so the open count
-        stays at N when recovery is possible — while proxies remain
-        there is NO cap on respawns (the slot cycles the whole proxy
-        list; each respawn runs the full slot with its own backoff, so
-        it cannot spin). With proxies disabled the old cap still
-        applies (up to MAX_SLOT_REPLACEMENTS per slot) so a
-        deterministically failing slot cannot loop forever. A slot
-        that stops because proxies ran out is NOT respawned (there is
-        nothing to run with), and a slot that stops because the user
-        pressed Stop is not respawned either. A slot that reports
-        reason 'failed' (F3: an RPA slot that stopped on repeated
-        failures of the same script) is likewise terminal —
-        respawning it would only re-run the same failing script.
-        After the first wave
-        opens, the REAL open-window count is logged against the
-        requested number — never silently under or over.
+        stays at N when recovery is possible — but replacements are
+        CAPPED at MAX_SLOT_REPLACEMENTS per slot in every mode (D1,
+        spec §6: no unlimited replacement browsers). That is safe
+        because an in-loop slot cycles the proxy list itself and only
+        exits on proxy exhaustion / Stop; a slot that exits with
+        reason 'failures' while proxies remain is a task-level crash,
+        and an uncapped respawn of a deterministically crashing slot
+        is an infinite loop. A replacement is also never launched
+        while the previous instance is still shutting down (the pool
+        awaits the dead slot's context close first), and a slot that
+        dies within SLOT_RAPID_FAILURE_S of spawning waits out a
+        backoff before its replacement launches, so a crashing slot
+        cannot spin. A slot that stops because proxies ran out is NOT
+        respawned (there is nothing to run with), and a slot that
+        stops because the user pressed Stop is not respawned either.
+        A slot that reports reason 'failed' (F3: an RPA slot that
+        stopped on repeated failures of the same script) is likewise
+        terminal — respawning it would only re-run the same failing
+        script. Each slot owns exactly one browser at a time (per-slot
+        state: idle / launching / active / failed / stopping), so the
+        live count can never exceed the requested number. After the
+        first wave opens, the REAL open-window count is logged against
+        the requested number — never silently under or over.
         """
         try:
             requested = max(1, int(num_concurrent))
@@ -7361,10 +7610,33 @@ class AutomationWorker(QObject):
             requested = 1
         tasks: dict = {}
         replacements: dict = {}
+        # D1 (spec §6): spawn time per slot, for the rapid-failure
+        # backoff; rapid-death count per slot, sizing that backoff.
+        spawned_at: dict = {}
+        rapid_failures: dict = {}
+        # D1 (spec §6): a fresh run starts with fresh slot state —
+        # stale states / identical-failure counts from a previous run
+        # must never leak into this one.
+        with self._slot_state_lock:
+            self._slot_states.clear()
+        self._slot_same_proxy_failure.clear()
 
         def _spawn(slot_num: int) -> None:
-            task = asyncio.create_task(make_slot(slot_num))
+            # D1 (spec §6): creating the task must never take down
+            # the pool (and with it every other slot) — a slot that
+            # cannot even be created is marked failed and logged.
+            try:
+                task = asyncio.create_task(make_slot(slot_num))
+            except Exception as exc:
+                self._set_slot_state(slot_num, 'failed')
+                self.emit_log(
+                    f'[Browser {slot_num}] Slot could not be created: {exc}',
+                    'ERROR',
+                )
+                return
             tasks[task] = slot_num
+            spawned_at[slot_num] = time.monotonic()
+            self._set_slot_state(slot_num, 'launching')
             self.active_tasks.append(task)
 
         for slot_num in range(1, requested + 1):
@@ -7406,6 +7678,7 @@ class AutomationWorker(QObject):
                 'WARNING',
             )
         self.emit_log(f'Active browser slots: {opened}')
+        self._emit_slot_status(requested)
 
         # Round 20 (S6): periodic live-count audit, piggybacked on the
         # wait loop (no new thread/timer) — logs only, never respawns.
@@ -7419,6 +7692,7 @@ class AutomationWorker(QObject):
                 self.emit_log(
                     f'📊 Browsers open: {len(self.browser_manager.active_contexts)}/{requested}'
                 )
+                self._emit_slot_status(requested)
             for task in done:
                 slot_num = tasks.pop(task)
                 try:
@@ -7431,38 +7705,56 @@ class AutomationWorker(QObject):
                     task_exc = None
                 if task_exc is not None:
                     self.emit_log(f'[Browser {slot_num}] Slot task ended with error: {task_exc}', 'ERROR')
+                    self._set_slot_state(slot_num, 'failed')
                 if not self.running:
+                    self._set_slot_state(slot_num, 'stopping')
                     continue
                 reason = self._slot_exit_reason.pop(slot_num, 'failures')
-                # R18 amend: the stop condition is proxy exhaustion,
-                # not a failure count. While the shared proxy queue
-                # still has proxies, respawn without a cap; with
-                # proxies disabled keep the MAX_SLOT_REPLACEMENTS cap
-                # (a deterministically failing slot must still end).
-                # If the proxy manager is unavailable, fall back to
-                # the capped behaviour.
-                pm = getattr(getattr(self, 'browser_manager', None), 'proxy_manager', None)
-                proxies_enabled = bool(pm is not None and getattr(pm, 'proxy_enabled', False))
-                proxies_remain = False
-                if proxies_enabled:
-                    try:
-                        proxies_remain = pm.get_remaining_proxies() > 0
-                    except (AttributeError, TypeError, ValueError):
-                        proxies_remain = False
-                unbounded = proxies_enabled and proxies_remain
-                capped_ok = (not proxies_enabled) and replacements.get(slot_num, 0) < self.MAX_SLOT_REPLACEMENTS
-                if reason == 'failures' and (unbounded or capped_ok):
-                    replacements[slot_num] = replacements.get(slot_num, 0) + 1
-                    if unbounded:
+                # D1 (spec §6): the replacement cap applies in ALL
+                # modes now (see MAX_SLOT_REPLACEMENTS) — a slot that
+                # exits with 'failures' while proxies remain is a
+                # task-level crash, and only the cap bounds it.
+                capped_ok = replacements.get(slot_num, 0) < self.MAX_SLOT_REPLACEMENTS
+                if reason == 'failures' and capped_ok:
+                    # D1 (spec §6): never launch a replacement while
+                    # the previous instance is still shutting down —
+                    # the gate awaits the dead slot's context close
+                    # (bounded); a skipped round parks the slot
+                    # instead of opening a second browser for it.
+                    if not await self._await_slot_shutdown(slot_num):
+                        self._set_slot_state(slot_num, 'failed')
+                        continue
+                    # D1 (spec §6): a slot that died almost as soon
+                    # as it spawned is crashing, not working — delay
+                    # its replacement by the backoff (interruptible
+                    # by Stop) instead of respawning in a tight loop.
+                    lifetime = time.monotonic() - spawned_at.get(
+                        slot_num, time.monotonic())
+                    if lifetime < self.SLOT_RAPID_FAILURE_S:
+                        rapid_failures[slot_num] = rapid_failures.get(slot_num, 0) + 1
+                        respawn_backoff = self._slot_backoff_seconds(
+                            rapid_failures[slot_num])
                         self.emit_log(
-                            f'[Browser {slot_num}] ⟳ Respawning slot after repeated failures '
-                            f'(replacement {replacements[slot_num]}; proxies remain — no cap)…'
+                            f'[Browser {slot_num}] Slot died after '
+                            f'{lifetime:.1f}s — delaying replacement '
+                            f'{respawn_backoff}s (rapid failure '
+                            f'{rapid_failures[slot_num]})…',
+                            'WARNING',
                         )
+                        _deadline = time.monotonic() + respawn_backoff
+                        while self.running and time.monotonic() < _deadline:
+                            await asyncio.sleep(
+                                min(0.25, _deadline - time.monotonic()))
+                        if not self.running:
+                            self._set_slot_state(slot_num, 'stopping')
+                            continue
                     else:
-                        self.emit_log(
-                            f'[Browser {slot_num}] ⟳ Respawning slot after repeated failures '
-                            f'(replacement {replacements[slot_num]}/{self.MAX_SLOT_REPLACEMENTS})…'
-                        )
+                        rapid_failures[slot_num] = 0
+                    replacements[slot_num] = replacements.get(slot_num, 0) + 1
+                    self.emit_log(
+                        f'[Browser {slot_num}] ⟳ Respawning slot after repeated failures '
+                        f'(replacement {replacements[slot_num]}/{self.MAX_SLOT_REPLACEMENTS})…'
+                    )
                     _spawn(slot_num)
                     self.emit_log(f'Threads: {len(tasks)}/{requested} maintained')
                 elif reason == 'failures':
@@ -7471,9 +7763,19 @@ class AutomationWorker(QObject):
                         f'running with fewer than {requested} browsers.',
                         'ERROR',
                     )
+                    self._set_slot_state(slot_num, 'failed')
                     # Round 20 (S2): the survivors keep their old cells
                     # unless re-tiled — close the hole they leave behind.
-                    await self.retile_live_windows()
+                    # D1 (spec §6): a re-tile failure must never take
+                    # down the pool (and every surviving slot with it).
+                    try:
+                        await self.retile_live_windows()
+                    except Exception as exc:
+                        self.emit_log(
+                            f'[Browser {slot_num}] Re-tile after slot exit failed '
+                            f'(other slots unaffected): {exc}',
+                            'WARNING',
+                        )
                 elif reason == 'failed':
                     # F3: an RPA slot that stopped on repeated failures
                     # of the same script — respawning would only re-run
@@ -7484,13 +7786,34 @@ class AutomationWorker(QObject):
                         'the script keeps failing; fix the script and Start again.',
                         'ERROR',
                     )
-                    await self.retile_live_windows()
+                    self._set_slot_state(slot_num, 'failed')
+                    try:
+                        await self.retile_live_windows()
+                    except Exception as exc:
+                        self.emit_log(
+                            f'[Browser {slot_num}] Re-tile after slot exit failed '
+                            f'(other slots unaffected): {exc}',
+                            'WARNING',
+                        )
                 elif reason == 'proxies':
                     # Round 20 (S2): proxy exhaustion also leaves a hole
                     # (the run is effectively over, but the windows left
                     # on screen should still follow the live count).
-                    await self.retile_live_windows()
+                    self._set_slot_state(slot_num, 'idle')
+                    try:
+                        await self.retile_live_windows()
+                    except Exception as exc:
+                        self.emit_log(
+                            f'[Browser {slot_num}] Re-tile after slot exit failed '
+                            f'(other slots unaffected): {exc}',
+                            'WARNING',
+                        )
+                elif reason == 'quit':
+                    # H1: quitBrowser ended the run — the slot is done,
+                    # not failed; no respawn, no re-tile.
+                    self._set_slot_state(slot_num, 'idle')
                 # 'stopped': no respawn, no re-tile (the run is ending).
+                self._emit_slot_status(requested)
         if tasks:
             # Sweep B12: never wait unboundedly for the slowest slot —
             # cap the drain at 10 s, then cancel-and-abandon so
@@ -7501,6 +7824,7 @@ class AutomationWorker(QObject):
                 still = [t for t in tasks if not t.done()]
                 for task in still:
                     task.cancel()
+                    self._set_slot_state(tasks[task], 'stopping')
                 self.emit_log(
                     f'⚠ Slot pool: {len(still)} slot(s) still running after 10 s — abandoning them so the run can finish',
                     'WARNING',
@@ -7508,6 +7832,11 @@ class AutomationWorker(QObject):
         # Round 20 (S2): the run is over — drop the re-tile map so no
         # stale (closed) context is ever re-tiled by a later run.
         self._slot_contexts.clear()
+        # D1 (spec §6): final slot counts for the run, then drop the
+        # per-slot identical-failure counts (the final slot states
+        # stay readable until the next run resets them).
+        self._emit_slot_status(requested)
+        self._slot_same_proxy_failure.clear()
 
     def _get_concurrent_worker_count(self) -> int:
         """Resolve configured concurrent worker count safely."""
@@ -8282,6 +8611,12 @@ class AutomationWorker(QObject):
         # unconditionally setting running=True.
         self._stop_requested = True
         self.running = False
+        # D1 (spec §6): the slots are stopping now — record it at once
+        # (lock-guarded: the pool writes the same dict from the worker
+        # loop thread), so the slot counts stay accurate during Stop.
+        # No browser may launch after this: every launch site
+        # re-checks the running flag first.
+        self._mark_all_slots_stopping()
         self.emit_log('━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━')
         self.emit_log('🛑 STOP REQUESTED - Immediately stopping all concurrent browsers')
         self.emit_log('━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━')
@@ -11446,7 +11781,9 @@ class AutomationWorker(QObject):
         # pressed, or when the run ends. A proxy failure/rotation never
         # counts toward killing the slot.
         consecutive_failures = 0
-        MAX_CONSECUTIVE_FAILURES = 5
+        # D1 (spec §7): the failure threshold is a worker setting, not
+        # a per-slot magic number — read from config (default 5).
+        MAX_CONSECUTIVE_FAILURES = self._max_consecutive_failures()
         # R18: one device per slot, round-robin — random.choice gave
         # 1-1-1 only ~22% of the time with 3 platforms + 3 threads.
         # Computed once so the slot keeps its device across profiles.
@@ -11490,10 +11827,11 @@ class AutomationWorker(QObject):
                         masked = proxy_manager.mask_proxy_for_logging(current_proxy)
                         self.emit_log(
                             f'[Browser {browser_index}] ♻ Retrying same proxy '
-                            f'(attempt {proxy_retries + 1}): {masked}'
+                            f'(attempt {proxy_retries + 1}/{self._max_same_proxy_retries()}): {masked}'
                         )
                     else:
                         proxy_retries = 0
+                        self._reset_same_proxy_failure(browser_index)
                         self._driver_dead_streak_by_slot[browser_index] = 0
                         remaining = proxy_manager.get_remaining_proxies()
                         if remaining <= 0:
@@ -11526,6 +11864,7 @@ class AutomationWorker(QObject):
                 # NOTE: asyncio is single-threaded; tasks only yield at `await` points,
                 # so these read-modify-write operations are safe without a lock.
                 active_count_ref[0] += 1
+                self._set_slot_state(browser_index, 'active')
                 self.emit_log(f'📊 Active browsers: {active_count_ref[0]}/{num_concurrent}')
 
                 # ── Execute the profile ──────────────────────────────────────
@@ -11557,6 +11896,7 @@ class AutomationWorker(QObject):
                     consecutive_failures = 0
                     retry_proxy   = None
                     proxy_retries = 0
+                    self._reset_same_proxy_failure(browser_index)
                     self._driver_dead_streak_by_slot[browser_index] = 0
                 else:
                     # R19 A: a user-closed browser is NOT a failure.
@@ -11581,8 +11921,25 @@ class AutomationWorker(QObject):
                         consecutive_failures = 0
                         retry_proxy   = None
                         proxy_retries = 0
+                        self._reset_same_proxy_failure(browser_index)
                     else:
                         consecutive_failures += 1
+                        # D1 (spec §7): the failure reason for this
+                        # attempt, classified once and logged on every
+                        # retry/rotate decision below (a bare 'Profile
+                        # failed' hid whether the proxy or the profile
+                        # was at fault).
+                        _profile_reason = self._classify_slot_failure(_last_err)
+                        # D1 (spec §7): a proxy-class failure must
+                        # NEVER be retried on the SAME proxy — the
+                        # proxy is dead for this slot, not the profile
+                        # (the exception path already applies this F15
+                        # rule; the result-False path retried the same
+                        # dead proxy up to 3 times). Rotate at once.
+                        _profile_proxy_err = (
+                            _last_err is not None
+                            and self._is_proxy_error(_last_err)
+                        )
                         # R8: a geolocation abort is deterministic for this
                         # proxy — retrying the SAME proxy fails identically
                         # forever (the 403 abort loop). Rotate instead.
@@ -11615,6 +11972,7 @@ class AutomationWorker(QObject):
                                 )
                                 retry_proxy = None
                                 proxy_retries = 0
+                                self._reset_same_proxy_failure(browser_index)
                                 self._driver_dead_streak_by_slot[browser_index] = 0
                                 consecutive_failures = 0
                             else:
@@ -11624,6 +11982,19 @@ class AutomationWorker(QObject):
                                 )
                                 retry_proxy = current_proxy
                                 consecutive_failures = 0
+                        elif _profile_proxy_err:
+                            self.emit_log(
+                                f'[Browser {browser_index}] ✗ Profile failed on a proxy error '
+                                f'({_profile_reason}) — moving to next proxy '
+                                '(same-proxy retry skipped)',
+                                'WARNING'
+                            )
+                            retry_proxy   = None
+                            proxy_retries = 0
+                            self._reset_same_proxy_failure(browser_index)
+                            # R18: a proxy rotation is not a consecutive
+                            # failure — the proxy was at fault, not the slot.
+                            consecutive_failures = 0
                         elif geo_failed:
                             self.emit_log(
                                 f'[Browser {browser_index}] ✗ Geolocation failed for this proxy — moving to next proxy',
@@ -11631,23 +12002,32 @@ class AutomationWorker(QObject):
                             )
                             retry_proxy   = None
                             proxy_retries = 0
+                            self._reset_same_proxy_failure(browser_index)
                             # R18: a proxy rotation is not a consecutive
                             # failure — the proxy was at fault, not the slot.
                             consecutive_failures = 0
-                        elif current_proxy and proxy_manager.proxy_enabled and proxy_retries < 3:
+                        elif (current_proxy and proxy_manager.proxy_enabled
+                                and proxy_retries < self._max_same_proxy_retries()
+                                and self._same_proxy_retry_allowed(
+                                    browser_index,
+                                    current_proxy.get('server', ''),
+                                    _profile_reason)):
                             self.emit_log(
-                                f'[Browser {browser_index}] ✗ Profile failed — retrying with same proxy',
+                                f'[Browser {browser_index}] ✗ Profile failed ({_profile_reason}) — '
+                                f'retrying with same proxy '
+                                f'(attempt {proxy_retries + 1}/{self._max_same_proxy_retries()})',
                                 'WARNING'
                             )
                             retry_proxy    = current_proxy
                             proxy_retries += 1
                         else:
                             self.emit_log(
-                                f'[Browser {browser_index}] ✗ Profile failed — moving to next proxy',
+                                f'[Browser {browser_index}] ✗ Profile failed ({_profile_reason}) — moving to next proxy',
                                 'WARNING'
                             )
                             retry_proxy   = None
                             proxy_retries = 0
+                            self._reset_same_proxy_failure(browser_index)
                             if proxy_manager.proxy_enabled and current_proxy is not None:
                                 # R18 amend: moving to a fresh proxy is a
                                 # rotation, not a consecutive failure (same
@@ -11661,6 +12041,8 @@ class AutomationWorker(QObject):
             except Exception as e:
                 self.emit_log(f'[Browser {browser_index}] ❌ Exception: {e}', 'ERROR')
                 consecutive_failures += 1
+                # D1 (spec §7): the failure reason for this attempt.
+                _exc_reason = self._classify_slot_failure(e)
 
                 # F15: classify with the shared helper, not string
                 # matching — a non-proxy error merely mentioning "proxy"
@@ -11681,24 +12063,38 @@ class AutomationWorker(QObject):
                     consecutive_failures = 0
                 elif is_proxy_err:
                     self.emit_log(
-                        f'[Browser {browser_index}] ⚠ Proxy failure — moving to next proxy',
+                        f'[Browser {browser_index}] ⚠ Proxy failure ({_exc_reason}) — moving to next proxy',
                         'WARNING'
                     )
                     retry_proxy   = None
                     proxy_retries = 0
+                    self._reset_same_proxy_failure(browser_index)
                     # R18: a proxy rotation is not a consecutive
                     # failure — the proxy was at fault, not the slot.
                     consecutive_failures = 0
-                elif current_proxy and proxy_manager.proxy_enabled and proxy_retries < 3:
+                elif (current_proxy and proxy_manager.proxy_enabled
+                        and proxy_retries < self._max_same_proxy_retries()
+                        and self._same_proxy_retry_allowed(
+                            browser_index, current_proxy.get('server', ''),
+                            _exc_reason)):
                     self.emit_log(
-                        f'[Browser {browser_index}] 🔄 Browser crashed — retrying with same proxy',
+                        f'[Browser {browser_index}] 🔄 Browser crashed ({_exc_reason}) — '
+                        f'retrying with same proxy '
+                        f'(attempt {proxy_retries + 1}/{self._max_same_proxy_retries()})',
                         'WARNING'
                     )
                     retry_proxy    = current_proxy
                     proxy_retries += 1
                 else:
+                    if proxy_manager.proxy_enabled and current_proxy is not None:
+                        self.emit_log(
+                            f'[Browser {browser_index}] ⚠ Max same-proxy retries reached '
+                            f'({_exc_reason}) — moving to next proxy',
+                            'WARNING'
+                        )
                     retry_proxy   = None
                     proxy_retries = 0
+                    self._reset_same_proxy_failure(browser_index)
                     if proxy_manager.proxy_enabled and current_proxy is not None:
                         # R18 amend: moving to a fresh proxy is a
                         # rotation, not a consecutive failure — see the
@@ -11734,7 +12130,7 @@ class AutomationWorker(QObject):
             # 8s, 16s, capped at 30s) so a fast-failing profile cannot spin
             # up browsers in a tight loop.
             if self.running and consecutive_failures > 0:
-                backoff = min(30, 2 * (2 ** (consecutive_failures - 1)))
+                backoff = self._slot_backoff_seconds(consecutive_failures)
                 self.emit_log(
                     f'[Browser {browser_index}] ⏳ Backing off {backoff}s after '
                     f'{consecutive_failures} consecutive failure(s)',
@@ -11936,7 +12332,10 @@ class AutomationWorker(QObject):
                 # when the run ends. A proxy failure/rotation never
                 # counts toward killing the slot.
                 consecutive_failures = 0
-                MAX_CONSECUTIVE_FAILURES = 5
+                # D1 (spec §7): the failure threshold is a worker
+                # setting, not a per-slot magic number — read from
+                # config (default 5).
+                MAX_CONSECUTIVE_FAILURES = self._max_consecutive_failures()
                 # R18: one device per slot, round-robin — the slot
                 # keeps its device across restarts (was random.choice
                 # per loop iteration).
@@ -11989,6 +12388,12 @@ class AutomationWorker(QObject):
                     is_browser_open = False
                     used_proxy = None
                     quit_requested = False
+                    # D1 (spec §7, #183 compat): what the script-error
+                    # branch decided for a driver death — 'retry' (same
+                    # proxy) | 'rotate' (next proxy) | None. Applied
+                    # after the "fresh proxy next time" reset below,
+                    # which would otherwise wipe the retry.
+                    _driver_dead_action = None
                     try:
                         # Check stop immediately at start of each iteration
                         if not self.running:
@@ -12006,7 +12411,7 @@ class AutomationWorker(QObject):
                                 break
                             if retry_proxy is not None:
                                 masked = proxy_manager.mask_proxy_for_logging(retry_proxy)
-                                self.emit_log(f'[Browser {concurrent_num}] ♻ Retrying same proxy (attempt {proxy_retries + 1}): {masked} | Platform: {platform}')
+                                self.emit_log(f'[Browser {concurrent_num}] ♻ Retrying same proxy (attempt {proxy_retries + 1}/{self._max_same_proxy_retries()}): {masked} | Platform: {platform}')
                             else:
                                 self.emit_log(f'[Browser {concurrent_num}] 🟢 Launching browser | Platform: {platform} | Remaining proxies: {remaining}')
                         else:
@@ -12030,12 +12435,51 @@ class AutomationWorker(QObject):
                             # instead of a fixed 2s retry. The count no
                             # longer stops the slot — it only sizes this
                             # backoff (see the top-of-loop check).
+                            # D1 (spec §7, #183 compat): the real reason
+                            # for the failure, when the manager recorded
+                            # one (browser_manager._last_context_error,
+                            # added by #183).
+                            _ctx_err = getattr(self.browser_manager, '_last_context_error', None)
+                            _ctx_driver_dead = (
+                                _ctx_err is not None
+                                and self.browser_manager._is_driver_dead_error(_ctx_err)
+                            )
+                            _ctx_reason = (
+                                f" ({self._classify_slot_failure(_ctx_err)})"
+                                if _ctx_err is not None else ""
+                            )
                             consecutive_failures += 1
-                            backoff = min(30, 2 * (2 ** (consecutive_failures - 1)))
-                            self.emit_log(f'[Browser {concurrent_num}] ⚠ Failed to create context, retrying in {backoff}s (failure {consecutive_failures}/{MAX_CONSECUTIVE_FAILURES})...', 'WARNING')
-                            # Context creation failed — clear retry so next attempt gets a fresh proxy
-                            retry_proxy = None
-                            proxy_retries = 0
+                            backoff = self._slot_backoff_seconds(consecutive_failures)
+                            self.emit_log(f'[Browser {concurrent_num}] ⚠ Failed to create context{_ctx_reason}, retrying in {backoff}s (failure {consecutive_failures}/{MAX_CONSECUTIVE_FAILURES})...', 'WARNING')
+                            if _ctx_driver_dead:
+                                # The driver died under this launch and
+                                # create_context already restarted it
+                                # (per #183) — do NOT clear a pending
+                                # same-proxy retry: the driver problem
+                                # must not burn the slot's retry budget.
+                                # (When this launch used a fresh queue
+                                # proxy, the slot never learns which one
+                                # create_context consumed, so there is
+                                # nothing to preserve — that consumption
+                                # is create_context's, owned by #183.)
+                                # Two driver deaths in a row on the same
+                                # proxy rotates, same rule as the slot loops.
+                                _streak = self._driver_dead_streak_by_slot.get(concurrent_num, 0) + 1
+                                self._driver_dead_streak_by_slot[concurrent_num] = _streak
+                                if _streak >= 2:
+                                    self.emit_log(
+                                        f'[Browser {concurrent_num}] ✗ Playwright driver died twice on this proxy — moving to next proxy',
+                                        'WARNING',
+                                    )
+                                    retry_proxy = None
+                                    proxy_retries = 0
+                                    self._reset_same_proxy_failure(concurrent_num)
+                                    self._driver_dead_streak_by_slot[concurrent_num] = 0
+                            else:
+                                # Context creation failed — clear retry so next attempt gets a fresh proxy
+                                retry_proxy = None
+                                proxy_retries = 0
+                                self._reset_same_proxy_failure(concurrent_num)
                             if proxy_manager.proxy_enabled:
                                 # R18 amend: moving to a fresh proxy is
                                 # a rotation, not a consecutive failure —
@@ -12051,6 +12495,7 @@ class AutomationWorker(QObject):
                         used_proxy = getattr(context, '_proxy_config', None)
                         is_browser_open = True
                         active_browser_count += 1
+                        self._set_slot_state(concurrent_num, 'active')
                         self._slot_contexts[concurrent_num] = (context, platform)  # Round 20 (S2): live slot for re-tiling
                         await self.apply_window_grid_layout_to_context(
                             context,
@@ -12100,6 +12545,7 @@ class AutomationWorker(QObject):
                         elif success:
                             self.emit_log(f'[Browser {concurrent_num}] ✓ RPA script completed successfully')
                             consecutive_failures = 0
+                            self._driver_dead_streak_by_slot[concurrent_num] = 0
                         elif _script_closed_by_user:
                             # R19 A: the browser was closed by the user
                             # mid-script — not a failure: relaunch at
@@ -12114,8 +12560,36 @@ class AutomationWorker(QObject):
                             )
                             consecutive_failures = 0
                         else:
-                            self.emit_log(f'[Browser {concurrent_num}] ✗ RPA script had errors', 'WARNING')
-                            consecutive_failures += 1
+                            # D1 (spec §7): the failure reason for this
+                            # attempt. A proxy-class script error is a
+                            # rotation, not a slot failure — the proxy is
+                            # dead, and counting it toward the slot's
+                            # failure threshold (or retrying the same
+                            # proxy) only burns the run.
+                            _script_reason = self._classify_slot_failure(_script_err)
+                            if _script_err is not None and self.browser_manager._is_driver_dead_error(_script_err):
+                                # D1 (spec §7, #183 compat): the driver
+                                # died mid-script — a driver problem, not
+                                # a proxy/script problem, so it counts
+                                # toward neither the slot's failure
+                                # threshold nor its proxy-retry budget.
+                                # Same streak rule as normal mode: retry
+                                # the SAME proxy; two driver deaths in a
+                                # row on the same proxy rotates.
+                                _streak = self._driver_dead_streak_by_slot.get(concurrent_num, 0) + 1
+                                self._driver_dead_streak_by_slot[concurrent_num] = _streak
+                                consecutive_failures = 0
+                                if _streak >= 2:
+                                    self.emit_log(f'[Browser {concurrent_num}] ✗ Playwright driver died twice on this proxy — moving to next proxy', 'WARNING')
+                                    _driver_dead_action = 'rotate'
+                                else:
+                                    self.emit_log(f'[Browser {concurrent_num}] ✗ Playwright driver died — restarted, retrying same proxy', 'WARNING')
+                                    _driver_dead_action = 'retry'
+                            elif _script_err is not None and self._is_proxy_error(_script_err):
+                                self.emit_log(f'[Browser {concurrent_num}] ✗ RPA script failed on a proxy error ({_script_reason}) — moving to next proxy', 'WARNING')
+                            else:
+                                self.emit_log(f'[Browser {concurrent_num}] ✗ RPA script had errors ({_script_reason})', 'WARNING')
+                                consecutive_failures += 1
                         
                         if script_executor.was_quit:
                             # H1: quitBrowser ends the whole run — do not
@@ -12128,10 +12602,22 @@ class AutomationWorker(QObject):
                         # Script finished (success or clean error) — use fresh proxy next time
                         retry_proxy = None
                         proxy_retries = 0
+                        self._reset_same_proxy_failure(concurrent_num)
+                        if _driver_dead_action == 'retry':
+                            # D1 (#183 compat): the driver died mid-script
+                            # — retry the SAME proxy (the driver was
+                            # restarted by create_context per #183), not a
+                            # fresh one. used_proxy is None in no-proxy
+                            # mode, which correctly stays a fresh launch.
+                            retry_proxy = used_proxy
+                        elif _driver_dead_action == 'rotate':
+                            self._driver_dead_streak_by_slot[concurrent_num] = 0
                         
                     except Exception as e:
                         self.emit_log(f'[Browser {concurrent_num}] ❌ Error: {e}', 'ERROR')
                         consecutive_failures += 1
+                        # D1 (spec §7): the failure reason for this attempt.
+                        _exc_reason = self._classify_slot_failure(e)
 
                         # Decide retry strategy
                         # F15: classify with the shared helper, not string
@@ -12139,21 +12625,43 @@ class AutomationWorker(QObject):
                         # "proxy" used to rotate the proxy and hide a real
                         # failure.
                         is_proxy_err = self._is_proxy_error(e)
-                        if is_proxy_err:
-                            self.emit_log(f'[Browser {concurrent_num}] ⚠ Proxy failure — moving to next proxy', 'WARNING')
+                        if self.browser_manager._is_driver_dead_error(e):
+                            # D1 (spec §7, #183 compat): the driver died
+                            # mid-script. Restart it here so the retry
+                            # below runs on a live driver, and retry the
+                            # SAME proxy — a driver death is not a proxy
+                            # failure, so it consumes no proxy retry and
+                            # no backoff.
+                            await self.browser_manager.restart_playwright()
+                            self.emit_log(
+                                f'[Browser {concurrent_num}] ✗ Playwright driver died mid-profile — restarted, retrying same proxy',
+                                'WARNING',
+                            )
+                            retry_proxy = used_proxy
+                            consecutive_failures = 0
+                        elif is_proxy_err:
+                            self.emit_log(f'[Browser {concurrent_num}] ⚠ Proxy failure ({_exc_reason}) — moving to next proxy', 'WARNING')
                             retry_proxy = None
                             proxy_retries = 0
+                            self._reset_same_proxy_failure(concurrent_num)
                             # R18: a proxy rotation is not a consecutive
                             # failure — the proxy was at fault, not the slot.
                             consecutive_failures = 0
-                        elif used_proxy and proxy_manager.proxy_enabled and proxy_retries < 3:
-                            self.emit_log(f'[Browser {concurrent_num}] 🔄 Browser crashed — retrying with same proxy', 'WARNING')
+                        elif (used_proxy and proxy_manager.proxy_enabled
+                                and proxy_retries < self._max_same_proxy_retries()
+                                and self._same_proxy_retry_allowed(
+                                    concurrent_num,
+                                    used_proxy.get('server', ''),
+                                    _exc_reason)):
+                            self.emit_log(f'[Browser {concurrent_num}] 🔄 Browser crashed ({_exc_reason}) — retrying with same proxy (attempt {proxy_retries + 1}/{self._max_same_proxy_retries()})', 'WARNING')
                             retry_proxy = used_proxy
                             proxy_retries += 1
                         else:
-                            self.emit_log(f'[Browser {concurrent_num}] ⚠ Max retries reached — moving to next proxy', 'WARNING')
+                            if proxy_manager.proxy_enabled and used_proxy is not None:
+                                self.emit_log(f'[Browser {concurrent_num}] ⚠ Max retries reached ({_exc_reason}) — moving to next proxy', 'WARNING')
                             retry_proxy = None
                             proxy_retries = 0
+                            self._reset_same_proxy_failure(concurrent_num)
                     
                     finally:
                         if is_browser_open:
@@ -12210,7 +12718,7 @@ class AutomationWorker(QObject):
                     # (The context-creation failure path above backs off
                     # inline because it uses `continue`.)
                     if self.running and consecutive_failures > 0:
-                        backoff = min(30, 2 * (2 ** (consecutive_failures - 1)))
+                        backoff = self._slot_backoff_seconds(consecutive_failures)
                         self.emit_log(
                             f'[Browser {concurrent_num}] ⏳ Backing off {backoff}s after '
                             f'{consecutive_failures} consecutive failure(s)',
@@ -14525,6 +15033,27 @@ class AppGUI(QMainWindow):
         num_browsers_row.addWidget(self.number_of_browsers_value_label)
         traffic_layout.addLayout(num_browsers_row)
 
+        # D1 (spec §7): max same-proxy retries — how many times one
+        # browser retries the SAME proxy after a failure before it
+        # rotates to the next proxy. 0 = never retry the same proxy.
+        # (A proxy that fails with a proxy error is never retried,
+        # whatever this is set to.) Same row treatment as the other
+        # spinners in this group.
+        max_proxy_retries_row = QHBoxLayout()
+        max_proxy_retries_row.addWidget(QLabel('Max retries per proxy:'))
+        self.max_same_proxy_retries_spin = QSpinBox()
+        self.max_same_proxy_retries_spin.setRange(0, 10)
+        self.max_same_proxy_retries_spin.setValue(self._load_max_same_proxy_retries_setting())
+        self.max_same_proxy_retries_spin.setToolTip(
+            'How many times a browser retries the SAME proxy after a failure before moving to the next proxy (default 3). '
+            '0 = never retry the same proxy — rotate immediately. '
+            'Only applies when Proxy is enabled.'
+        )
+        self.max_same_proxy_retries_spin.valueChanged.connect(self._save_max_same_proxy_retries_setting)
+        max_proxy_retries_row.addWidget(self.max_same_proxy_retries_spin)
+        max_proxy_retries_row.addStretch()
+        traffic_layout.addLayout(max_proxy_retries_row)
+
         zoom_level_row = QHBoxLayout()
         zoom_level_row.addWidget(QLabel('Zoom out level:'))
         self.zoom_level_combo = QComboBox()
@@ -15431,6 +15960,27 @@ class AppGUI(QMainWindow):
             count = 1
         self._save_bot_setting('proxy_loop_count', max(1, min(1000, count)))
 
+    def _load_max_same_proxy_retries_setting(self) -> int:
+        """Load the saved max same-proxy retries, defaulting to 3.
+
+        Same bot_settings.json pattern; a missing, non-numeric, or
+        out-of-range stored value falls back to 3.
+        """
+        stored = self._load_bot_setting('max_same_proxy_retries', 3)
+        try:
+            count = int(stored)
+        except (TypeError, ValueError):
+            return 3
+        return max(0, min(10, count))
+
+    def _save_max_same_proxy_retries_setting(self, _value: int = 0) -> None:
+        """Persist the max same-proxy retries to bot_settings.json."""
+        try:
+            count = int(self.max_same_proxy_retries_spin.value())
+        except (TypeError, ValueError):
+            count = 3
+        self._save_bot_setting('max_same_proxy_retries', max(0, min(10, count)))
+
     def import_proxies_from_file(self):
         """Import proxies from a text file."""
         file_path, _ = QFileDialog.getOpenFileName(
@@ -16202,6 +16752,8 @@ class AppGUI(QMainWindow):
             # branch below only adds/overrides its mode-specific keys.
             base_config = {
                 'number_of_browsers': self.get_selected_browser_count(),
+                # D1 (spec §7): max same-proxy retries per slot (GUI spinbox).
+                'max_same_proxy_retries': self.max_same_proxy_retries_spin.value(),
                 'zoom_out_percent': self.zoom_level_combo.currentData(),
                 'auto_grid_layout': self.grid_view_check.isChecked(),
                 'enable_smart_tiling': self.grid_view_check.isChecked(),
