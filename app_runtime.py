@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import os
 import platform
 import queue
@@ -792,3 +793,455 @@ class ApplicationLifecycle:
 # consult it. Constructed here — not lazily — so an import-time
 # failure cannot leave the guard half-built.
 APP_LIFECYCLE = ApplicationLifecycle()
+
+
+def resolve_browser_pids_for_profile(profile_dir) -> list:
+    """OS PIDs of the browser processes launched for one profile dir.
+
+    Playwright exposes no process handle for a persistent context, so
+    a managed browser's PIDs are found the same way the orphan sweep
+    finds bot browsers: by scanning the OS process table for a browser
+    whose command line contains the context's own profile dir (passed
+    as ``--user-data-dir`` / ``-profile`` at launch). The dir is
+    unique per context under the bot's profiles root, so this can
+    never match an unrelated browser already running on the computer
+    — the user's own Chrome carries a different profile dir, and the
+    match is narrowed to this ONE dir, not the whole profiles root.
+    Never raises; returns [] when the scan fails or nothing matches
+    (e.g. the browser has not finished launching yet, or has already
+    exited). Windows uses the same case-insensitive IndexOf match as
+    ``BrowserManager._orphan_browser_where_filter``; POSIX uses
+    ``pgrep -f``.
+    """
+    if not profile_dir:
+        return []
+    target = str(profile_dir)
+    if sys.platform.startswith("win"):
+        escaped = target.replace("'", "''")
+        script = (
+            "$procs = Get-CimInstance Win32_Process -Filter "
+            "\"Name='chrome.exe' OR Name='firefox.exe'\" | "
+            "Where-Object { $_.CommandLine -and "
+            "$_.CommandLine.IndexOf('" + escaped + "', "
+            "[System.StringComparison]::OrdinalIgnoreCase) -ge 0 }; "
+            "@($procs | ForEach-Object { $_.ProcessId }) -join ','"
+        )
+        try:
+            result = subprocess.run(
+                ["powershell", "-NoProfile", "-NonInteractive", "-Command", script],
+                capture_output=True, text=True, timeout=20,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            )
+        except (OSError, subprocess.SubprocessError):
+            return []
+        if result.returncode != 0:
+            return []
+        pids = []
+        for part in (result.stdout or "").split(","):
+            part = part.strip()
+            if part.isdigit():
+                pids.append(int(part))
+        return pids
+    try:
+        result = subprocess.run(
+            ["pgrep", "-f", target],
+            capture_output=True, text=True, timeout=20,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return []
+    pids = []
+    for line in (result.stdout or "").splitlines():
+        line = line.strip()
+        if line.isdigit():
+            pids.append(int(line))
+    return pids
+
+
+class BrowserProcessManager:
+    """ONE manager for every browser process the bot owns (Orbita §3/§4).
+
+    Unifies the two Phase 1 halves that used to track browsers
+    separately: ApplicationLifecycle (#190 — phases, launch gate,
+    single pool) and the AutomationWorker slot pool (#191 — per-slot
+    states, replacement cap, shutdown-gated replacement). Neither is
+    replaced or re-implemented here: the lifecycle still owns phases,
+    the pool still owns slot states — this manager owns the PROCESS
+    registry both of them read, so "how many browsers are open" has
+    exactly one answer, and STOP has exactly one close path.
+
+    Registry: one record per live Playwright persistent context,
+    keyed by ``id(context)`` — context, slot number (attached by the
+    worker when a slot's launch returns), profile dir, engine, state,
+    OS PIDs, launch time. BrowserManager registers on create_context
+    and unregisters on remove_context / close / force_close_all (every
+    per-profile cleanup site already calls remove_context, so the
+    registry mirrors ``active_contexts`` exactly). PIDs are resolved
+    lazily via :func:`resolve_browser_pids_for_profile` — never at
+    launch, so a slow OS scan cannot delay a slot — and only ever for
+    the record's own profile dir, so unrelated browsers are never
+    counted. Health is ``browser_health_details()`` (cached 30 s)
+    plus the registry; the driver-crash restart stays #183's
+    ``BrowserManager.restart_playwright`` behind
+    ``ApplicationLifecycle.restart_playwright`` — this manager only
+    gates and forwards it via :meth:`restart_driver`, never deciding
+    the driver is dead itself.
+
+    Threading: the registry lock guards dict/set mutation only.
+    Registration happens on the worker loop thread, snapshots/health
+    may be read from the GUI thread, and the launch guard is a plain
+    set add/discard under that lock (no await inside). All public
+    methods are best-effort and never raise — a manager failure must
+    never take down a run; callers check the returned bool/dict.
+    """
+
+    def __init__(self, lifecycle=None, log=None, pid_resolver=None):
+        # Defaults to the process-wide singleton; AppGUI / the worker
+        # pass their own reference down, exactly like the lifecycle.
+        self.lifecycle = lifecycle if lifecycle is not None else APP_LIFECYCLE
+        # Optional log callable (message, level) — the process-wide
+        # singleton is silent; callers log the returned results.
+        self._log = log
+        self._pid_resolver = pid_resolver or resolve_browser_pids_for_profile
+        self._lock = threading.Lock()
+        self._records: dict = {}
+        # Slot numbers with a context launch currently in progress
+        # (moved here from AutomationWorker._launch_in_flight, #191):
+        # a retry racing the original launch for the same slot is
+        # refused instead of opening a second window for that slot.
+        self._launch_in_flight: set = set()
+        # Exact-count target for the live run (0 = no run / unset).
+        # Set by the slot pool at start; live_count() is checked
+        # against it by at_capacity()/over_capacity().
+        self._requested = 0
+
+    def _emit(self, message, level="INFO") -> None:
+        if self._log is not None:
+            try:
+                self._log(message, level)
+            except Exception:
+                pass
+
+    # -- launch gate (lifecycle #190, surfaced for the pool) --------
+
+    def launch_allowed(self) -> bool:
+        """True only while a run is active (RUNNING).
+
+        The startup guard, same rule as
+        ``ApplicationLifecycle.browser_launch_allowed``: no browser
+        may launch during app init, between START and the run actually
+        beginning, or while stopping — ``BrowserManager.create_context``
+        re-checks the same gate before opening any window.
+        """
+        try:
+            return bool(self.lifecycle.browser_launch_allowed())
+        except Exception:
+            return False
+
+    def set_requested(self, count) -> int:
+        """Record the run's exact browser-count target (pool start).
+
+        Returns the stored target (at least 1, mirroring the pool's
+        ``max(1, int(num_concurrent))``). Launch EXACTLY this many:
+        the pool spawns one task per slot and the first-wave audit
+        compares live_count() against it.
+        """
+        try:
+            requested = max(1, int(count))
+        except (TypeError, ValueError):
+            requested = 1
+        with self._lock:
+            self._requested = requested
+        return requested
+
+    @property
+    def requested_count(self) -> int:
+        """The run's exact browser-count target (0 when no run)."""
+        with self._lock:
+            return self._requested
+
+    def acquire_launch(self, slot_num) -> bool:
+        """Claim the in-flight launch guard for one slot.
+
+        Returns False when that slot already has a launch in flight
+        (duplicate launch — the caller returns None, exactly like a
+        failed launch). Per-slot, so concurrent slots still launch in
+        parallel. Every successful acquire must be paired with
+        release_launch, which the pool does in a finally.
+        """
+        try:
+            slot = int(slot_num)
+        except (TypeError, ValueError):
+            return False
+        with self._lock:
+            if slot in self._launch_in_flight:
+                return False
+            self._launch_in_flight.add(slot)
+            return True
+
+    def release_launch(self, slot_num) -> None:
+        """Release one slot's in-flight launch guard (no-op if free)."""
+        try:
+            slot = int(slot_num)
+        except (TypeError, ValueError):
+            return
+        with self._lock:
+            self._launch_in_flight.discard(slot)
+
+    # -- process registry --------------------------------------------
+
+    def register(self, context, profile_dir=None, engine="chromium", slot=None) -> bool:
+        """Register a newly launched browser context. Returns False
+        (duplicate — caller must NOT count or track it twice) when
+        this context object is already registered. ``slot`` is None
+        here: BrowserManager does not know slot numbers — the worker
+        attaches them with set_slot() when the launch returns.
+        """
+        if context is None:
+            return False
+        with self._lock:
+            if id(context) in self._records:
+                return False
+            self._records[id(context)] = {
+                "context": context,
+                "slot": slot,
+                "profile_dir": str(profile_dir) if profile_dir else None,
+                "engine": engine or "chromium",
+                "state": "active",
+                "pids": None,  # resolved lazily by refresh_pids()
+                "launched_at": time.monotonic(),
+            }
+            return True
+
+    def set_slot(self, context, slot_num) -> bool:
+        """Attach a slot number to a registered browser. Returns False
+        when the context is not registered, or when another live
+        browser already claims that slot (one browser per slot — a
+        second registration for the same slot is a duplicate launch).
+        """
+        if context is None:
+            return False
+        try:
+            slot = int(slot_num)
+        except (TypeError, ValueError):
+            return False
+        with self._lock:
+            record = self._records.get(id(context))
+            if record is None:
+                return False
+            for other_id, other in self._records.items():
+                if other_id != id(context) and other.get("slot") == slot:
+                    return False
+            record["slot"] = slot
+            return True
+
+    def unregister(self, context) -> bool:
+        """Drop one browser from the registry. Returns False when it
+        was not registered (already gone — never raises). Called by
+        BrowserManager.remove_context, so every per-profile cleanup
+        site unregisters through it.
+        """
+        if context is None:
+            return False
+        with self._lock:
+            return self._records.pop(id(context), None) is not None
+
+    def clear(self) -> int:
+        """Drop ALL records (run end: close()/force_close_all() have
+        closed every context). Returns how many were dropped. Also
+        clears the in-flight launch guard and the requested count, so
+        no state leaks into the next run.
+        """
+        with self._lock:
+            dropped = len(self._records)
+            self._records.clear()
+            self._launch_in_flight.clear()
+            self._requested = 0
+            return dropped
+
+    def live_count(self) -> int:
+        """Number of browsers the bot currently manages (live registry
+        records). This is the ONE count the slot pool audits against
+        the requested number — it mirrors
+        ``BrowserManager.active_contexts`` exactly.
+        """
+        with self._lock:
+            return len(self._records)
+
+    def at_capacity(self) -> bool:
+        """True when the live count has reached the requested target."""
+        return self._requested > 0 and self.live_count() >= self._requested
+
+    def over_capacity(self) -> bool:
+        """True when MORE browsers are live than requested (a duplicate
+        launch slipped past the guards — must never happen).
+        """
+        return self._requested > 0 and self.live_count() > self._requested
+
+    # -- PIDs + health -------------------------------------------------
+
+    def refresh_pids(self) -> list:
+        """Resolve OS PIDs for every registered browser (lazy: the
+        scan runs here, not at launch) and return the snapshot. A
+        record whose profile dir yields no PIDs keeps ``pids=[]``
+        (browser still launching, or already exited — never counted
+        as a live process). Never raises.
+        """
+        with self._lock:
+            records = list(self._records.values())
+        for record in records:
+            try:
+                record["pids"] = list(self._pid_resolver(record.get("profile_dir")) or [])
+            except Exception:
+                record["pids"] = []
+        return self.snapshot()
+
+    def snapshot(self, refresh_pids=False) -> list:
+        """One dict per managed browser: slot, engine, profile_dir,
+        state, pids (None until refresh_pids()), pids_live (how many
+        of the resolved PIDs are still running), launched_at. Safe to
+        call from the GUI thread (W5 reads this for the dashboard).
+        With refresh_pids=True the OS scan runs first.
+        """
+        if refresh_pids:
+            return self.refresh_pids()
+        with self._lock:
+            records = list(self._records.values())
+        out = []
+        for record in records:
+            pids = record.get("pids")
+            live = 0
+            if pids:
+                for pid in pids:
+                    try:
+                        if _process_is_running(pid):
+                            live += 1
+                    except Exception:
+                        pass
+            out.append({
+                "slot": record.get("slot"),
+                "engine": record.get("engine"),
+                "profile_dir": record.get("profile_dir"),
+                "state": record.get("state"),
+                "pids": list(pids) if pids is not None else None,
+                "pids_live": live,
+                "launched_at": record.get("launched_at"),
+            })
+        return out
+
+    def health(self, include_install_status=False) -> dict:
+        """Browser health for the dashboard / run start.
+
+        ``browsers`` is ``browser_health_details()`` — per-browser
+        'installed' | 'broken' | 'missing' (cached 30 s, so a burst
+        of calls shares one probe) with the broken reason. ``managed``
+        / ``live_pids`` come from the registry snapshot (no PID scan
+        unless refresh_pids() ran — health itself never scans).
+        ``installation_status`` (``browser_installation_status()``)
+        is opt-in: it starts a Playwright driver on every call and
+        must only run off the worker loop thread, so it is off by
+        default and reported as 'unknown' when it cannot run. Never
+        raises; unprobeable browsers report 'unknown'.
+        """
+        try:
+            details = browser_health_details()
+        except Exception:
+            details = {name: ("unknown", "") for name in SUPPORTED_BROWSERS}
+        records = self.snapshot()
+        install_status = {}
+        if include_install_status:
+            try:
+                install_status = browser_installation_status()
+            except Exception:
+                install_status = {name: None for name in SUPPORTED_BROWSERS}
+        return {
+            "browsers": {
+                name: state for name, (state, _reason) in details.items()
+            },
+            "browser_reasons": {
+                name: reason for name, (_state, reason) in details.items()
+            },
+            "installation_status": install_status,
+            "requested": self.requested_count,
+            "managed": self.live_count(),
+            "live_pids": sum(
+                len(record["pids"] or []) for record in records
+            ),
+            "at_capacity": self.at_capacity(),
+            "over_capacity": self.over_capacity(),
+            "records": records,
+        }
+
+    # -- crash + STOP paths (delegate, never re-implement) -------------
+
+    async def restart_driver(self, browser_manager) -> bool:
+        """Crash path: restart the dead Playwright driver.
+
+        Delegates to ``ApplicationLifecycle.restart_playwright`` — the
+        coordinated #183 entry point (RUNNING-only gate, then
+        ``BrowserManager.restart_playwright``: stop the dead driver,
+        close its orphaned windows, fresh driver, 2 s cooldown).
+        Detection stays in #183's code; this method never decides the
+        driver is dead, it only gates and forwards the restart.
+        """
+        return await self.lifecycle.restart_playwright(browser_manager)
+
+    async def close_all(self, close_fn, sweep_fn=None, wait_fn=None) -> dict:
+        """STOP path: close EVERY browser the bot owns, then sweep orphans.
+
+        ``close_fn`` is the awaitable that closes the tracked contexts
+        (``BrowserManager.force_close_all``); ``sweep_fn`` is the sync
+        orphan killer (``BrowserManager.close_orphaned_browsers``,
+        run in a thread so it cannot block the worker loop) and
+        ``wait_fn`` the awaitable that waits until the killed orphans
+        are actually gone (``BrowserManager.wait_for_orphans_gone`` —
+        only called when the sweep killed something). The registry is
+        cleared once the close returns, so no closed browser is ever
+        counted again; the sweep catches any bot-profile browser the
+        registry no longer tracks (previous run, terminated thread).
+        Returns {"closed", "orphaned_killed", "orphans_remaining",
+        "error"} — never raises, so a failed Stop step is reported,
+        not silent.
+        """
+        result = {
+            "closed": 0,
+            "orphaned_killed": 0,
+            "orphans_remaining": 0,
+            "error": "",
+        }
+        with self._lock:
+            tracked = len(self._records)
+            for record in self._records.values():
+                record["state"] = "stopping"
+        result["closed"] = tracked
+        try:
+            await close_fn()
+        except Exception as exc:
+            result["error"] = f"close failed: {exc}"
+            self._emit(f"BrowserProcessManager close_all: {result['error']}", "WARNING")
+        self.clear()
+        if sweep_fn is not None:
+            try:
+                killed = await asyncio.to_thread(sweep_fn)
+                result["orphaned_killed"] = int(killed or 0)
+            except Exception as exc:
+                result["error"] = (result["error"] + "; " if result["error"] else "") + (
+                    f"orphan sweep failed: {exc}"
+                )
+                self._emit(
+                    f"BrowserProcessManager close_all: orphan sweep failed: {exc}",
+                    "WARNING",
+                )
+        if wait_fn is not None and result["orphaned_killed"] > 0:
+            try:
+                result["orphans_remaining"] = int(await wait_fn() or 0)
+            except Exception:
+                pass
+        return result
+
+
+# Process-wide browser process manager: the ONE registry for the
+# browsers this app owns. BrowserManager and AutomationWorker share
+# this instance (never a second manager), and W2–W5 read it through
+# the same object (snapshot()/health()) instead of building their
+# own tracking.
+APP_PROCESS_MANAGER = BrowserProcessManager(APP_LIFECYCLE)

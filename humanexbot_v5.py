@@ -102,6 +102,7 @@ from startup_diagnostics import configure_startup_logging, log_startup_status
 from script_utils import validate_rpa_script_data
 from app_runtime import (
     APP_LIFECYCLE,
+    APP_PROCESS_MANAGER,
     SUPPORTED_BROWSERS,
     SingleInstance,
     app_data_path,
@@ -5256,13 +5257,21 @@ def _fingerprint_guard_js(fingerprint: Dict[str, Any]) -> str:
 class BrowserManager:
     """Manages Playwright browser instances using persistent contexts."""
     
-    def __init__(self, log_manager: LogManager, lifecycle=None):
+    def __init__(self, log_manager: LogManager, lifecycle=None, process_manager=None):
         self.log_manager = log_manager
         # Centralized lifecycle manager (stability §1/§2): the launch
         # guard in create_context and the init-once guard in
         # initialize() consult it. Defaults to the process-wide
         # singleton; AutomationWorker passes its own reference down.
         self.lifecycle = lifecycle if lifecycle is not None else APP_LIFECYCLE
+        # Orbita W1 — the ONE browser process manager (unifies the
+        # #190 lifecycle gates with the #191 slot pool): this manager
+        # owns the process registry every launch/close path reports
+        # to. Defaults to the process-wide singleton; AutomationWorker
+        # shares this same instance, never a second manager.
+        self.process_manager = (
+            process_manager if process_manager is not None else APP_PROCESS_MANAGER
+        )
         # Playwright init-once state (stability §2): the lock serializes
         # concurrent first-wave starts (asyncio.Lock binds to its loop
         # lazily, so constructing it here on the GUI thread is safe on
@@ -5308,6 +5317,11 @@ class BrowserManager:
             self.active_contexts.remove(context)
         except ValueError:
             pass
+        # Orbita W1: the process registry mirrors active_contexts —
+        # a context off the live list is off the registry too, so the
+        # pool's live count can never count a dead window. Every
+        # per-profile cleanup site calls remove_context.
+        self.process_manager.unregister(context)
 
     async def initialize(self):
         """Initialize Playwright only (no browser launch with persistent contexts).
@@ -5991,6 +6005,15 @@ class BrowserManager:
                 # Store the temp directory path for cleanup
                 context._temp_profile_dir = user_data_dir
                 self.active_contexts.append(context)
+                # Orbita W1: register the new browser with the ONE
+                # process manager (profile dir + engine — the profile
+                # dir is what the manager's PID scan matches on, so
+                # an unrelated browser is never counted). The slot
+                # number is attached by the worker's
+                # _create_context_for_slot when the launch returns.
+                self.process_manager.register(
+                    context, profile_dir=str(user_data_dir), engine=engine_lower
+                )
                 context._humanex_engine = engine_lower
                 # Log the launched browser's real version so the user can
                 # verify from the log which browser actually launched
@@ -6316,6 +6339,10 @@ class BrowserManager:
                 except Exception as close_error:
                     self.log_manager.log(f'⚠ Context close failed: {close_error}', 'WARNING')
             self.active_contexts.clear()
+            # Orbita W1: the registry mirrors active_contexts — every
+            # context just closed comes off it, so the next run starts
+            # from a zero live count.
+            self.process_manager.clear()
 
             # Close single context if exists (backward compatibility)
             if self.context:
@@ -6444,6 +6471,10 @@ class BrowserManager:
                     pass
             
             self.active_contexts.clear()
+            # Orbita W1: same registry clear as close() — a stopped
+            # driver must never be reused, and a closed browser must
+            # never be counted again.
+            self.process_manager.clear()
             
             # Close single context if exists
             if self.context:
@@ -6704,12 +6735,12 @@ class AutomationWorker(QObject):
         # the process-wide singleton. AppGUI passes its own reference.
         self.lifecycle = lifecycle if lifecycle is not None else APP_LIFECYCLE
         self.browser_manager = BrowserManager(log_manager, self.lifecycle)
-        # Per-slot in-flight launch guard (stability §2): slot numbers
-        # with a context launch currently in progress. A retry racing
-        # the original launch for the same slot is refused instead of
-        # opening a second window for that slot (see
-        # _create_context_for_slot).
-        self._launch_in_flight: set = set()
+        # Orbita W1: the worker uses the SAME process manager instance
+        # as its BrowserManager — one registry for the whole run, never
+        # a second manager. The per-slot in-flight launch guard moved
+        # into it (acquire_launch/release_launch); _create_context_for_slot
+        # is the only launch path and consults the manager.
+        self.process_manager = self.browser_manager.process_manager
         # Pass imported useragents and cookies to browser manager
         self.browser_manager.imported_useragents = config.get('imported_useragents', [])
         self.browser_manager.imported_cookies = config.get('imported_cookies', [])
@@ -7552,27 +7583,43 @@ class AutomationWorker(QObject):
     async def _create_context_for_slot(self, slot_num, **kwargs):
         """Launch one browser context for a slot, guarded against duplicates.
 
-        Stability §2: a slot must never have two context launches in
-        flight at once — a retry racing the original launch used to
-        open two windows for one slot. The guard is per-slot, so
-        concurrent slots still launch in parallel, and a sequential
-        retry after a failed launch is unaffected (the guard is
-        released in the finally). Returns None on a duplicate launch
+        Orbita W1: the duplicate-launch guard lives in the ONE
+        BrowserProcessManager now (acquire_launch/release_launch) —
+        a slot must never have two context launches in flight at
+        once: a retry racing the original launch used to open two
+        windows for one slot. The guard is per-slot, so concurrent
+        slots still launch in parallel, and a sequential retry after
+        a failed launch is unaffected (the guard is released in the
+        finally). The manager also refuses the launch outright while
+        no run is active (lifecycle gate — create_context re-checks
+        the same gate before opening any window), so no browser can
+        launch during app init. Returns None on a duplicate launch
         request, exactly like a failed launch, so callers handle it
         with their existing ``if not context`` path.
         """
-        if slot_num in self._launch_in_flight:
+        if not self.process_manager.launch_allowed():
+            self.emit_log(
+                f'[Browser {slot_num}] Refusing to launch: no automation run is active',
+                'WARNING',
+            )
+            return None
+        if not self.process_manager.acquire_launch(slot_num):
             self.emit_log(
                 f'[Browser {slot_num}] Launch already in progress — '
                 'ignoring duplicate launch request',
                 'WARNING',
             )
             return None
-        self._launch_in_flight.add(slot_num)
         try:
-            return await self.browser_manager.create_context(**kwargs)
+            context = await self.browser_manager.create_context(**kwargs)
+            if context is not None:
+                # Orbita W1: attach the slot number to the manager's
+                # record for this browser (registered by create_context
+                # with the profile dir + engine).
+                self.process_manager.set_slot(context, slot_num)
+            return context
         finally:
-            self._launch_in_flight.discard(slot_num)
+            self.process_manager.release_launch(slot_num)
 
     async def _run_slot_pool(self, make_slot, num_concurrent: int) -> None:
         """Run exactly N browser slots, respawning failed ones.
@@ -7608,6 +7655,10 @@ class AutomationWorker(QObject):
             requested = max(1, int(num_concurrent))
         except (TypeError, ValueError):
             requested = 1
+        # Orbita W1: record the run's exact browser-count target with
+        # the ONE process manager — the first-wave audit below compares
+        # its live_count() against this, never a second count.
+        self.process_manager.set_requested(requested)
         tasks: dict = {}
         replacements: dict = {}
         # D1 (spec §6): spawn time per slot, for the rapid-failure
@@ -7652,10 +7703,10 @@ class AutomationWorker(QObject):
                 break
             # Sweep L2: break as soon as the first wave is fully open
             # instead of always waiting the full 5 s.
-            if len(self.browser_manager.active_contexts) >= requested:
+            if self.process_manager.live_count() >= requested:
                 break
             await asyncio.sleep(0.5)
-        opened = len(self.browser_manager.active_contexts)
+        opened = self.process_manager.live_count()
         if opened != requested and self.running:
             # Round 20 (S6): staggered launches with slow proxy
             # geolocation (up to ~10 s per slot) can legitimately still
@@ -7665,10 +7716,10 @@ class AutomationWorker(QObject):
                 if not self.running:
                     break
                 # Sweep L2: same early break on the re-check.
-                if len(self.browser_manager.active_contexts) >= requested:
+                if self.process_manager.live_count() >= requested:
                     break
                 await asyncio.sleep(0.5)
-            opened = len(self.browser_manager.active_contexts)
+            opened = self.process_manager.live_count()
         if opened == requested:
             self.emit_log(f'📊 Browsers open: {opened}/{requested} (requested {requested})')
         else:
@@ -7690,7 +7741,7 @@ class AutomationWorker(QObject):
             if time.monotonic() - last_audit >= 30:
                 last_audit = time.monotonic()
                 self.emit_log(
-                    f'📊 Browsers open: {len(self.browser_manager.active_contexts)}/{requested}'
+                    f'📊 Browsers open: {self.process_manager.live_count()}/{requested}'
                 )
                 self._emit_slot_status(requested)
             for task in done:
@@ -8586,22 +8637,27 @@ class AutomationWorker(QObject):
                     break
         except Exception as exc:
             self.emit_log(f'Stop cancellation error: {exc}', 'WARNING')
-        try:
-            await self.browser_manager.force_close_all()
-        except Exception:
-            pass
-        # Round 23: sweep up any bot-profile browsers the worker no
-        # longer tracks (orphans from a previous run or a terminated
-        # thread) — Stop must leave NO bot Chrome behind.
-        # Bot-profile processes only; the user's own Chrome is never
-        # matched. Waits until they are actually gone (max 3 s).
-        try:
-            orphaned = BrowserManager.close_orphaned_browsers()
-            if orphaned:
-                self.emit_log(f'✓ Closed {orphaned} leftover browser process(es)', 'WARNING')
-                await BrowserManager.wait_for_orphans_gone()
-        except Exception:
-            pass
+        # Orbita W1: STOP closes ALL owned browsers through the ONE
+        # process manager — force-close every tracked context, then
+        # sweep any bot-profile browser the registry no longer tracks
+        # (orphans from a previous run or a terminated thread), and
+        # wait until the killed orphans are actually gone. Bot-profile
+        # processes only; the user's own Chrome is never matched.
+        # Stop must leave NO bot Chrome behind.
+        stop_result = await self.process_manager.close_all(
+            self.browser_manager.force_close_all,
+            sweep_fn=BrowserManager.close_orphaned_browsers,
+            wait_fn=BrowserManager.wait_for_orphans_gone,
+        )
+        if stop_result["orphaned_killed"]:
+            self.emit_log(f'✓ Closed {stop_result["orphaned_killed"]} leftover browser process(es)', 'WARNING')
+        if stop_result["orphans_remaining"]:
+            self.emit_log(
+                f'⚠ {stop_result["orphans_remaining"]} leftover browser process(es) still exiting',
+                'WARNING',
+            )
+        if stop_result["error"]:
+            self.emit_log(f'⚠ Stop close reported: {stop_result["error"]}', 'WARNING')
 
     def stop(self):
         """Stop the automation immediately and forcefully."""

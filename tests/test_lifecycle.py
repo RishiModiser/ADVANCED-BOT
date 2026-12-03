@@ -413,11 +413,37 @@ def make_worker_class():
                 return None
             return object()  # sentinel context
 
+    class FakeProcessManagerForSlot:
+        """Mirror of the real BrowserProcessManager's launch API."""
+
+        def __init__(self):
+            self.in_flight = set()
+            self.slots = {}
+
+        def launch_allowed(self):
+            return True
+
+        def acquire_launch(self, slot_num):
+            if slot_num in self.in_flight:
+                return False
+            self.in_flight.add(slot_num)
+            return True
+
+        def release_launch(self, slot_num):
+            self.in_flight.discard(slot_num)
+
+        def set_slot(self, context, slot_num):
+            self.slots[id(context)] = slot_num
+            return True
+
     class FakeWorker:
         _create_context_for_slot = namespace["_create_context_for_slot"]
 
         def __init__(self):
-            self._launch_in_flight = set()
+            # Orbita W1: the per-slot launch guard lives in the ONE
+            # BrowserProcessManager; the worker only holds the
+            # reference (see FakeProcessManagerForSlot above).
+            self.process_manager = FakeProcessManagerForSlot()
             self.browser_manager = FakeBrowserManagerForSlot()
             self.logs = []
 
@@ -441,7 +467,7 @@ async def test_slot_launch_guard():
     check("concurrent duplicate launch for one slot: exactly 1 context", len(launched) == 1)
     check("concurrent duplicate launch: 1 real create_context call", worker.browser_manager.calls == 1)
     check("duplicate launch logged a warning", any("already in progress" in m for _lvl, m in worker.logs))
-    check("launch guard empty after launches settle", worker._launch_in_flight == set())
+    check("launch guard empty after launches settle", worker.process_manager.in_flight == set())
 
     # Different slots, concurrent: both launch in parallel.
     worker2 = Worker()
@@ -457,7 +483,7 @@ async def test_slot_launch_guard():
     worker3.browser_manager.fail_next = True
     check("failed launch returns None", await worker3._create_context_for_slot(1, platform="windows") is None)
     check("sequential retry after failure succeeds", await worker3._create_context_for_slot(1, platform="windows") is not None)
-    check("guard empty after failed + retried launch", worker3._launch_in_flight == set())
+    check("guard empty after failed + retried launch", worker3.process_manager.in_flight == set())
 
 
 def test_wiring_present():
