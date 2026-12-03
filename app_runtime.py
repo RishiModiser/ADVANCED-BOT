@@ -328,20 +328,6 @@ def run_command_streaming(
     return subprocess.CompletedProcess(command, proc.returncode, "".join(chunks), "")
 
 
-def install_missing_browsers(
-    browsers: Iterable[str] = SUPPORTED_BROWSERS,
-) -> subprocess.CompletedProcess[str]:
-    """Install missing browsers through the bundled or source Playwright CLI."""
-    configure_browser_environment()
-    return subprocess.run(
-        _browser_install_command(browsers),
-        capture_output=True,
-        text=True,
-        check=False,
-        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
-    )
-
-
 def install_missing_browsers_streaming(
     browsers: Iterable[str], on_output: Callable[[str], None]
 ) -> subprocess.CompletedProcess[str]:
