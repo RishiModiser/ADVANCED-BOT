@@ -749,6 +749,266 @@ class LogManager:
 # FINGERPRINT MANAGER
 # ============================================================================
 
+# ============================================================================
+# PER-PROFILE FINGERPRINT CONFIGURATION (Phase 2, W4 — Orbita upgrade)
+# ============================================================================
+# HONESTY NOTE — read before touching this section. The bot launches
+# UNMODIFIED Playwright-managed Chromium / Orbita binaries (see
+# BrowserManager.create_context): there is NO custom Chromium engine
+# here, and none is claimed anywhere in this codebase. Every fingerprint
+# property below is classified by HOW it is actually applied, and the
+# classification is code (FINGERPRINT_CLASSIFICATION), not a comment:
+#
+#   'native'        — changed inside Chromium itself (custom engine /
+#                     patched build). NOTHING in this bot is native:
+#                     no property below carries this mechanism.
+#   'launch_config' — applied through Playwright context/launch options
+#                     or a Chromium command-line flag. Chromium itself
+#                     enforces these (its own timezone/locale/UA
+#                     emulation via CDP, its own WebRTC IP-handling
+#                     policy); no JavaScript is involved.
+#   'js_emulation'  — applied by an init script that overrides what
+#                     JavaScript can read (navigator.*, canvas/WebGL
+#                     prototypes). Labelled as such wherever it is used:
+#                     it changes what a page's JS sees, NOT the browser
+#                     engine, and a sufficiently deep probe can tell the
+#                     difference. Never present it as engine-level
+#                     protection.
+#   'unsupported'   — cannot be changed honestly with the mechanisms
+#                     above (e.g. presenting a different REAL GPU). Such
+#                     values are refused/dropped, never faked.
+#
+# These features exist to keep a profile self-consistent (the UA, the
+# timezone, the locale and the screen size agree with each other and
+# with the proxy location). They must NOT be used to bypass
+# authentication, CAPTCHAs, anti-abuse controls or access restrictions.
+FINGERPRINT_MECHANISM_NATIVE = 'native'
+FINGERPRINT_MECHANISM_LAUNCH_CONFIG = 'launch_config'
+FINGERPRINT_MECHANISM_JS_EMULATION = 'js_emulation'
+FINGERPRINT_MECHANISM_UNSUPPORTED = 'unsupported'
+
+# The per-profile fingerprint fields (COORDINATION.md agreed interface).
+# W2 profile records carry these under profile['fingerprint']; until
+# profiles land, AppGUI persists the same dict under bot_settings.json
+# key 'fingerprint' and AutomationWorker passes it through as the
+# run-wide fingerprint config.
+FINGERPRINT_FIELDS = (
+    'user_agent', 'resolution', 'timezone', 'locale', 'language',
+    'webrtc', 'webgl', 'canvas', 'hardware_concurrency',
+    'device_memory', 'platform',
+)
+
+# field -> how it is really applied. 'applied_via' names the mechanism;
+# 'note' states the limit honestly. Keep this in sync with
+# FingerprintManager.generate_fingerprint, fingerprint_launch_options
+# and _fingerprint_guard_js — the mocked tests assert the table.
+FINGERPRINT_CLASSIFICATION: Dict[str, Dict[str, str]] = {
+    'user_agent': {
+        'mechanism': FINGERPRINT_MECHANISM_LAUNCH_CONFIG,
+        'applied_via': "Playwright launch_persistent_context user_agent option",
+        'note': "Sets the HTTP User-Agent header and navigator.userAgent from the browser itself. The HTTP Sec-CH-UA client-hint headers still come from the launched binary — only the JS-visible brands are overridden (see create_context).",
+    },
+    'resolution': {
+        'mechanism': FINGERPRINT_MECHANISM_LAUNCH_CONFIG,
+        'applied_via': "Playwright viewport + screen context options (and --window-size when a grid cell sizes the window)",
+        'note': "The launched window is sized to the viewport, so window.screen agrees with it. A grid window_bounds value wins over this field for that launch.",
+    },
+    'timezone': {
+        'mechanism': FINGERPRINT_MECHANISM_LAUNCH_CONFIG,
+        'applied_via': "Playwright timezone_id context option (Chromium's own timezone emulation via CDP)",
+        'note': "No JavaScript involved. When a profile does not override it, the proxy-matched timezone is used; without a proxy the system timezone applies (never a random one).",
+    },
+    'locale': {
+        'mechanism': FINGERPRINT_MECHANISM_LAUNCH_CONFIG,
+        'applied_via': "Playwright locale context option",
+        'note': "Sets Accept-Language and the browser locale. navigator.languages is additionally pinned by init script for determinism (see 'language').",
+    },
+    'language': {
+        'mechanism': FINGERPRINT_MECHANISM_JS_EMULATION,
+        'applied_via': "navigator.languages override via init script (first entry only)",
+        'note': "JavaScript-level only: the context locale above stays the real mechanism. Use it to put a different first language ahead of the locale, not to fake a locale.",
+    },
+    'webrtc': {
+        'mechanism': FINGERPRINT_MECHANISM_LAUNCH_CONFIG,
+        'applied_via': "Chromium flag --force-webrtc-ip-handling-policy=disable_non_proxied_udp, plus a JS relay-only ICE guard as defence-in-depth",
+        'note': "Launch config is the real mechanism; the JS guard (WEBRTC_GUARD_JS) additionally drops host/srflx ICE candidates because the flag alone cannot stop leaks through an HTTP proxy that does not relay UDP/STUN. Neither changes the real IP — traffic is forced through the proxy, not hidden from it.",
+    },
+    'webgl': {
+        'mechanism': FINGERPRINT_MECHANISM_JS_EMULATION,
+        'applied_via': "getParameter vendor/renderer override + readPixels noise via init script ('noise'); Chromium flags --disable-webgl/--disable-webgl2 ('off')",
+        'note': "JavaScript-level emulation in 'noise' mode: what JS reads is masked, the real GPU is unchanged underneath. Presenting a different REAL GPU is UNSUPPORTED without a modified Chromium build and is never attempted. 'real' exposes the genuine GPU unmasked; 'off' disables WebGL at launch.",
+    },
+    'canvas': {
+        'mechanism': FINGERPRINT_MECHANISM_JS_EMULATION,
+        'applied_via': "toDataURL/toBlob/getImageData noise via init script",
+        'note': "JavaScript-level only: deterministic per-session noise, stable within a run. No Chromium launch option for canvas exists. 'real' leaves the genuine canvas untouched.",
+    },
+    'hardware_concurrency': {
+        'mechanism': FINGERPRINT_MECHANISM_JS_EMULATION,
+        'applied_via': "navigator.hardwareConcurrency defineProperty via init script",
+        'note': "JavaScript-level only: the real CPU count is unchanged and no Chromium launch option exists for it.",
+    },
+    'device_memory': {
+        'mechanism': FINGERPRINT_MECHANISM_JS_EMULATION,
+        'applied_via': "navigator.deviceMemory defineProperty via init script",
+        'note': "JavaScript-level only: the real memory size is unchanged and no Chromium launch option exists for it.",
+    },
+    'platform': {
+        'mechanism': FINGERPRINT_MECHANISM_JS_EMULATION,
+        'applied_via': "navigator.platform + navigator.userAgentData.platform overrides via init script",
+        'note': "JavaScript-level only. When not overridden it is derived from the UA actually used, so platform and UA can never disagree by construction.",
+    },
+}
+
+# navigator.platform value -> (navigator.platform, userAgentData.platform).
+# Used when a profile overrides 'platform' with a literal value.
+_FINGERPRINT_PLATFORM_PAIRS: Dict[str, Tuple[str, str]] = {
+    'Win32': ('Win32', 'Windows'),
+    'MacIntel': ('MacIntel', 'macOS'),
+    'Linux x86_64': ('Linux x86_64', 'Linux'),
+    'Linux armv8l': ('Linux armv8l', 'Android'),
+    'iPhone': ('iPhone', 'iOS'),
+}
+
+# Device-profile key -> navigator.platform, for hand-written configs
+# that name a device instead of a literal platform string.
+_FINGERPRINT_PLATFORM_DEVICE_KEYS: Dict[str, str] = {
+    'desktop': 'Win32',
+    'android': 'Linux armv8l',
+    'tablet': 'MacIntel',
+}
+
+
+def normalize_profile_fingerprint(raw: Any) -> Tuple[Dict[str, Any], List[Tuple[str, str]]]:
+    """Validate + normalise a per-profile fingerprint dict.
+
+    Pure function (no I/O, no logging): returns (cleaned, dropped)
+    where cleaned holds only known fields with valid values and
+    dropped is [(field, reason)] for everything refused. An invalid
+    value is DROPPED (the proxy-matched/device default applies
+    instead) — never silently corrected into a different value, and
+    never passed through to the browser unvalidated. Callers log the
+    dropped entries so the user sees what was ignored and why.
+    """
+    cleaned: Dict[str, Any] = {}
+    dropped: List[Tuple[str, str]] = []
+    if raw is None:
+        return cleaned, dropped
+    if not isinstance(raw, dict):
+        return cleaned, [('fingerprint', 'not a JSON object — whole fingerprint config ignored')]
+    for field, value in raw.items():
+        if field not in FINGERPRINT_FIELDS:
+            dropped.append((str(field), 'unknown fingerprint field'))
+            continue
+        if field == 'user_agent':
+            if isinstance(value, str) and value.strip() and len(value.strip()) <= 1000:
+                cleaned[field] = value.strip()
+            else:
+                dropped.append((field, 'must be a non-empty user-agent string'))
+        elif field == 'resolution':
+            _res = None
+            if isinstance(value, str):
+                _m = re.match(r'^\s*(\d+)\s*x\s*(\d+)\s*$', value)
+                if _m:
+                    _res = {'width': int(_m.group(1)), 'height': int(_m.group(2))}
+            elif isinstance(value, dict):
+                try:
+                    _res = {'width': int(value.get('width')), 'height': int(value.get('height'))}
+                except (TypeError, ValueError):
+                    _res = None
+            if _res is not None and 320 <= _res['width'] <= 7680 and 240 <= _res['height'] <= 4320:
+                cleaned[field] = _res
+            else:
+                dropped.append((field, "must be 'WIDTHxHEIGHT' (e.g. '1920x1080', 320-7680 x 240-4320)"))
+        elif field == 'timezone':
+            if isinstance(value, str) and value.strip():
+                try:
+                    from zoneinfo import ZoneInfo
+                    ZoneInfo(value.strip())
+                    cleaned[field] = value.strip()
+                except Exception:
+                    dropped.append((field, f"unknown IANA timezone '{value.strip()}'"))
+            else:
+                dropped.append((field, 'must be an IANA timezone name (e.g. America/New_York)'))
+        elif field == 'locale':
+            if isinstance(value, str) and value.strip():
+                _loc = value.strip().replace('_', '-')
+                _parts = _loc.split('-')
+                if len(_parts) in (1, 2) and re.match(r'^[a-z]{2,3}$', _parts[0]):
+                    if len(_parts) == 2 and not re.match(r'^[A-Za-z]{2}$', _parts[1]):
+                        dropped.append((field, "must be a BCP 47 tag (e.g. 'en-US', 'de-DE')"))
+                    else:
+                        cleaned[field] = _parts[0] + ('-' + _parts[1].upper() if len(_parts) == 2 else '')
+                else:
+                    dropped.append((field, "must be a BCP 47 tag (e.g. 'en-US', 'de-DE')"))
+            else:
+                dropped.append((field, "must be a BCP 47 tag (e.g. 'en-US', 'de-DE')"))
+        elif field == 'language':
+            if isinstance(value, str) and re.match(r'^[a-z]{2,3}$', value.strip().lower()):
+                cleaned[field] = value.strip().lower()
+            else:
+                dropped.append((field, "must be a 2-3 letter language code (e.g. 'en', 'fr')"))
+        elif field == 'webrtc':
+            if isinstance(value, str) and value.strip().lower() in ('default', 'relay_only', 'disabled'):
+                cleaned[field] = 'relay_only' if value.strip().lower() == 'disabled' else value.strip().lower()
+            else:
+                dropped.append((field, "must be 'default' or 'relay_only'"))
+        elif field == 'webgl':
+            if isinstance(value, str) and value.strip().lower() in ('noise', 'real', 'off'):
+                cleaned[field] = value.strip().lower()
+            else:
+                dropped.append((field, "must be 'noise', 'real' or 'off'"))
+        elif field == 'canvas':
+            if isinstance(value, str) and value.strip().lower() in ('noise', 'real'):
+                cleaned[field] = value.strip().lower()
+            else:
+                dropped.append((field, "must be 'noise' or 'real'"))
+        elif field in ('hardware_concurrency', 'device_memory'):
+            try:
+                _n = int(value) if not isinstance(value, bool) else None
+            except (TypeError, ValueError):
+                _n = None
+            _max = 64 if field == 'hardware_concurrency' else 32
+            if _n is not None and 1 <= _n <= _max:
+                cleaned[field] = _n
+            else:
+                dropped.append((field, f'must be an integer 1-{_max}'))
+        elif field == 'platform':
+            if isinstance(value, str) and value.strip() in _FINGERPRINT_PLATFORM_PAIRS:
+                cleaned[field] = value.strip()
+            elif isinstance(value, str) and value.strip().lower() in _FINGERPRINT_PLATFORM_DEVICE_KEYS:
+                cleaned[field] = _FINGERPRINT_PLATFORM_DEVICE_KEYS[value.strip().lower()]
+            else:
+                dropped.append((field, "must be a navigator.platform value ('Win32', 'MacIntel', 'Linux x86_64', 'Linux armv8l', 'iPhone') or a device key ('desktop', 'android', 'tablet')"))
+    return cleaned, dropped
+
+
+def fingerprint_launch_options(fingerprint: Dict[str, Any]) -> Dict[str, Any]:
+    """Launch-level options derived from a resolved fingerprint dict.
+
+    Pure function (no I/O): returns {'chromium_args': [...],
+    'firefox_user_prefs': {...}, 'viewport': {'width','height'}|None}.
+    Only the launch_config parts of the fingerprint live here — the
+    js_emulation parts are applied by _fingerprint_guard_js and the
+    init script in create_context, never by these options.
+    """
+    chromium_args: List[str] = []
+    firefox_user_prefs: Dict[str, Any] = {}
+    if (fingerprint or {}).get('webrtc_mode') == 'relay_only':
+        chromium_args.append('--force-webrtc-ip-handling-policy=disable_non_proxied_udp')
+    if (fingerprint or {}).get('webgl_mode') == 'off':
+        chromium_args.extend(['--disable-webgl', '--disable-webgl2'])
+        firefox_user_prefs['webgl.disabled'] = True
+    viewport = (fingerprint or {}).get('resolution')
+    if not (isinstance(viewport, dict) and viewport.get('width') and viewport.get('height')):
+        viewport = None
+    return {
+        'chromium_args': chromium_args,
+        'firefox_user_prefs': firefox_user_prefs,
+        'viewport': viewport,
+    }
+
+
 class FingerprintManager:
     """Manages browser fingerprinting and user agent rotation."""
     
@@ -758,14 +1018,37 @@ class FingerprintManager:
         self.viewport = None
         self.timezone = None
         self.locale = None
+        self.language = None
+        self.resolution = None
         self.hardware_concurrency = None
         self.device_memory = None
         self.canvas_seed = None
         self.webgl_vendor = None
         self.webgl_renderer = None
+        self.canvas_mode = 'noise'
+        self.webgl_mode = 'noise'
+        self.webrtc_mode = 'default'
+        self.platform_override = None
     
     def generate_fingerprint(self, proxy_location: Optional[Dict[str, str]] = None,
-                             user_agent: Optional[str] = None) -> Dict[str, Any]:
+                             user_agent: Optional[str] = None,
+                             profile_fingerprint: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+        """Generate a realistic browser fingerprint.
+
+        Per-profile overrides (W4): profile_fingerprint is a dict of the
+        FINGERPRINT_FIELDS (validated by normalize_profile_fingerprint —
+        invalid values were dropped before this call). A profile value
+        WINS over the proxy-matched default for that field only; every
+        other field keeps the existing proxy-matched/device behaviour,
+        so a profile that sets nothing behaves exactly as before. The
+        returned dict records which fields came from the profile
+        ('applied_overrides') and which were dropped as invalid
+        ('dropped_overrides', as 'field: reason' strings) so the caller
+        can log them honestly. The UA itself is NOT picked here —
+        create_context resolves the UA (profile override > imported
+        pool > device pool) and passes the final UA in, exactly as
+        before.
+        """
         """Generate a realistic browser fingerprint.
         
         If proxy_location is provided, generates fingerprint matching proxy's country.
@@ -858,15 +1141,79 @@ class FingerprintManager:
         # profile's run, different across runs.
         self.canvas_seed = random.randint(0, 2**31 - 1)
 
+        # W4 per-profile overrides: each profile value wins over the
+        # proxy-matched/device default computed above, for that field
+        # only. 'user_agent' is NOT applied here — create_context
+        # already resolved the final UA and passed it in as
+        # user_agent (profile override > imported pool > device pool).
+        # The modes default to the pre-W4 behaviour (canvas noise on,
+        # WebGL mask on, WebRTC default) when the profile sets nothing.
+        _profile_fp, _fp_dropped = normalize_profile_fingerprint(profile_fingerprint)
+        _applied_overrides: List[str] = []
+        self.language = None
+        self.resolution = None
+        self.canvas_mode = 'noise'
+        self.webgl_mode = 'noise'
+        self.webrtc_mode = 'default'
+        self.platform_override = None
+        if 'timezone' in _profile_fp:
+            self.timezone = _profile_fp['timezone']
+            _applied_overrides.append('timezone')
+        if 'locale' in _profile_fp:
+            self.locale = _profile_fp['locale']
+            _applied_overrides.append('locale')
+        if 'language' in _profile_fp:
+            self.language = _profile_fp['language']
+            _applied_overrides.append('language')
+        if 'resolution' in _profile_fp:
+            self.resolution = _profile_fp['resolution']
+            _applied_overrides.append('resolution')
+        if 'hardware_concurrency' in _profile_fp:
+            self.hardware_concurrency = _profile_fp['hardware_concurrency']
+            _applied_overrides.append('hardware_concurrency')
+        if 'device_memory' in _profile_fp:
+            self.device_memory = _profile_fp['device_memory']
+            _applied_overrides.append('device_memory')
+        if 'canvas' in _profile_fp:
+            self.canvas_mode = _profile_fp['canvas']
+            _applied_overrides.append('canvas')
+        if 'webgl' in _profile_fp:
+            self.webgl_mode = _profile_fp['webgl']
+            _applied_overrides.append('webgl')
+            if self.webgl_mode in ('real', 'off'):
+                # 'real': the genuine GPU is exposed, so no vendor /
+                # renderer mask is emitted. 'off': WebGL is disabled
+                # at launch, so there is nothing to mask either.
+                self.webgl_vendor = ''
+                self.webgl_renderer = ''
+        if 'webrtc' in _profile_fp:
+            self.webrtc_mode = _profile_fp['webrtc']
+            _applied_overrides.append('webrtc')
+        if 'platform' in _profile_fp:
+            self.platform_override = _profile_fp['platform']
+            _applied_overrides.append('platform')
+        if 'user_agent' in _profile_fp:
+            # Recorded, not applied: the UA in this dict is the one
+            # create_context resolved (see the note above).
+            _applied_overrides.append('user_agent')
+
         return {
             'user_agent': self.user_agent,
             'timezone': self.timezone,
             'locale': self.locale,
+            'language': self.language,
+            'resolution': self.resolution,
             'hardware_concurrency': self.hardware_concurrency,
             'device_memory': self.device_memory,
             'canvas_seed': self.canvas_seed,
             'webgl_vendor': self.webgl_vendor,
-            'webgl_renderer': self.webgl_renderer
+            'webgl_renderer': self.webgl_renderer,
+            'canvas_mode': self.canvas_mode,
+            'webgl_mode': self.webgl_mode,
+            'webrtc_mode': self.webrtc_mode,
+            'platform_override': self.platform_override,
+            'applied_overrides': _applied_overrides,
+            'dropped_overrides': [f'{_f}: {_r}' for _f, _r in _fp_dropped],
         }
     
     @staticmethod
@@ -4908,8 +5255,28 @@ def _fingerprint_guard_js(fingerprint: Dict[str, Any]) -> str:
     _renderer = json.dumps(fingerprint.get('webgl_renderer') or '')
     _device_memory = int(fingerprint.get('device_memory') or 8)
     _locale = fingerprint.get('locale') or 'en-US'
-    _languages = json.dumps([_locale] if _locale == 'en' else [_locale, 'en'])
-    return f"""
+    # W4: 'language' (profile override) goes first in navigator.languages,
+    # ahead of the context locale; without it the pre-W4 behaviour is
+    # kept exactly ([locale, 'en'], or ['en'] when the locale is 'en').
+    # This is JavaScript-level emulation (see FINGERPRINT_CLASSIFICATION).
+    _language = fingerprint.get('language')
+    _lang_list = []
+    if _language:
+        _lang_list.append(_language)
+    if _locale and _locale not in _lang_list:
+        _lang_list.append(_locale)
+    if 'en' not in _lang_list:
+        _lang_list.append('en')
+    _languages = json.dumps(_lang_list)
+    # W4 modes (from FingerprintManager.generate_fingerprint; default
+    # 'noise' preserves the pre-W4 behaviour): canvas 'real' skips the
+    # F1 canvas-noise blocks; webgl anything but 'noise' skips the F2
+    # mask + F3 readPixels noise (a real GPU needs no mask, a disabled
+    # WebGL has nothing to mask). Audio / client-rects / media-devices
+    # / deviceMemory / plugins / languages noise always applies.
+    _canvas_mode = str(fingerprint.get('canvas_mode') or 'noise')
+    _webgl_mode = str(fingerprint.get('webgl_mode') or 'noise')
+    _header_js = f"""
 (function () {{
     // Deterministic PRNG from the per-session seed (integer hash).
     // Same seed -> same noise within a run; a new profile gets a new
@@ -4924,6 +5291,10 @@ def _fingerprint_guard_js(fingerprint: Dict[str, Any]) -> str:
     }}
     function _fpNoise(n) {{ return Math.floor(_fpRand(n) * 3) - 1; }}  // -1, 0 or 1
     function _clampByte(v) {{ return Math.max(0, Math.min(255, v)); }}
+    """
+    # W4: canvas-noise blocks (F1/F1b/getImageData) as their own
+    # f-string so canvas_mode 'real' can omit them entirely.
+    _canvas_js = f"""
     // F1 - Canvas noise. NOTE: GoLogin's screenshot had Canvas "Off"
     // (real fingerprint); this implements Noise instead, so the canvas
     // fingerprint is stable within a run but differs across runs and
@@ -5012,6 +5383,10 @@ def _fingerprint_guard_js(fingerprint: Dict[str, Any]) -> str:
             }};
         }}
     }} catch (e) {{}}
+    """ if _canvas_mode != 'real' else ''
+    # W4: WebGL mask + noise blocks (F2/F3) as their own f-string so
+    # webgl_mode 'real'/'off' can omit them entirely.
+    _webgl_js = f"""
     // F2 - WebGL metadata mask: vendor/renderer derived from the
     // device the picked UA names (desktop NVIDIA RTX 4070, or the
     // per-device GPU from user_agents.gpu_for_user_agent); when the
@@ -5058,6 +5433,8 @@ def _fingerprint_guard_js(fingerprint: Dict[str, Any]) -> str:
         if (window.WebGLRenderingContext) {{ _wrapReadPixels(WebGLRenderingContext.prototype); }}
         if (window.WebGL2RenderingContext) {{ _wrapReadPixels(WebGL2RenderingContext.prototype); }}
     }} catch (e) {{}}
+    """ if _webgl_mode == 'noise' else ''
+    return _header_js + _canvas_js + _webgl_js + f"""
     // F4 - Audio Context noise: +-1e-7 on a deterministic 2% of
     // samples. Inaudible, but the audio fingerprint differs per run.
     try {{
@@ -5468,14 +5845,26 @@ class BrowserManager:
         proxy_override: Optional[Dict] = None,
         engine: str = 'Chromium',
         window_bounds: Optional[Dict[str, int]] = None,
+        profile_fingerprint: Optional[Dict[str, Any]] = None,
     ) -> Optional[BrowserContext]:
         """Create a new browser persistent context with unique profile.
-        
+
         Uses launch_persistent_context to create real Chrome windows with their own taskbar icons.
         Each context gets a unique profile folder in profiles/profile_XXXX.
-        
+
         CRITICAL: Fetches proxy location FIRST, then generates fingerprint matching proxy country.
         This ensures browser location matches proxy location (USA proxy → USA fingerprint).
+
+        Per-profile fingerprint (W4): profile_fingerprint is a dict of
+        the FINGERPRINT_FIELDS (see FINGERPRINT_CLASSIFICATION for how
+        each field is really applied — launch config vs JavaScript
+        emulation; there is no custom Chromium engine). A profile value
+        wins over the proxy-matched default for that field only. W2
+        profile records will carry this per profile; until then the
+        run-wide config (bot_settings.json 'fingerprint', via
+        AutomationWorker.config) is passed here. This bot launches
+        unmodified Playwright-managed Chromium / Orbita binaries —
+        launch configuration, NOT a custom engine.
 
         Args:
             engine: One of 'Chromium', 'Firefox' or 'Orbita'. Controls
@@ -5679,6 +6068,18 @@ class BrowserManager:
             if launched_major is not None:
                 self.log_manager.log(f'✓ Browser executable reports major version {launched_major}')
 
+            # W4: validate the per-profile fingerprint BEFORE the UA is
+            # picked — the profile UA override (if any) replaces the
+            # pool/imported pick below, and invalid values are dropped
+            # here (never passed to the browser). Dropped fields fall
+            # back to the proxy-matched/device defaults.
+            _profile_fp, _fp_dropped = normalize_profile_fingerprint(profile_fingerprint)
+            for _fp_field, _fp_reason in _fp_dropped:
+                self.log_manager.log(
+                    f'⚠ Fingerprint override dropped ({_fp_field}): {_fp_reason}',
+                    'WARNING',
+                )
+
             self.fingerprint_manager.platform = platform
 
             # Pick this instance's UA from the profile's genuine pool —
@@ -5745,7 +6146,39 @@ class BrowserManager:
                     f'browser (Chrome {expected_chrome_major})',
                     'WARNING',
                 )
-            if consistent_imported_useragents:
+            # W4: a profile user_agent override wins over the imported
+            # pool AND the device pool — the user set it explicitly for
+            # this profile. It is used as-is (Playwright launch config),
+            # with a warning — not a silent drop — when its OS token or
+            # Chrome major disagrees with the profile/launched browser,
+            # so the user can see the mismatch instead of wondering why
+            # their UA never applied. navigator.platform is derived
+            # from the UA actually used below, so the two still agree.
+            if _profile_fp.get('user_agent'):
+                user_agent = _profile_fp['user_agent']
+                self.log_manager.log('✓ Using profile fingerprint user agent (overrides imported pool)')
+                if self.imported_useragents:
+                    self.log_manager.log(
+                        f'⚠ {len(self.imported_useragents)} imported user agent(s) ignored for this profile (profile fingerprint user agent wins)',
+                        'WARNING',
+                    )
+                _override_platform = _platform_from_user_agent(user_agent)
+                if _override_platform is not None and _override_platform[0] != expected_platform:
+                    self.log_manager.log(
+                        f"⚠ Profile user agent OS ({_override_platform[0]}) does not match this {profile.key} profile ({expected_platform}) — override still used as set",
+                        'WARNING',
+                    )
+                _override_major = _chrome_major_from_user_agent(user_agent)
+                if (
+                    _override_major is not None
+                    and expected_chrome_major is not None
+                    and _override_major != expected_chrome_major
+                ):
+                    self.log_manager.log(
+                        f'⚠ Profile user agent Chrome version ({_override_major}) does not match the launched browser (Chrome {expected_chrome_major}) — override still used as set',
+                        'WARNING',
+                    )
+            elif consistent_imported_useragents:
                 user_agent = random.choice(consistent_imported_useragents)
                 self.log_manager.log(f'✓ Using imported user agent')
             else:
@@ -5766,8 +6199,18 @@ class BrowserManager:
             # the shared FingerprintManager stays race-free across
             # concurrent slots (same property as before the move).
             fingerprint = self.fingerprint_manager.generate_fingerprint(
-                proxy_location, user_agent=user_agent
+                proxy_location, user_agent=user_agent,
+                profile_fingerprint=_profile_fp,
             )
+            if fingerprint.get('applied_overrides'):
+                self.log_manager.log(
+                    '✓ Fingerprint overrides applied: '
+                    + ', '.join(fingerprint['applied_overrides'])
+                    + ' (profile values win over proxy-matched defaults)'
+                )
+            if fingerprint.get('dropped_overrides'):
+                for _dropped in fingerprint['dropped_overrides']:
+                    self.log_manager.log(f'⚠ Fingerprint override dropped ({_dropped})', 'WARNING')
 
             # Create temporary profile directory that will be cleaned up automatically
             # Use tempfile.mkdtemp to create a unique temporary directory
@@ -5842,8 +6285,23 @@ class BrowserManager:
             viewport = (
                 {'width': viewport_width, 'height': viewport_height}
                 if viewport_width and viewport_height
-                else profile.context_options()['viewport']
+                # W4: a profile 'resolution' overrides the device
+                # viewport (launch config); grid window_bounds above
+                # still win when present, and the warning below says so.
+                else fingerprint_launch_options(fingerprint)['viewport']
+                or profile.context_options()['viewport']
             )
+            if fingerprint.get('resolution') and viewport_width and viewport_height:
+                self.log_manager.log(
+                    '⚠ Grid window bounds override the profile resolution for this launch (window size wins)',
+                    'WARNING',
+                )
+
+            # W4: launch-level fingerprint options (Chromium flags /
+            # Firefox prefs / resolution viewport) derived from the
+            # resolved fingerprint. The JS-emulation parts are NOT
+            # here — they are applied by the init script below.
+            _fp_launch = fingerprint_launch_options(fingerprint)
 
             # Round 13 (S6): window.screen must report the device size,
             # not the real monitor — a 3440x1440 screen under a 412x915
@@ -5900,9 +6358,17 @@ class BrowserManager:
                         context_options['permissions'] = ['geolocation']
                     # Firefox equivalent of the Chromium WebRTC flag:
                     # only use the proxy for WebRTC (ICE) traffic.
+                    # W4: merge (not overwrite) the fingerprint launch
+                    # prefs — e.g. webgl.disabled when the profile
+                    # disables WebGL.
                     context_options['firefox_user_prefs'] = {
+                        **_fp_launch['firefox_user_prefs'],
                         'media.peerconnection.ice.proxy_only': True,
                     }
+                elif _fp_launch['firefox_user_prefs']:
+                    # W4: no proxy, but the profile still asks for
+                    # launch prefs (webgl 'off').
+                    context_options['firefox_user_prefs'] = dict(_fp_launch['firefox_user_prefs'])
             else:
                 # Chromium (default) – use the resolved executable
                 # (auto-detected Orbita, or the Playwright-managed build
@@ -5925,6 +6391,11 @@ class BrowserManager:
                 ]
                 if not sys.platform.startswith('win'):
                     chromium_args.append('--no-sandbox')
+                # W4: fingerprint launch flags (WebRTC relay-only when
+                # the profile asks for it; --disable-webgl* when the
+                # profile disables WebGL). The proxy-driven WebRTC flag
+                # below is added only if not already present.
+                chromium_args.extend(_fp_launch['chromium_args'])
                 context_options = {
                     'user_agent': user_agent,
                     'viewport': viewport,
@@ -5962,7 +6433,10 @@ class BrowserManager:
                     # Force WebRTC (STUN) through the proxy so the real
                     # IP is never exposed by WebRTC while the proxy IP
                     # is used for the connection (whoer.net leak).
-                    chromium_args.append('--force-webrtc-ip-handling-policy=disable_non_proxied_udp')
+                    # W4: skip when the profile already asked for the
+                    # same flag via fingerprint_launch_options.
+                    if '--force-webrtc-ip-handling-policy=disable_non_proxied_udp' not in chromium_args:
+                        chromium_args.append('--force-webrtc-ip-handling-policy=disable_non_proxied_udp')
                 else:
                     # Force a direct connection: without this, Chromium
                     # inherits the OS system proxy (e.g. a stale
@@ -6056,6 +6530,16 @@ class BrowserManager:
                 _platform_pair = (
                     ('Win32', 'Windows') if profile.key == 'desktop'
                     else ('Linux armv8l', 'Android')
+                )
+            # W4: a profile 'platform' override wins over the UA-derived
+            # pair above (JS-level emulation — see
+            # FINGERPRINT_CLASSIFICATION['platform']). The value was
+            # validated by normalize_profile_fingerprint, so the lookup
+            # always hits.
+            if fingerprint.get('platform_override'):
+                _platform_pair = _FINGERPRINT_PLATFORM_PAIRS[fingerprint['platform_override']]
+                self.log_manager.log(
+                    f"✓ Profile platform override: navigator.platform={_platform_pair[0]} (JS emulation)"
                 )
             _platform_js, _ua_data_platform_js = _platform_pair
             # Round 21 (S2): client-hints brands must agree with the UA
@@ -6154,15 +6638,31 @@ class BrowserManager:
                 _webgl_match.group(1) if _webgl_match
                 else 'generic (GPU override omitted)'
             )
+            # W4: say what was actually applied per mode — 'canvas
+            # noise' / 'WebGL mask' are only true in noise mode. The
+            # canvas/WebGL/hardware/platform values are JavaScript-level
+            # emulation (see FINGERPRINT_CLASSIFICATION); the log must
+            # never claim engine-level protection.
+            _canvas_note = 'canvas noise (JS emulation)' if fingerprint.get('canvas_mode', 'noise') == 'noise' else 'canvas real, no noise'
+            if fingerprint.get('webgl_mode', 'noise') == 'off':
+                _webgl_note = 'WebGL disabled (launch flag)'
+            elif fingerprint.get('webgl_mode') == 'real':
+                _webgl_note = 'WebGL real GPU, no mask'
+            else:
+                _webgl_note = f'WebGL mask ({_webgl_short}, JS emulation)'
             self.log_manager.log(
-                f"✓ Fingerprint protections: canvas noise, WebGL mask ({_webgl_short}), audio noise, "
-                f"client-rects noise, media devices 1/1/1, deviceMemory {fingerprint.get('device_memory')}, "
+                f"✓ Fingerprint protections: {_canvas_note}, {_webgl_note}, audio noise, "
+                f"client-rects noise, media devices 1/1/1, deviceMemory {fingerprint.get('device_memory')} (JS emulation), "
                 f"plugins spoof, languages {fingerprint.get('locale')}"
             )
-            
+
             # Store proxy location for later use (e.g., displaying in browser)
             context._proxy_location = proxy_location
             context._proxy_config = proxy_config  # Store for proxy-retry tracking
+            # W4: keep the resolved fingerprint on the context so the
+            # GUI / task views (W5) can show what was actually applied
+            # to this browser without re-deriving it.
+            context._profile_fingerprint = fingerprint
             
             # Inject imported cookies if available.
             # The shared list (AppGUI.imported_cookies, updated in place
@@ -10281,6 +10781,9 @@ class AutomationWorker(QObject):
                 proxy_override=proxy_override,
                 engine=engine,
                 window_bounds=window_bounds,
+                # W4: per-profile fingerprint config (run-wide until W2
+                # profiles land — then this becomes profile['fingerprint']).
+                profile_fingerprint=self.config.get('fingerprint'),
             )
             if not context:
                 self.emit_log(f'[Browser {profile_num}] Failed to create browser context', 'ERROR')
@@ -11527,6 +12030,9 @@ class AutomationWorker(QObject):
                 proxy_override=proxy_override,
                 engine=engine,
                 window_bounds=window_bounds,
+                # W4: per-profile fingerprint config (run-wide until W2
+                # profiles land — then this becomes profile['fingerprint']).
+                profile_fingerprint=self.config.get('fingerprint'),
             )
             if not context:
                 # create_context stores the real reason on the browser
@@ -12428,6 +12934,10 @@ class AutomationWorker(QObject):
                             proxy_override=retry_proxy,
                             engine=_engines[(concurrent_num - 1) % len(_engines)],
                             window_bounds=window_bounds,
+                            # W4: per-profile fingerprint config (run-wide
+                            # until W2 profiles land — then this becomes
+                            # profile['fingerprint']).
+                            profile_fingerprint=self.config.get('fingerprint'),
                         )
                         
                         if not context:
@@ -15241,8 +15751,112 @@ class AppGUI(QMainWindow):
         platform_layout.addRow('Devices:', device_checks_widget)
         platform_group.setLayout(platform_layout)
         layout.addWidget(platform_group)
-        
-        
+
+        # W4 — Per-profile fingerprint (Orbita upgrade). Same section,
+        # same styling as the device checkboxes above. Blank = default:
+        # timezone/locale fall back to the proxy-matched values, the
+        # rest fall back to the device defaults. Every control writes
+        # through to bot_settings.json immediately (same pattern as the
+        # proxy format selector) and the values are read at Start into
+        # the worker config — no decorative controls.
+        _saved_fp = self._load_fingerprint_config()
+        fingerprint_group = QGroupBox('👤 Fingerprint (per profile)')
+        fingerprint_layout = QFormLayout()
+        fingerprint_layout.setFieldGrowthPolicy(QFormLayout.FieldsStayAtSizeHint)
+        self.fp_timezone_input = QLineEdit()
+        self.fp_timezone_input.setPlaceholderText('Auto (proxy-matched), e.g. America/New_York')
+        self.fp_timezone_input.setText(str(_saved_fp.get('timezone', '')))
+        self.fp_timezone_input.setToolTip('IANA timezone. Blank = matched to the proxy location; without a proxy the system timezone applies. Invalid names are dropped with a warning, never guessed.')
+        fingerprint_layout.addRow('Timezone:', self.fp_timezone_input)
+        self.fp_locale_input = QLineEdit()
+        self.fp_locale_input.setPlaceholderText('Auto (proxy-matched), e.g. de-DE')
+        self.fp_locale_input.setText(str(_saved_fp.get('locale', '')))
+        self.fp_locale_input.setToolTip('BCP 47 locale, e.g. en-US, de-DE. Blank = matched to the proxy country.')
+        fingerprint_layout.addRow('Locale:', self.fp_locale_input)
+        self.fp_language_input = QLineEdit()
+        self.fp_language_input.setPlaceholderText('Auto (from locale), e.g. fr')
+        self.fp_language_input.setText(str(_saved_fp.get('language', '')))
+        self.fp_language_input.setToolTip('First entry of navigator.languages (JavaScript-level emulation only — the locale above stays the real mechanism).')
+        fingerprint_layout.addRow('Language:', self.fp_language_input)
+        self.fp_resolution_input = QLineEdit()
+        self.fp_resolution_input.setPlaceholderText('Auto (device size), e.g. 1920x1080')
+        _saved_res = _saved_fp.get('resolution') or {}
+        self.fp_resolution_input.setText(
+            f"{_saved_res.get('width')}x{_saved_res.get('height')}" if _saved_res.get('width') else ''
+        )
+        self.fp_resolution_input.setToolTip('Viewport / screen size as WIDTHxHEIGHT. Blank = the device profile size. A grid window size wins over this for that launch.')
+        fingerprint_layout.addRow('Resolution:', self.fp_resolution_input)
+        self.fp_user_agent_input = QLineEdit()
+        self.fp_user_agent_input.setPlaceholderText('Auto (genuine pool for the device + browser version)')
+        self.fp_user_agent_input.setText(str(_saved_fp.get('user_agent', '')))
+        self.fp_user_agent_input.setToolTip('Full user-agent string for this profile. Overrides the imported pool and the device pool. A UA whose OS or Chrome version disagrees with the profile/browser is still used, with a warning in the log.')
+        fingerprint_layout.addRow('User agent:', self.fp_user_agent_input)
+        self.fp_hw_concurrency_input = QSpinBox()
+        self.fp_hw_concurrency_input.setRange(0, 64)
+        self.fp_hw_concurrency_input.setValue(int(_saved_fp.get('hardware_concurrency') or 0))
+        self.fp_hw_concurrency_input.setSpecialValueText('Auto')
+        self.fp_hw_concurrency_input.setToolTip('navigator.hardwareConcurrency (JavaScript-level emulation — the real CPU count is unchanged). 0 = device default (4 desktop, 8 mobile/tablet).')
+        fingerprint_layout.addRow('CPU cores:', self.fp_hw_concurrency_input)
+        self.fp_device_memory_input = QSpinBox()
+        self.fp_device_memory_input.setRange(0, 32)
+        self.fp_device_memory_input.setValue(int(_saved_fp.get('device_memory') or 0))
+        self.fp_device_memory_input.setSpecialValueText('Auto')
+        self.fp_device_memory_input.setToolTip('navigator.deviceMemory in GB (JavaScript-level emulation — the real memory size is unchanged). 0 = device default (8 GB).')
+        fingerprint_layout.addRow('Device memory (GB):', self.fp_device_memory_input)
+        self.fp_webrtc_combo = QComboBox()
+        self.fp_webrtc_combo.addItem('Default (flag only when a proxy is used)', 'default')
+        self.fp_webrtc_combo.addItem('Relay only — block direct ICE candidates', 'relay_only')
+        self.fp_webrtc_combo.setCurrentIndex(1 if _saved_fp.get('webrtc') == 'relay_only' else 0)
+        self.fp_webrtc_combo.setToolTip('WebRTC IP handling: the Chromium launch flag forces ICE through the proxy, with a JS guard dropping host/srflx candidates as defence-in-depth. Forces traffic through the proxy; it does not hide the real IP from the proxy.')
+        fingerprint_layout.addRow('WebRTC:', self.fp_webrtc_combo)
+        self.fp_webgl_combo = QComboBox()
+        self.fp_webgl_combo.addItem('Noise — mask GPU + noise (JavaScript emulation)', 'noise')
+        self.fp_webgl_combo.addItem('Real GPU — no mask', 'real')
+        self.fp_webgl_combo.addItem('Off — disable WebGL at launch', 'off')
+        _webgl_idx = {'noise': 0, 'real': 1, 'off': 2}.get(str(_saved_fp.get('webgl', 'noise')), 0)
+        self.fp_webgl_combo.setCurrentIndex(_webgl_idx)
+        self.fp_webgl_combo.setToolTip('WebGL fingerprint. Noise masks what JavaScript reads; the real GPU underneath is unchanged. A different real GPU cannot be presented without a modified Chromium build — this bot has none and never claims one.')
+        fingerprint_layout.addRow('WebGL:', self.fp_webgl_combo)
+        self.fp_canvas_combo = QComboBox()
+        self.fp_canvas_combo.addItem('Noise (JavaScript emulation)', 'noise')
+        self.fp_canvas_combo.addItem('Real — no noise', 'real')
+        self.fp_canvas_combo.setCurrentIndex(1 if _saved_fp.get('canvas') == 'real' else 0)
+        self.fp_canvas_combo.setToolTip('Canvas fingerprint: deterministic per-session noise on toDataURL/toBlob/getImageData (JavaScript-level only — no Chromium launch option for canvas exists).')
+        fingerprint_layout.addRow('Canvas:', self.fp_canvas_combo)
+        self.fp_platform_combo = QComboBox()
+        self.fp_platform_combo.addItem('Auto (from user agent)', '')
+        self.fp_platform_combo.addItem('Win32', 'Win32')
+        self.fp_platform_combo.addItem('MacIntel', 'MacIntel')
+        self.fp_platform_combo.addItem('Linux x86_64', 'Linux x86_64')
+        self.fp_platform_combo.addItem('Linux armv8l', 'Linux armv8l')
+        self.fp_platform_combo.addItem('iPhone', 'iPhone')
+        _plat_idx = self.fp_platform_combo.findData(str(_saved_fp.get('platform', '')))
+        self.fp_platform_combo.setCurrentIndex(_plat_idx if _plat_idx >= 0 else 0)
+        self.fp_platform_combo.setToolTip('navigator.platform override (JavaScript-level emulation). Auto derives it from the user agent actually used, so platform and UA can never disagree.')
+        fingerprint_layout.addRow('Platform:', self.fp_platform_combo)
+        fingerprint_group.setLayout(fingerprint_layout)
+        layout.addWidget(fingerprint_group)
+        _fp_reset_btn = QPushButton('Reset fingerprint to defaults')
+        _fp_reset_btn.setToolTip('Clears every fingerprint override above (back to proxy-matched timezone/locale and device defaults) and saves immediately.')
+        _fp_reset_btn.clicked.connect(self._on_reset_fingerprint_clicked)
+        layout.addWidget(_fp_reset_btn)
+        _fp_honesty = QLabel(
+            'ℹ️ Playwright-managed Chromium / Orbita binaries — launch configuration, not a custom Chromium engine. '
+            'Canvas, WebGL, hardware and platform values are JavaScript-level emulation and are labelled as such in the code. '
+            'Nothing here bypasses logins, CAPTCHAs or anti-abuse controls.'
+        )
+        _fp_honesty.setObjectName('hintLabel')
+        _fp_honesty.setWordWrap(True)
+        layout.addWidget(_fp_honesty)
+        for _fp_widget in (self.fp_timezone_input, self.fp_locale_input, self.fp_language_input,
+                           self.fp_resolution_input, self.fp_user_agent_input):
+            _fp_widget.editingFinished.connect(self._save_fingerprint_config)
+        for _fp_spin in (self.fp_hw_concurrency_input, self.fp_device_memory_input):
+            _fp_spin.valueChanged.connect(lambda _v: self._save_fingerprint_config())
+        for _fp_combo in (self.fp_webrtc_combo, self.fp_webgl_combo, self.fp_canvas_combo, self.fp_platform_combo):
+            _fp_combo.currentIndexChanged.connect(lambda _i: self._save_fingerprint_config())
+
+
         # Human Behavior
         behavior_group = QGroupBox('🧠 Human Behavior')
         behavior_layout = QVBoxLayout()
@@ -15819,6 +16433,90 @@ class AppGUI(QMainWindow):
             return 'auto'
         value = combo.currentData()
         return value if value in ProxyManager.PROXY_FORMATS else 'auto'
+
+    def _load_fingerprint_config(self) -> Dict[str, Any]:
+        """Saved per-profile fingerprint config (bot_settings.json).
+
+        Same bot_settings.json pattern as the other persisted settings.
+        Values are re-validated through normalize_profile_fingerprint,
+        so a hand-edited or stale stored value can never reach the
+        browser unvalidated — invalid entries are dropped, never
+        corrected into something else. Only fingerprint settings are
+        stored here — never proxy credentials.
+        """
+        stored = self._load_bot_setting('fingerprint', {})
+        cleaned, _dropped = normalize_profile_fingerprint(
+            stored if isinstance(stored, dict) else {}
+        )
+        return cleaned
+
+    def _current_fingerprint_config(self) -> Dict[str, Any]:
+        """Read the fingerprint widgets into a validated config dict.
+
+        Only non-default values are kept (blank = proxy-matched /
+        device default), so the stored dict holds real overrides only.
+        Widgets missing (e.g. called before the section is built)
+        yield an empty config rather than crashing the start.
+        """
+        raw: Dict[str, Any] = {}
+        _text = lambda name: (
+            getattr(self, name, None).text().strip()
+            if getattr(self, name, None) is not None else ''
+        )
+        if _text('fp_timezone_input'):
+            raw['timezone'] = _text('fp_timezone_input')
+        if _text('fp_locale_input'):
+            raw['locale'] = _text('fp_locale_input')
+        if _text('fp_language_input'):
+            raw['language'] = _text('fp_language_input')
+        if _text('fp_resolution_input'):
+            raw['resolution'] = _text('fp_resolution_input')
+        if _text('fp_user_agent_input'):
+            raw['user_agent'] = _text('fp_user_agent_input')
+        _hw = getattr(self, 'fp_hw_concurrency_input', None)
+        if _hw is not None and _hw.value() > 0:
+            raw['hardware_concurrency'] = _hw.value()
+        _mem = getattr(self, 'fp_device_memory_input', None)
+        if _mem is not None and _mem.value() > 0:
+            raw['device_memory'] = _mem.value()
+        _combo = lambda name: (
+            getattr(self, name, None).currentData()
+            if getattr(self, name, None) is not None else None
+        )
+        if _combo('fp_webrtc_combo') not in (None, 'default'):
+            raw['webrtc'] = _combo('fp_webrtc_combo')
+        if _combo('fp_webgl_combo') not in (None, 'noise'):
+            raw['webgl'] = _combo('fp_webgl_combo')
+        if _combo('fp_canvas_combo') not in (None, 'noise'):
+            raw['canvas'] = _combo('fp_canvas_combo')
+        if _combo('fp_platform_combo'):
+            raw['platform'] = _combo('fp_platform_combo')
+        cleaned, _dropped = normalize_profile_fingerprint(raw)
+        return cleaned
+
+    def _save_fingerprint_config(self) -> None:
+        """Persist the current fingerprint widgets to bot_settings.json."""
+        self._save_bot_setting('fingerprint', self._current_fingerprint_config())
+
+    def _on_reset_fingerprint_clicked(self) -> None:
+        """Clear every fingerprint override back to the defaults."""
+        for _name in ('fp_timezone_input', 'fp_locale_input', 'fp_language_input',
+                      'fp_resolution_input', 'fp_user_agent_input'):
+            _widget = getattr(self, _name, None)
+            if _widget is not None:
+                _widget.clear()
+        for _name in ('fp_hw_concurrency_input', 'fp_device_memory_input'):
+            _widget = getattr(self, _name, None)
+            if _widget is not None:
+                _widget.setValue(0)
+        for _name, _data in (('fp_webrtc_combo', 'default'), ('fp_webgl_combo', 'noise'),
+                             ('fp_canvas_combo', 'noise'), ('fp_platform_combo', '')):
+            _widget = getattr(self, _name, None)
+            if _widget is not None:
+                _idx = _widget.findData(_data)
+                _widget.setCurrentIndex(_idx if _idx >= 0 else 0)
+        self._save_fingerprint_config()
+        self.log_manager.log('✓ Fingerprint overrides reset to defaults (proxy-matched timezone/locale, device defaults)')
 
     def _on_proxy_format_changed(self, _index: int = 0) -> None:
         """Persist the format choice, then re-count with the new format."""
@@ -16768,6 +17466,11 @@ class AppGUI(QMainWindow):
                 'platforms': self._selected_devices(),
                 'imported_useragents': self.imported_useragents,
                 'imported_cookies': self.imported_cookies,
+                # W4: per-profile fingerprint overrides (validated dict;
+                # empty = proxy-matched/device defaults). The worker
+                # passes this to every create_context call; W2 profiles
+                # will pass profile['fingerprint'] per profile instead.
+                'fingerprint': self._current_fingerprint_config(),
                 'content_ratio': self.content_ratio_input.value(),
                 'visit_type': 'direct',
                 'url_list': [],
