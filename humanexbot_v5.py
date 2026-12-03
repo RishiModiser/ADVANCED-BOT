@@ -5313,10 +5313,11 @@ class BrowserManager:
         window that died inside the first 5 s is still counted.
         Never raises (missing entries are already gone).
         """
-        try:
+        # W7: was try/except ValueError: pass — the membership
+        # guard says the same thing ("already gone is fine")
+        # without swallowing an exception.
+        if context in self.active_contexts:
             self.active_contexts.remove(context)
-        except ValueError:
-            pass
         # Orbita W1: the process registry mirrors active_contexts —
         # a context off the live list is off the registry too, so the
         # pool's live count can never count a dead window. Every
@@ -5449,8 +5450,15 @@ class BrowserManager:
         try:
             await context.add_cookies(cookies)
             return len(cookies), 0
-        except Exception:
-            pass
+        except Exception as batch_error:
+            # W7: the batch failure reason used to vanish silently —
+            # log the exception TYPE only (never cookie values) so a
+            # systematically-rejected batch is diagnosable, then fall
+            # through to the per-cookie retry below.
+            self.log_manager.log(
+                f'Cookie batch inject failed ({type(batch_error).__name__}) — retrying {len(cookies)} cookie(s) one by one',
+                'DEBUG',
+            )
         injected = 0
         failed = 0
         for cookie in cookies:
@@ -6057,7 +6065,12 @@ class BrowserManager:
                         f'{self.proxy_manager.mask_proxy_for_logging(proxy_config)}',
                         'ERROR'
                     )
-                    self.log_manager.log(f'✗ Proxy server: {proxy_config.get("server", "unknown")}', 'ERROR')
+                    # W7: the raw proxy server used to be logged on the
+                    # next line as well — removed. The masked label
+                    # above already identifies the proxy, and the
+                    # codebase policy (Round 26 G7) is to never log
+                    # raw proxy strings (they can embed the full
+                    # endpoint, and raw exceptions can embed it too).
                     self.proxy_manager.mark_proxy_failed(proxy_config)
                     self.log_manager.log('✗ Profile aborted: proxy failed, no direct-connection fallback', 'ERROR')
                 # Re-raise (proxy or not) — the outer handler logs it,
@@ -7746,10 +7759,11 @@ class AutomationWorker(QObject):
                 self._emit_slot_status(requested)
             for task in done:
                 slot_num = tasks.pop(task)
-                try:
+                # W7: was try/except ValueError: pass — the membership
+                # guard says the same thing ("already gone is fine")
+                # without swallowing an exception.
+                if task in self.active_tasks:
                     self.active_tasks.remove(task)
-                except ValueError:
-                    pass
                 try:
                     task_exc = task.exception()
                 except asyncio.CancelledError:
@@ -8644,6 +8658,11 @@ class AutomationWorker(QObject):
         # wait until the killed orphans are actually gone. Bot-profile
         # processes only; the user's own Chrome is never matched.
         # Stop must leave NO bot Chrome behind.
+        # W7 (rebase onto #194): W1's close_all supersedes W7's old
+        # force-close/sweep try/excepts here — close_all never raises,
+        # records every failure in stop_result["error"], and emits its
+        # own WARNINGs; _stop_all logs the recorded error below, so a
+        # failed Stop close is still visible, not silent.
         stop_result = await self.process_manager.close_all(
             self.browser_manager.force_close_all,
             sweep_fn=BrowserManager.close_orphaned_browsers,
@@ -8723,8 +8742,9 @@ class AutomationWorker(QObject):
                 orphaned = BrowserManager.close_orphaned_browsers()
                 if orphaned:
                     self.emit_log(f'✓ Closed {orphaned} leftover browser process(es)', 'WARNING')
-            except Exception:
-                pass
+            except Exception as sweep_error:
+                # W7: a failed orphan sweep on Stop used to vanish.
+                self.emit_log(f'⚠ Stop orphan sweep failed ({type(sweep_error).__name__}): {sweep_error}', 'WARNING')
         
         self.emit_log('✓ Stop signal sent - browsers will close immediately')
     
@@ -10575,14 +10595,16 @@ class AutomationWorker(QObject):
                     context_close_ok = True
                 except (PlaywrightError, PlaywrightTimeoutError) as context_close_error:
                     self.emit_log(f'[Browser {profile_num}] Context close failed (may already be closed): {context_close_error}', 'DEBUG')
-                try:
+                # W7: was try/except ValueError: pass — the membership
+                # guard says the same thing ("already gone is fine")
+                # without swallowing an exception.
+                if context in self.active_browsers:
                     self.active_browsers.remove(context)
-                except ValueError:
-                    pass
-                try:
+                # W7: was try/except ValueError: pass — the membership
+                # guard says the same thing ("already gone is fine")
+                # without swallowing an exception.
+                if context in self.active_contexts:
                     self.active_contexts.remove(context)
-                except ValueError:
-                    pass
                 self.browser_manager.remove_context(context)  # Round 20 (S5)
                 self._slot_contexts.pop(profile_num, None)  # Round 20 (S2)
                 if context_close_ok:
@@ -11425,10 +11447,11 @@ class AutomationWorker(QObject):
                 # F10: the original tab is now unused — close it here and
                 # track the search page instead, so the caller closes the
                 # right page and active_pages stays accurate for the visit.
-                try:
+                # W7: was try/except ValueError: pass — the membership
+                # guard says the same thing ("already gone is fine")
+                # without swallowing an exception.
+                if original_page in self.active_pages:
                     self.active_pages.remove(original_page)
-                except ValueError:
-                    pass
                 self.active_pages.append(page)
                 try:
                     await original_page.close()
@@ -11709,24 +11732,27 @@ class AutomationWorker(QObject):
                 # and the temp profile dir get deleted (it leaked forever:
                 # run-end cleaners only see contexts still on the lists).
                 if page is not None:
-                    try:
+                    # W7: was try/except ValueError: pass — the membership
+                    # guard says the same thing ("already gone is fine")
+                    # without swallowing an exception.
+                    if page in self.active_pages:
                         self.active_pages.remove(page)
-                    except ValueError:
-                        pass
                 context_close_ok = False
                 try:
                     await context.close()
                     context_close_ok = True
                 except (PlaywrightError, PlaywrightTimeoutError) as context_close_error:
                     self.emit_log(f'[Browser {profile_num}] Context close failed (may already be closed): {context_close_error}', 'DEBUG')
-                try:
+                # W7: was try/except ValueError: pass — the membership
+                # guard says the same thing ("already gone is fine")
+                # without swallowing an exception.
+                if context in self.active_browsers:
                     self.active_browsers.remove(context)
-                except ValueError:
-                    pass
-                try:
+                # W7: was try/except ValueError: pass — the membership
+                # guard says the same thing ("already gone is fine")
+                # without swallowing an exception.
+                if context in self.active_contexts:
                     self.active_contexts.remove(context)
-                except ValueError:
-                    pass
                 self.browser_manager.remove_context(context)  # Round 20 (S5)
                 self._slot_contexts.pop(profile_num, None)  # Round 20 (S2)
                 if context_close_ok:
@@ -12260,7 +12286,10 @@ class AutomationWorker(QObject):
             
         except Exception as e:
             self._run_error = str(e)
-            self.emit_log(f'Automation error: {e}', 'ERROR')
+            # W7: include the exception type — a bare message gives no
+            # clue whether the run died on a driver crash, a config
+            # error, or a Playwright failure.
+            self.emit_log(f'Automation error ({type(e).__name__}): {e}', 'ERROR')
 
         finally:
             # Sweep B14: outcome is decided before running is cleared —
@@ -12736,14 +12765,16 @@ class AutomationWorker(QObject):
                                 context_close_ok = True
                             except (PlaywrightError, PlaywrightTimeoutError) as context_close_error:
                                 self.emit_log(f'[Browser {concurrent_num}] Context close failed (may already be closed): {context_close_error}', 'DEBUG')
-                            try:
+                            # W7: was try/except ValueError: pass — the membership
+                            # guard says the same thing ("already gone is fine")
+                            # without swallowing an exception.
+                            if context in self.active_browsers:
                                 self.active_browsers.remove(context)
-                            except ValueError:
-                                pass
-                            try:
+                            # W7: was try/except ValueError: pass — the membership
+                            # guard says the same thing ("already gone is fine")
+                            # without swallowing an exception.
+                            if context in self.active_contexts:
                                 self.active_contexts.remove(context)
-                            except ValueError:
-                                pass
                             self.browser_manager.remove_context(context)  # Round 20 (S5)
                             self._slot_contexts.pop(concurrent_num, None)  # Round 20 (S2)
                             if context_close_ok:
@@ -12813,7 +12844,9 @@ class AutomationWorker(QObject):
                 self.emit_log('RPA mode execution finished')
             
         except Exception as e:
-            self.emit_log(f'RPA mode error: {e}', 'ERROR')
+            # W7: exception type + how far the run got — the old line
+            # said only "RPA mode error: <message>".
+            self.emit_log(f'RPA mode error ({type(e).__name__}): {e}', 'ERROR')
     
     async def run_normal_mode(self):
         """Execute normal automation mode with fully parallel browser instances.
@@ -12980,7 +13013,13 @@ class AutomationWorker(QObject):
                 self.emit_log('✓ All concurrent browsers stopped')
 
             except Exception as e:
-                self.emit_log(f'Browser pool error: {e}', 'ERROR')
+                # W7: exception type + how many profiles completed
+                # before the pool failed — the old line carried neither.
+                self.emit_log(
+                    f'Browser pool error ({type(e).__name__}): {e} '
+                    f'(completed {shared_state["completed_count"][0]} profile(s) before the failure)',
+                    'ERROR',
+                )
 
             completed_count = shared_state['completed_count'][0]
             self.emit_log(f'━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━')
@@ -12992,7 +13031,15 @@ class AutomationWorker(QObject):
             self.emit_log('Browser closed, automation finished')
 
         except Exception as e:
-            self.emit_log(f'Normal mode error: {e}', 'ERROR')
+            # W7: exception type + how many profiles completed before
+            # the failure (guarded: shared_state may not exist yet if
+            # the failure happened during setup).
+            _completed = shared_state['completed_count'][0] if 'shared_state' in locals() else 0
+            self.emit_log(
+                f'Normal mode error ({type(e).__name__}): {e} '
+                f'(completed {_completed} profile(s) before the failure)',
+                'ERROR',
+            )
     
     def run(self):
         """Entry point for thread execution."""
@@ -13025,8 +13072,11 @@ class AutomationWorker(QObject):
             # destroyed but it is pending!" + "Event loop is closed").
             try:
                 loop.run_until_complete(self._shutdown_cleanly())
-            except Exception:
-                pass
+            except Exception as shutdown_error:
+                # W7: _shutdown_cleanly is best-effort by design, but a
+                # failure here used to be invisible — leave a stderr
+                # trace (the LogManager may be mid-teardown).
+                print(f'Shutdown cleanup failed ({type(shutdown_error).__name__}): {shutdown_error}', file=sys.stderr)
             # Lifecycle §2: release the pool only now — after the
             # shutdown above — so no replacement pool can start while
             # this run's browsers are still closing.
@@ -13043,12 +13093,17 @@ class AutomationWorker(QObject):
         """
         try:
             await asyncio.wait_for(self.browser_manager.force_close_all(), timeout=5)
-        except Exception:
-            pass
+        except Exception as shutdown_error:
+            # W7: a failed force-close during shutdown used to vanish
+            # silently — log it: a browser that did not close here is
+            # an orphan the next run's sweep has to clean up.
+            self.emit_log(f'⚠ Shutdown force-close failed ({type(shutdown_error).__name__}): {shutdown_error}', 'WARNING')
         try:
             await asyncio.wait_for(self.browser_manager.close(), timeout=5)
-        except Exception:
-            pass
+        except Exception as shutdown_error:
+            # W7: same — a failed Playwright close at shutdown hides a
+            # hung driver that the next launch will have to restart.
+            self.emit_log(f'⚠ Shutdown Playwright close failed ({type(shutdown_error).__name__}): {shutdown_error}', 'WARNING')
         # Flush Playwright's driver subprocess transports while the loop
         # is still open: their __del__ schedules callbacks on the loop,
         # and closing the loop first turns that into "Event loop is
@@ -13776,7 +13831,11 @@ class AppGUI(QMainWindow):
                     data_dir=app_data_path('security')
                 )
             except Exception as e:
-                print(f"Security initialization warning: {e}")
+                # LogManager is created on the next line, so stderr is
+                # the only channel here — and the old plain print() went
+                # to stdout, which the frozen build (console=False)
+                # discards. W7: route it to stderr.
+                print(f"Security initialization warning: {e}", file=sys.stderr)
         
         self.log_manager = LogManager()
         # Round 26 (G5): verify the security directory's key material
@@ -15970,8 +16029,13 @@ class AppGUI(QMainWindow):
                 self.proxy_list_input.setPlainText(deduped)
                 # setPlainText fires textChanged -> update_proxy_count.
                 self.log_manager.log('Duplicate proxies removed (first occurrence kept)')
-        except Exception:
-            pass
+        except Exception as dedupe_error:
+            # W7: a failed de-duplication used to vanish silently —
+            # the proxies stay as entered, but log why at DEBUG.
+            self.log_manager.log(
+                f'Duplicate-proxy removal failed ({type(dedupe_error).__name__}): keeping proxies as entered',
+                'DEBUG',
+            )
 
     def _load_proxy_remove_duplicates_setting(self) -> bool:
         """Saved 'Remove duplicates' choice; default False (KEEP)."""
@@ -19142,8 +19206,14 @@ if __name__ == '__main__':
             crash_log = app_data_path("startup-crash.log")
             crash_log.write_text(details, encoding="utf-8")
             crash_note = f"\n\nFull details were saved to:\n{crash_log}"
-        except Exception:
-            pass
+        except Exception as crash_log_error:
+            # W7: if the crash log cannot be written, say so in the
+            # dialog — otherwise the user has no trace at all in the
+            # frozen build (console=False, prints go nowhere).
+            crash_note = (
+                f"\n\n(Could not save the full details to a file: "
+                f"{type(crash_log_error).__name__})"
+            )
         error_text = str(exc) or type(exc).__name__
         shown = False
         try:
@@ -19162,8 +19232,10 @@ if __name__ == '__main__':
             if owns_temp_app:
                 temp_app.quit()
             shown = True
-        except Exception:
-            pass
+        except Exception as dialog_error:
+            # W7: the dialog failing used to be silent — the native
+            # fallback below still runs, but leave a stderr trace.
+            print(f'Startup-error dialog failed ({type(dialog_error).__name__}): {dialog_error}', file=sys.stderr)
         if not shown:
             # Qt itself is unavailable (e.g. the PySide6 import failed,
             # so QApplication does not even exist): fall back to a
