@@ -1234,8 +1234,11 @@ class BrowserProcessManager:
         if wait_fn is not None and result["orphaned_killed"] > 0:
             try:
                 result["orphans_remaining"] = int(await wait_fn() or 0)
-            except Exception:
-                pass
+            except Exception as exc:
+                # W7 (rebase onto #194): a failed orphan wait used to
+                # vanish silently — report it; orphans may still be
+                # exiting, and the caller cannot tell otherwise.
+                self._emit(f"BrowserProcessManager close_all: orphan wait failed: {exc}", "WARNING")
         return result
 
 
