@@ -551,8 +551,10 @@ class LogManager:
 
         log_file = log_dir / f'automation_{datetime.now().strftime("%Y%m%d_%H%M%S")}.log'
 
-        # Clean up old log files (keep only 10 most recent)
-        self._cleanup_old_logs(max_log_files=10)
+        # Round 23: old log files are never deleted (user request) —
+        # the folder grows by one file per launch. Print its path once
+        # so it can be cleaned manually.
+        print(f"Log files are kept in: {log_dir}")
 
         if _LOGGING_CONFIGURED:
             # Reuse the handlers configured by the first LogManager.
@@ -601,40 +603,6 @@ class LogManager:
         self._file_handler = None
         self._stream_handler = None
         self.file_logger = None
-    
-    def _cleanup_old_logs(self, max_log_files: int = 10):
-        """Keep only the most recent N log files, delete older ones.
-        
-        Args:
-            max_log_files: Maximum number of log files to keep (default: 10)
-        """
-        try:
-            log_dir = app_data_path('logs')
-            if not log_dir.exists():
-                return
-            
-            # Get all log files sorted by modification time (newest first)
-            log_files = sorted(
-                log_dir.glob('automation_*.log'),
-                key=lambda p: p.stat().st_mtime,
-                reverse=True
-            )
-            
-            # Delete files beyond the limit
-            if len(log_files) > max_log_files:
-                files_to_delete = log_files[max_log_files:]
-                for old_log in files_to_delete:
-                    try:
-                        old_log.unlink()
-                        print(f"Deleted old log file: {old_log.name}")
-                    except Exception as e:
-                        print(f"Failed to delete {old_log.name}: {e}")
-                
-                deleted_count = len(files_to_delete)
-                if deleted_count > 0:
-                    print(f"✓ Cleaned up {deleted_count} old log file(s), keeping {max_log_files} most recent")
-        except Exception as e:
-            print(f"Log cleanup error: {e}")
     
     def log(self, message: str, level: str = 'INFO'):
         """Add a log entry."""
@@ -5249,6 +5217,22 @@ class BrowserManager:
                 return remaining
             await asyncio.sleep(0.25)
 
+    @staticmethod
+    def wait_for_orphans_gone_sync(timeout: float = 3.0) -> int:
+        """Synchronous version of wait_for_orphans_gone, for main().
+
+        main() runs before any event loop exists, so it cannot await
+        the async wait. Runs it via asyncio.run() instead (a fresh
+        loop; the Qt event loop has not started yet). Polls the same
+        profiles-root match until no orphan browser remains or the
+        timeout elapses, then returns how many are still present
+        (0 = all gone). Never raises.
+        """
+        try:
+            return asyncio.run(BrowserManager.wait_for_orphans_gone(timeout))
+        except Exception:
+            return 0
+
 
 # ============================================================================
 # AUTOMATION WORKER (Background Thread)
@@ -6281,6 +6265,18 @@ class AutomationWorker(QObject):
             await self.browser_manager.force_close_all()
         except Exception:
             pass
+        # Round 23: sweep up any bot-profile browsers the worker no
+        # longer tracks (orphans from a previous run or a terminated
+        # thread) — Stop must leave NO bot Chrome behind.
+        # Bot-profile processes only; the user's own Chrome is never
+        # matched. Waits until they are actually gone (max 3 s).
+        try:
+            orphaned = BrowserManager.close_orphaned_browsers()
+            if orphaned:
+                self.emit_log(f'✓ Closed {orphaned} leftover browser process(es)', 'WARNING')
+                await BrowserManager.wait_for_orphans_gone()
+        except Exception:
+            pass
 
     def stop(self):
         """Stop the automation immediately and forcefully."""
@@ -6312,6 +6308,14 @@ class AutomationWorker(QObject):
             self.emit_log('✓ Force-close requested for all browsers')
         else:
             self.emit_log('⚠ No running worker event loop — browsers may stay open', 'WARNING')
+            # Round 23: no loop means _stop_all() never runs, so sweep
+            # the bot-profile leftovers directly (sync, best-effort).
+            try:
+                orphaned = BrowserManager.close_orphaned_browsers()
+                if orphaned:
+                    self.emit_log(f'✓ Closed {orphaned} leftover browser process(es)', 'WARNING')
+            except Exception:
+                pass
         
         self.emit_log('✓ Stop signal sent - browsers will close immediately')
     
@@ -11965,10 +11969,11 @@ class AppGUI(QMainWindow):
         self.engine_chromium_check.toggled.connect(self._save_engine_selection)
         browser_engine_layout.addWidget(self.engine_chromium_check)
 
-        # R18: the bot's Firefox IS the Playwright build, which
-        # Windows brands as "Nightly" (mozilla-central build) —
-        # the label now says so; no launch change.
-        self.engine_firefox_check = QCheckBox('Firefox (Playwright build)')
+        # The bot's Firefox IS the Playwright build (Windows brands it
+        # "Nightly", mozilla-central build) — the engine is unchanged;
+        # the label just says "Firefox" now (Round 23, user request).
+        # No launch change.
+        self.engine_firefox_check = QCheckBox('Firefox')
         self.engine_firefox_check.setChecked('Firefox' in _saved_engines)
         self.engine_firefox_check.toggled.connect(self._save_engine_selection)
         browser_engine_layout.addWidget(self.engine_firefox_check)
@@ -14749,6 +14754,15 @@ class AppGUI(QMainWindow):
             else:
                 event.ignore()
         else:
+            # Round 23: exiting with no run active used to leave
+            # orphans behind (killed only at the next startup). Sweep
+            # the bot-profile leftovers now so the next launch is
+            # clean. Bot-profile processes only; the user's own Chrome
+            # is never matched. Best-effort, never raises.
+            try:
+                BrowserManager.close_orphaned_browsers()
+            except Exception:
+                pass
             event.accept()
 
 
@@ -14795,6 +14809,18 @@ def main():
     logging.info("startup_lock_acquired=true")
     if orphaned:
         logging.info("startup_orphan_cleanup_closed=%d", orphaned)
+        # Round 23: Stop-Process is fire-and-forget — the killed
+        # windows take ~0.5–2 s to die, and the GUI used to appear
+        # while they were still on screen (looked like Chrome opening
+        # before the GUI). Wait until they are actually gone (max
+        # 3 s) before showing anything, so the GUI opens onto a
+        # clean desktop.
+        try:
+            still_there = BrowserManager.wait_for_orphans_gone_sync(timeout=3.0)
+        except Exception:
+            still_there = 0
+        if still_there:
+            logging.info("startup_orphan_cleanup_wait_remaining=%d", still_there)
     else:
         logging.info("startup_orphan_cleanup_closed=0")
 
