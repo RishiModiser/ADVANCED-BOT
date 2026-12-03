@@ -16,6 +16,7 @@ import logging
 import math
 import asyncio
 import uuid
+import weakref
 import traceback
 import subprocess
 import tempfile
@@ -4310,8 +4311,8 @@ class BrowserManager:
                     NOT overridden by any single config value — so the
                     launched browser is the device the user selected.
         """
-        # M5: specific Playwright exceptions for the cleanup close below.
-        from playwright.async_api import Error as PlaywrightError, TimeoutError as PlaywrightTimeoutError
+        # B6: the cleanup close below catches plain Exception, so no
+        # Playwright-specific import is needed here anymore.
         try:
             # H3: track the temp profile dir (and any half-created context)
             # so the except path below can remove them instead of leaking.
@@ -4992,7 +4993,11 @@ class BrowserManager:
             if context is not None:
                 try:
                     await context.close()
-                except (PlaywrightError, PlaywrightTimeoutError) as close_error:
+                except Exception as close_error:
+                    # B6: any close failure (not just Playwright errors)
+                    # must still fall through to remove_context + the
+                    # temp-dir removal below, and create_context must
+                    # return None instead of propagating the crash.
                     self.log_manager.log(f'⚠ Half-created context close failed: {close_error}', 'DEBUG')
                 # Round 20 (S5): the context was already appended to
                 # active_contexts at launch — a half-created context
@@ -5043,13 +5048,19 @@ class BrowserManager:
 
     
     async def close(self):
-        """Close all browser contexts and cleanup."""
-        # M5: specific Playwright exceptions (not silent `except: pass`)
-        # for close operations, logged at WARNING.
-        from playwright.async_api import Error as PlaywrightError, TimeoutError as PlaywrightTimeoutError
+        """Close all browser contexts and cleanup.
+
+        B6 (full sweep): a single context that fails (or hangs) to
+        close must not abort the shutdown — every context is closed
+        independently, and playwright.stop() always runs (finally),
+        so one stuck browser no longer leaves the others open with
+        the Playwright driver process still running.
+        """
+        # B6: per-context handlers catch CancelledError / Exception, so
+        # no Playwright-specific import is needed here anymore.
         try:
             # Close all active persistent contexts and cleanup temp profiles
-            for context in self.active_contexts:
+            for context in list(self.active_contexts):
                 try:
                     # Get temp directory before closing
                     temp_dir = getattr(context, '_temp_profile_dir', None)
@@ -5061,32 +5072,55 @@ class BrowserManager:
                             self.log_manager.log(f'✓ Cleaned up profile: {temp_dir}')
                         except Exception as cleanup_error:
                             self.log_manager.log(f'⚠ Profile cleanup warning: {cleanup_error}', 'WARNING')
-                except (PlaywrightError, PlaywrightTimeoutError) as close_error:
+                except asyncio.CancelledError:
+                    # B6: the 5 s wait_for in _shutdown_cleanly cancels a
+                    # hung close — log it and keep closing the rest
+                    # instead of abandoning the shutdown.
+                    self.log_manager.log('⚠ Context close cancelled (timed out) — continuing with remaining contexts', 'WARNING')
+                except Exception as close_error:
                     self.log_manager.log(f'⚠ Context close failed: {close_error}', 'WARNING')
             self.active_contexts.clear()
-            
+
             # Close single context if exists (backward compatibility)
             if self.context:
                 try:
                     await self.context.close()
-                except (PlaywrightError, PlaywrightTimeoutError) as close_error:
+                except asyncio.CancelledError:
+                    self.log_manager.log('⚠ Single context close cancelled (timed out)', 'WARNING')
+                except Exception as close_error:
                     self.log_manager.log(f'⚠ Single context close failed: {close_error}', 'WARNING')
-            
+
             # Close browser if exists (old architecture, shouldn't exist with persistent context)
             if self.browser:
                 try:
                     await self.browser.close()
-                except (PlaywrightError, PlaywrightTimeoutError) as close_error:
+                except asyncio.CancelledError:
+                    self.log_manager.log('⚠ Browser close cancelled (timed out)', 'WARNING')
+                except Exception as close_error:
                     self.log_manager.log(f'⚠ Browser close failed: {close_error}', 'WARNING')
-            
-            # Stop playwright
-            if self.playwright:
-                await self.playwright.stop()
-            
-            self.log_manager.log('Browser closed')
-            
+
+        except asyncio.CancelledError:
+            # Shutdown itself was cancelled — Playwright is still
+            # stopped in the finally below, then the cancellation
+            # propagates to the caller as it should.
+            self.log_manager.log('Browser close cancelled — stopping Playwright before exiting', 'WARNING')
+            raise
         except Exception as e:
             self.log_manager.log(f'Browser close error: {e}', 'ERROR')
+        finally:
+            # B6: Playwright must always be stopped, even when a
+            # context close raised — otherwise the driver process is
+            # left running. Shielded so a pending cancellation cannot
+            # cut the stop short.
+            if self.playwright:
+                try:
+                    await asyncio.shield(self.playwright.stop())
+                except asyncio.CancelledError:
+                    self.log_manager.log('⚠ Playwright stop cancelled', 'WARNING')
+                except Exception as stop_error:
+                    self.log_manager.log(f'⚠ Playwright stop failed: {stop_error}', 'WARNING')
+
+            self.log_manager.log('Browser closed')
     
     async def force_close_all(self):
         """Forcefully and immediately close all active browser contexts without waiting."""
@@ -5098,18 +5132,22 @@ class BrowserManager:
             
             # Create tasks to close all contexts concurrently (don't wait for each)
             close_tasks = []
-            temp_dirs = []  # Track temp directories for cleanup
+            # B7: (close task, temp dir) pairs — a profile dir is only
+            # removed once its own close task actually finished, so a
+            # still-dying browser never has its dir deleted from
+            # under it.
+            task_temp_dirs = []
             for context in self.active_contexts:
                 try:
                     # Get temp directory before closing
                     temp_dir = getattr(context, '_temp_profile_dir', None)
-                    if temp_dir:
-                        temp_dirs.append(temp_dir)
                     # Close each context without waiting
-                    close_tasks.append(asyncio.create_task(context.close()))
+                    task = asyncio.create_task(context.close())
+                    close_tasks.append(task)
+                    task_temp_dirs.append((task, temp_dir))
                 except (PlaywrightError, PlaywrightTimeoutError) as close_error:
                     self.log_manager.log(f'⚠ Force-close task creation failed: {close_error}', 'WARNING')
-            
+
             # Wait for all closures with a very short timeout
             if close_tasks:
                 try:
@@ -5123,14 +5161,40 @@ class BrowserManager:
                     for task in close_tasks:
                         if not task.done():
                             task.cancel()
-            
-            # Clean up temp profile directories
-            for temp_dir in temp_dirs:
-                if temp_dir and temp_dir.exists():
+                    # B7: a cancelled task is not a finished close —
+                    # give the cancellations a bounded moment (~1 s)
+                    # to land before any profile dir is removed or
+                    # Playwright is stopped out from under them.
                     try:
-                        shutil.rmtree(temp_dir, ignore_errors=True)
-                    except Exception:
-                        pass
+                        await asyncio.wait_for(
+                            asyncio.gather(*close_tasks, return_exceptions=True),
+                            timeout=1.0,
+                        )
+                    except asyncio.TimeoutError:
+                        self.log_manager.log(
+                            'Some browsers still closing after cancel — '
+                            'their profile dirs are left for the next startup cleanup',
+                            'WARNING',
+                        )
+
+            # Clean up temp profile directories — only for contexts
+            # whose close task actually finished. A task that is still
+            # running (or was cancelled mid-close) keeps its dir: on
+            # Windows a live Chrome holds those files, so deleting
+            # them now would silently fail and leak the dir anyway.
+            for task, temp_dir in task_temp_dirs:
+                if not temp_dir or not temp_dir.exists():
+                    continue
+                if not task.done() or task.cancelled():
+                    self.log_manager.log(
+                        f'⚠ Skipping profile cleanup, browser still closing: {temp_dir}',
+                        'WARNING',
+                    )
+                    continue
+                try:
+                    shutil.rmtree(temp_dir, ignore_errors=True)
+                except Exception:
+                    pass
             
             self.active_contexts.clear()
             
@@ -5282,11 +5346,19 @@ class AutomationWorker(QObject):
         self.active_contexts = []  # Alias for active_browsers; both reference the same context objects
         self._slot_contexts: Dict[int, Tuple[Any, str]] = {}  # Round 20 (S2): slot_num -> (live context, device) for re-tiling
         self.active_pages = []     # Track open pages for stop cleanup
+        # B9: listener registration is keyed by the context object
+        # itself (WeakKeyDictionary — the entry vanishes when the
+        # context is GC'd), NEVER by id(context): CPython reuses ids
+        # after GC, so a new context could look already-registered and
+        # silently get no zoom listeners. The id() set below is only
+        # a fallback for a context that cannot be weak-referenced.
+        self._zoom_listener_contexts = weakref.WeakKeyDictionary()
         self._zoom_listener_context_ids = set()
         self._zoom_page_tasks = {}
         self._zoom_page_listener_ids = set()
-        # M4: per-page-UUID -> owning context id, so a context close can
-        # purge exactly that context's zoom tasks/listeners.
+        # M4: per-page-UUID -> owning context (a weakref, or the id()
+        # fallback), so a context close can purge exactly that
+        # context's zoom tasks/listeners.
         self._zoom_page_context_ids = {}
         self._event_loop = None  # H9: worker event loop, set in run()
         self._captcha_unsolved = False  # H6: set when a CAPTCHA is detected but not solved
@@ -5696,7 +5768,8 @@ class AutomationWorker(QObject):
         )
 
     def _get_grid_window_bounds(
-        self, worker_index: int, worker_count: int, device: Optional[str] = None
+        self, worker_index: int, worker_count: int, device: Optional[str] = None,
+        devices: Optional[list] = None,
     ) -> Dict[str, int]:
         """Window bounds for a worker slot — grid cell or genuine device size.
 
@@ -5711,7 +5784,9 @@ class AutomationWorker(QObject):
         all looked square.
         """
         if self._is_smart_tiling_enabled():
-            return self._get_window_bounds_for_worker(worker_index, worker_count, device)
+            return self._get_window_bounds_for_worker(
+                worker_index, worker_count, device, devices=devices
+            )
         try:
             width, height = device_window_size(device or 'desktop')
         except (ValueError, TypeError, AttributeError):
@@ -5733,6 +5808,17 @@ class AutomationWorker(QObject):
             slot_index = 0
         slot_x = slot_index % 8
         slot_y = slot_index // 8
+        max_y = max(margin, screen_height - height - margin)
+        rows_that_fit = max(1, (max_y - margin) // 40 + 1)
+        if slot_index >= 8 * rows_that_fit:
+            # B8: once every cascade row clamps to max_y, further
+            # workers land exactly on top of earlier ones (the bug S3
+            # fixed, returning through the clamp). Above that threshold
+            # fall back to the grid packer, which tiles distinct cells
+            # at any count (B2 re-fit keeps them on-screen).
+            return self._get_window_bounds_for_worker(
+                worker_index, worker_count, device, devices=devices
+            )
         x = min(margin + 40 * slot_x, max(margin, screen_width - width - margin))
         y = min(margin + 40 * slot_y, max(margin, screen_height - height - margin))
         return {
@@ -5835,7 +5921,8 @@ class AutomationWorker(QObject):
         tall and a desktop cell stays wide. Returns (cols, rows,
         col_widths, row_heights, scale) with widths/heights already
         scaled to fit the area. Windows never overlap: cells tile the
-        area exactly.
+        area exactly — at very high counts the 120 px floor is
+        re-fit below itself (B2) so the grid still fits the area.
         """
         count = max(1, worker_count)
         devices = list(devices) if devices else self._grid_devices_for_run(count)
@@ -5882,8 +5969,8 @@ class AutomationWorker(QObject):
             # grid over the single row.
             key = (scale, 1 if area_height == top_height else 0, 1 if cols == cols_bal else 0)
             if best is None or key > best[0]:
-                best = (key, cols, rows, col_widths, row_heights, scale)
-        _key, cols, rows, col_widths, row_heights, scale = best
+                best = (key, cols, rows, col_widths, row_heights, scale, area_height)
+        _key, cols, rows, col_widths, row_heights, scale, area_height = best
         if scale < 0.5:
             self.emit_log(
                 f'⚠ Grid windows scaled to {scale:.2f} — {count} mixed-device '
@@ -5892,10 +5979,28 @@ class AutomationWorker(QObject):
             )
         scaled_cols = [max(MIN_COMPACT_WINDOW_DIMENSION, int(w * scale)) for w in col_widths]
         scaled_rows = [max(MIN_COMPACT_WINDOW_DIMENSION, int(h * scale)) for h in row_heights]
+        # B2: once the true scale drops low, the 120 px floor dominates
+        # and the floored grid stops shrinking — at N ≈ 81 (9x9) the
+        # total height already exceeds the screen, so bottom rows land
+        # entirely off-screen. Re-fit below the floor so the grid still
+        # fits its area, and warn that it is no longer readable size.
+        total_w = sum(scaled_cols) + (cols - 1) * spacing
+        total_h = sum(scaled_rows) + (rows - 1) * spacing
+        if total_w > area_width or total_h > area_height:
+            refit = min(area_width / max(1, total_w), area_height / max(1, total_h))
+            scaled_cols = [max(1, int(w * refit)) for w in scaled_cols]
+            scaled_rows = [max(1, int(h * refit)) for h in scaled_rows]
+            self.emit_log(
+                f'⚠ Grid of {count} windows cannot fit the screen at readable '
+                f'size — cells shrunk below {MIN_COMPACT_WINDOW_DIMENSION} px '
+                f'to {min(scaled_cols)}x{min(scaled_rows)} px to stay on-screen',
+                'WARNING',
+            )
         return cols, rows, scaled_cols, scaled_rows, scale
 
     def _get_window_bounds_for_worker(
-        self, worker_index: int, worker_count: int, device: Optional[str] = None
+        self, worker_index: int, worker_count: int, device: Optional[str] = None,
+        devices: Optional[list] = None,
     ) -> Dict[str, int]:
         """Window bounds for a worker slot in an aspect-aware grid.
 
@@ -5904,14 +6009,16 @@ class AutomationWorker(QObject):
         bottom-right, inside the margin-inset area; the grid is centred
         horizontally when narrower than the area. A worker whose actual
         device is wider/taller than its cell is fit-scaled into the
-        cell (aspect kept, never overlapping).
+        cell (aspect kept, never overlapping). `devices` overrides the
+        config rotation (B3: re-tiling passes the live slots' actual
+        devices so a survivor is never packed into a wrong-size cell).
         """
         count = max(1, worker_count)
-        devices = self._grid_devices_for_run(count)
+        devices = list(devices) if devices else self._grid_devices_for_run(count)
         cols, rows, col_widths, row_heights, scale = self._calculate_grid_layout(count, devices)
         spacing = self._get_window_spacing()
         margin = self._get_grid_margin()
-        screen_width, _screen_height = self._get_screen_dimensions()
+        screen_width, screen_height = self._get_screen_dimensions()
         try:
             safe_worker_index = max(1, int(worker_index))
         except (TypeError, ValueError):
@@ -5942,6 +6049,12 @@ class AutomationWorker(QObject):
         x_offset = margin + max(0, (area_width - grid_width) // 2)
         x = x_offset + sum(col_widths[:col]) + col * spacing + (cell_w - width) // 2
         y = margin + sum(row_heights[:row]) + row * spacing + (cell_h - height) // 2
+        # B2: unlike the Grid-OFF branch, grid mode never clamped x/y —
+        # at high N the bottom/right windows landed off-screen. Clamp
+        # the top-left corner on-screen (the B2 re-fit normally keeps
+        # the grid inside already; this is the backstop).
+        x = max(margin, min(x, max(margin, screen_width - width - margin)))
+        y = max(margin, min(y, max(margin, screen_height - height - margin)))
         return {
             'x': x,
             'y': y,
@@ -5975,6 +6088,7 @@ class AutomationWorker(QObject):
         context_name: str = '',
         device: Optional[str] = None,
         force_position: bool = False,
+        devices: Optional[list] = None,
     ):
         """Resize and position browser window to its per-device bounds.
 
@@ -5990,8 +6104,17 @@ class AutomationWorker(QObject):
             return
 
         resolved_count = worker_count if worker_count is not None else self._get_concurrent_worker_count()
-        bounds = self._get_grid_window_bounds(worker_index, resolved_count, device)
-        page = context.pages[0] if context.pages else await context.new_page()
+        bounds = self._get_grid_window_bounds(worker_index, resolved_count, device, devices=devices)
+        # B11: page acquisition used to sit outside the try below, so a
+        # window closed between create_context and this call raised
+        # TargetClosedError out of the launch path instead of failing
+        # the profile cleanly. Acquire (and size) inside the try; a
+        # closed context just skips the layout.
+        try:
+            page = context.pages[0] if context.pages else await context.new_page()
+        except Exception as page_error:
+            self.emit_log(f'Grid layout skipped (context closed): {page_error}', 'DEBUG')
+            return
 
         try:
             await page.set_viewport_size({
@@ -6016,36 +6139,45 @@ class AutomationWorker(QObject):
                 return
 
         try:
+            # B4: every call used to open a fresh CDP session and never
+            # detach it — one leaked session per launch and per re-tile
+            # (plus one per zoom apply). Detach in a finally.
             cdp_session = await context.new_cdp_session(page)
-            window_info = await cdp_session.send('Browser.getWindowForTarget')
-            window_id = window_info.get('windowId')
-            if window_id:
-                if sys.platform.startswith('win'):
-                    try:
-                        await cdp_session.send(
-                            'Browser.setWindowBounds',
-                            {
-                                'windowId': window_id,
-                                'bounds': {
-                                    'windowState': 'maximized',
+            try:
+                window_info = await cdp_session.send('Browser.getWindowForTarget')
+                window_id = window_info.get('windowId')
+                if window_id:
+                    if sys.platform.startswith('win'):
+                        try:
+                            await cdp_session.send(
+                                'Browser.setWindowBounds',
+                                {
+                                    'windowId': window_id,
+                                    'bounds': {
+                                        'windowState': 'maximized',
+                                    },
                                 },
+                            )
+                        except Exception as maximize_error:
+                            self.emit_log(f'Grid pre-maximize skipped: {maximize_error}', 'DEBUG')
+                    await cdp_session.send(
+                        'Browser.setWindowBounds',
+                        {
+                            'windowId': window_id,
+                            'bounds': {
+                                'left': bounds['x'],
+                                'top': bounds['y'],
+                                'width': bounds['width'],
+                                'height': bounds['height'],
+                                'windowState': 'normal',
                             },
-                        )
-                    except Exception as maximize_error:
-                        self.emit_log(f'Grid pre-maximize skipped: {maximize_error}', 'DEBUG')
-                await cdp_session.send(
-                    'Browser.setWindowBounds',
-                    {
-                        'windowId': window_id,
-                        'bounds': {
-                            'left': bounds['x'],
-                            'top': bounds['y'],
-                            'width': bounds['width'],
-                            'height': bounds['height'],
-                            'windowState': 'normal',
                         },
-                    },
-                )
+                    )
+            finally:
+                try:
+                    await cdp_session.detach()
+                except Exception:
+                    pass
         except Exception as position_error:
             self.emit_log(f'Grid window position skipped: {position_error}', 'DEBUG')
 
@@ -6085,6 +6217,11 @@ class AutomationWorker(QObject):
         if not live_slots:
             return
         live_count = len(live_slots)
+        # B3: pack for the SURVIVORS' actual devices, in compacted
+        # order — re-deriving from the config rotation packed a
+        # surviving tablet into a phone-sized cell after a desktop
+        # died (same G1-class mismatch R18 §7a fixed at launch).
+        live_devices = [self._slot_contexts[slot_num][1] for slot_num in live_slots]
         for compact_index, slot_num in enumerate(live_slots, start=1):
             context, device = self._slot_contexts[slot_num]
             try:
@@ -6095,6 +6232,7 @@ class AutomationWorker(QObject):
                     f'Browser {slot_num}',
                     device=device,
                     force_position=True,
+                    devices=live_devices,
                 )
             except Exception as retile_error:
                 self.emit_log(f'🧩 Re-tile skipped for Browser {slot_num}: {retile_error}', 'DEBUG')
@@ -6159,19 +6297,54 @@ class AutomationWorker(QObject):
                 if wait_for_load:
                     await open_page.wait_for_load_state('domcontentloaded', timeout=15000)
                 self.emit_log(f'[{zoom_label}] Target website loaded.')
+                # B4: a fresh CDP session per navigation was never
+                # detached — one leaked session per load/framenavigated
+                # on every long-lived page. Detach in a finally.
                 cdp_session = await context.new_cdp_session(open_page)
-                await cdp_session.send(
-                    'Emulation.setPageScaleFactor',
-                    {'pageScaleFactor': zoom_factor},
-                )
+                try:
+                    await cdp_session.send(
+                        'Emulation.setPageScaleFactor',
+                        {'pageScaleFactor': zoom_factor},
+                    )
+                finally:
+                    try:
+                        await cdp_session.detach()
+                    except Exception:
+                        pass
                 self.emit_log(
                     f'[{zoom_label}] Browser zoom set to {zoom_percent}%.',
                 )
+            except asyncio.CancelledError:
+                # B13: the scheduler cancels the previous zoom task on
+                # every load/framenavigated, and Stop cancels them all
+                # — a cancellation is not a zoom failure, so re-raise
+                # instead of logging a spurious WARNING.
+                raise
             except Exception as zoom_error:
                 self.emit_log(
                     f'[{zoom_label}] Browser zoom failed: {zoom_error}',
                     'WARNING',
                 )
+
+        def _zoom_owner_ref(owner_context):
+            # B9: a weak reference to the owning context for the
+            # per-page map — never a bare id(), which CPython can
+            # reuse for a different context after GC. Falls back to
+            # id() only when the context cannot be weak-referenced.
+            try:
+                return weakref.ref(owner_context)
+            except TypeError:
+                return id(owner_context)
+
+        def _zoom_owner_matches(stored, owner_context):
+            # True when a stored owner (weakref or id fallback) is
+            # this context. A dead weakref never matches anything.
+            if isinstance(stored, int):
+                return stored == id(owner_context)
+            try:
+                return stored() is owner_context
+            except Exception:
+                return False
 
         def _page_zoom_uuid(open_page: Page) -> str:
             # M4: key zoom state by a per-page UUID stored on the page
@@ -6196,7 +6369,7 @@ class AutomationWorker(QObject):
                 previous_task.cancel()
             task = asyncio.create_task(_apply_zoom_to_page(open_page, wait_for_load))
             self._zoom_page_tasks[page_uuid] = task
-            self._zoom_page_context_ids[page_uuid] = id(context)
+            self._zoom_page_context_ids[page_uuid] = _zoom_owner_ref(context)
 
             def _cleanup(done_task: asyncio.Task):
                 if self._zoom_page_tasks.get(page_uuid) is done_task:
@@ -6237,16 +6410,35 @@ class AutomationWorker(QObject):
             if open_page.url and open_page.url != 'about:blank':
                 await _apply_zoom_to_page(open_page)
 
-        context_id = id(context)
-        if context_id not in self._zoom_listener_context_ids:
-            self._zoom_listener_context_ids.add(context_id)
+        # B9: register by the context object itself (WeakKeyDictionary),
+        # never by id(context) — a GC'd context's id can be reused by a
+        # new context, which then looked already-registered and got no
+        # listeners at all. The close handler takes its ids/refs as
+        # default args so it does not itself hold the context alive.
+        try:
+            already_registered = context in self._zoom_listener_contexts
+            weakref_ok = True
+        except TypeError:
+            already_registered = id(context) in self._zoom_listener_context_ids
+            weakref_ok = False
+        if not already_registered:
+            if weakref_ok:
+                self._zoom_listener_contexts[context] = True
+            else:
+                self._zoom_listener_context_ids.add(id(context))
 
-            def _on_context_close():
+            def _on_context_close(_owner_ref=_zoom_owner_ref(context), _owner_id=id(context)):
                 # M4: purge every zoom task/listener owned by this context.
-                self._zoom_listener_context_ids.discard(context_id)
+                if isinstance(_owner_ref, int):
+                    self._zoom_listener_context_ids.discard(_owner_id)
+                else:
+                    owner = _owner_ref()
+                    if owner is not None:
+                        self._zoom_listener_contexts.pop(owner, None)
                 for page_uuid in [
-                    uuid_key for uuid_key, owner_id in self._zoom_page_context_ids.items()
-                    if owner_id == context_id
+                    uuid_key for uuid_key, stored in list(self._zoom_page_context_ids.items())
+                    if (stored == _owner_id if isinstance(stored, int)
+                        else (stored() is not None and id(stored()) == _owner_id))
                 ]:
                     _purge_page_zoom_state(page_uuid)
 
@@ -6484,7 +6676,16 @@ class AutomationWorker(QObject):
                             raise
                         # Last resort: direct visit, logged honestly as
                         # direct — never as a referral success.
-                        await page.goto(target_url_with_utm, wait_until='domcontentloaded', timeout=60000)
+                        # B12: the other two navigation paths check for
+                        # HTTP-error / error-page landings and raise;
+                        # this one did not, so a 404/500 or
+                        # chrome-error:// landing was logged as a
+                        # successful landing. Same checks here.
+                        last_resort_response = await page.goto(target_url_with_utm, wait_until='domcontentloaded', timeout=60000)
+                        if last_resort_response is not None and last_resort_response.status >= 400:
+                            raise RuntimeError(f'Referral target returned HTTP {last_resort_response.status}')
+                        if (page.url or '').startswith('chrome-error://'):
+                            raise RuntimeError(f'Referral target landed on a browser error page ({page.url})')
                         self.emit_log('⚠ Referrer could not be sent — visit landed as direct traffic, not a referral', 'WARNING')
                     else:
                         if response is not None and response.status >= 400:
