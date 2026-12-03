@@ -3761,6 +3761,13 @@ class ProxyManager:
         self.proxy_loop_count = 1
         # Passes completed in the current queue cycle (Rotating only).
         self._loop_passes_done = 0
+        # Pass of the proxy most recently handed out (Rotating only).
+        # current_loop_pass() reports this, so a log line written
+        # after a fetch names the pass that proxy belongs to — the
+        # pass counter increments when the last line of a pass is
+        # handed out, so reading _loop_passes_done + 1 after the
+        # fetch would mislabel that proxy as the next pass.
+        self._last_handed_pass = 1
     
     def set_proxy_mode(self, mode: str) -> None:
         """Set the proxy distribution mode ('rotating' or 'sticky').
@@ -3959,6 +3966,7 @@ class ProxyManager:
             self.proxy_queue = [p for p in self.proxy_list]
             self.proxy_queue_index = 0
             self._loop_passes_done = 0
+            self._last_handed_pass = 1
             # F1: a fresh queue is a fresh failure state. The set was
             # never cleared, so (a) a proxy failed in run 1 stayed
             # failed in run 2 until the app restarted, and (b) after
@@ -3999,6 +4007,7 @@ class ProxyManager:
                 self.proxy_queue = list(self.proxy_list)
                 self.proxy_queue_index = 0
                 self._loop_passes_done = 0
+                self._last_handed_pass = 1
                 # F1: same fresh-queue rule as initialize_queue().
                 self.failed_proxies.clear()
 
@@ -4014,6 +4023,7 @@ class ProxyManager:
                     proxy = self.proxy_queue[queue_idx]
                     self.proxy_queue_index += 1
                     if queue_idx not in self.failed_proxies:
+                        self._last_handed_pass = 1
                         return proxy
                 return None
 
@@ -4030,6 +4040,12 @@ class ProxyManager:
                     proxy = self.proxy_queue[queue_idx]
                     self.proxy_queue_index += 1
                     if queue_idx not in self.failed_proxies:
+                        # The pass this proxy belongs to, stamped
+                        # BEFORE the wrap below increments the
+                        # counter — handing out the last line of a
+                        # pass completes it, but the proxy itself is
+                        # still part of the pass just served.
+                        self._last_handed_pass = self._loop_passes_done + 1
                         # Handing out the last line completes a pass.
                         if self.proxy_queue_index >= total:
                             self.proxy_queue_index = 0
@@ -4069,15 +4085,44 @@ class ProxyManager:
                     if queue_idx not in self.failed_proxies:
                         remaining += 1
                 return remaining
-            # Rotating: loops remain and a usable proxy exists.
+            # Rotating: remaining proxy USES, not just usable entries.
+            # The list repeats for proxy_loop_count passes, so the run
+            # has (usable entries left in this pass) + (usable entries
+            # x full passes still to come) fetches left. The old code
+            # returned the usable count, which never moved during a
+            # pass — the slot log showed "Remaining proxies: 9" from
+            # the first fetch to the last, so the user could not see
+            # the loop progressing (and concluded loop 2 "ran once").
+            # This counts down to 0 exactly when the loops are done.
             if self._loop_passes_done >= self.proxy_loop_count:
                 return 0
-            usable = 0
+            usable_total = 0
             for queue_idx in range(len(self.proxy_queue)):
                 if queue_idx not in self.failed_proxies:
-                    usable += 1
-            return usable
-    
+                    usable_total += 1
+            if usable_total == 0:
+                return 0
+            current_remaining = 0
+            for queue_idx in range(self.proxy_queue_index, len(self.proxy_queue)):
+                if queue_idx not in self.failed_proxies:
+                    current_remaining += 1
+            full_passes_left = self.proxy_loop_count - self._loop_passes_done - 1
+            return current_remaining + usable_total * max(0, full_passes_left)
+
+    def current_loop_pass(self) -> Tuple[int, int]:
+        """(pass of the proxy most recently handed out, 1-based, total passes) for the log lines.
+
+        Rotating: the pass the last fetched proxy belongs to
+        (_last_handed_pass, stamped by get_proxy_config before any
+        wrap increment). Sticky: always (1, 1) — one pass, no
+        loop-back. Lets the slot logs show "pass 1 of 2" / "pass 2
+        of 2" so the user can SEE the loop happening instead of
+        wondering whether it ran.
+        """
+        if not self.proxy_enabled or self.proxy_mode != 'rotating':
+            return (1, 1)
+        return (self._last_handed_pass, self.proxy_loop_count)
+
     def mark_proxy_failed(self, proxy_config: Dict[str, str]):
         """Mark a proxy as failed (for logging purposes, doesn't affect queue)."""
         try:
@@ -4120,18 +4165,26 @@ class ProxyManager:
     def mask_proxy_for_logging(self, proxy_config: Dict[str, str]) -> str:
         """
         Mask sensitive proxy information for logging.
-        
+
+        Display shows the proxy the way the user entered it —
+        host:port [AUTH] — with NO scheme prefix glued to it. The
+        scheme (HTTP / HTTPS / SOCKS5 / SOCKS4) is internal only:
+        Playwright needs it to know the proxy type, but the user
+        types host:port:username:password, so the log shows
+        host:port. The type is shown separately where it matters
+        ("Auto-detected type HTTP for ...", "Proxy OK: ... (HTTP)").
+
         Args:
             proxy_config: Proxy configuration dictionary
-            
+
         Returns:
             Masked proxy string safe for logging
         """
         if not proxy_config:
             return "No proxy"
-        
+
         server = proxy_config.get('server', '')
-        
+
         # Mask IP address (show only first and last octet)
         parts = server.split('://')
         if len(parts) == 2:
@@ -4143,7 +4196,8 @@ class ProxyManager:
                     host, _, port = address.rpartition(':')
                     masked_host = self._mask_ipv6_host(host)
                     auth_indicator = " [AUTH]" if 'username' in proxy_config else ""
-                    return f"{protocol}://{masked_host}:{port}{auth_indicator}"
+                    # Scheme stripped from the display (see docstring).
+                    return f"{masked_host}:{port}{auth_indicator}"
                 host_port = address.split(':')
                 if len(host_port) == 2:
                     host, port = host_port
@@ -4156,13 +4210,14 @@ class ProxyManager:
                             masked_host = host[:4] + "***"
                     else:
                         masked_host = host[:4] + "***"
-                    
+
                     # Indicate if authentication is used (but don't show credentials)
                     auth_indicator = ""
                     if 'username' in proxy_config:
                         auth_indicator = " [AUTH]"
-                    
-                    return f"{protocol}://{masked_host}:{port}{auth_indicator}"
+
+                    # Scheme stripped from the display (see docstring).
+                    return f"{masked_host}:{port}{auth_indicator}"
 
         # No scheme yet (type not detected): mask the bare host:port the
         # same way so the log still names the proxy instead of falling
@@ -5132,8 +5187,16 @@ class BrowserManager:
                     # Never proceed without it: abort the profile like a
                     # proxy failure instead of leaking the system zone.
                     if proxy_location and proxy_location.get('timezone'):
-                        server = proxy_config.get('server', 'unknown')
-                        self.log_manager.log(f'✓ Proxy selected: {server}')
+                        # Display the proxy the way the user entered it
+                        # (host:port [AUTH]) — never the raw server
+                        # with its scheme prefix glued on. The pass
+                        # note names the loop pass this proxy belongs
+                        # to (Rotating only) — logged after the fetch,
+                        # so it is exact in both modes.
+                        masked = self.proxy_manager.mask_proxy_for_logging(proxy_config)
+                        pass_no, pass_total = self.proxy_manager.current_loop_pass()
+                        pass_note = f' | 🔁 Pass {pass_no} of {pass_total}' if self.proxy_manager.proxy_mode == 'rotating' else ''
+                        self.log_manager.log(f'✓ Proxy selected: {masked}{pass_note}')
                         self.log_manager.log(f'✓ Proxy Location: {proxy_location["country"]} ({proxy_location.get("countryCode", "?")}), IP: {proxy_location["ip"]}')
                         self.log_manager.log(f'✓ Proxy Timezone: {proxy_location["timezone"]}')
                         # Round 21 (S4): geo-consistency validation —
@@ -6419,17 +6482,27 @@ class AutomationWorker(QObject):
             # R19 D (extended): retry on a timeout-class failure only —
             # a slow rotating proxy should not be dropped on one
             # attempt. Other failures (connection refused, auth, DNS)
-            # fail fast.
+            # fail fast. ONE exception: a transient "connection
+            # closed / reset" gets a single extra attempt — a rotating
+            # provider closing excess simultaneous connections (or a
+            # slow exit-node handover) must not kill an entry that
+            # would answer on the next try.
             max_attempts = attempts if attempts is not None else self._PROBE_TIMEOUT_ATTEMPTS
             last_error = ''
-            for attempt in range(1, max_attempts + 1):
+            closed_retried = False
+            for attempt in range(1, max_attempts + 2):
                 try:
                     response = await request_context.get(url, timeout=self._PROBE_TIMEOUT_MS)
                     return response.status < 400, '' if response.status < 400 else f'HTTP {response.status}'
                 except Exception as exc:
                     last_error = str(exc)
                     _msg = last_error.lower()
-                    if attempt < max_attempts and ('timeout' in _msg or 'timed out' in _msg):
+                    if 'timeout' in _msg or 'timed out' in _msg:
+                        if attempt < max_attempts:
+                            continue
+                        return False, last_error
+                    if not closed_retried and ('connection closed' in _msg or 'closed while reading' in _msg or 'connection reset' in _msg):
+                        closed_retried = True
                         continue
                     return False, last_error
             return False, last_error
@@ -6506,7 +6579,7 @@ class AutomationWorker(QObject):
                     proxy_config['server'] = trial['server']
                     proxy_config.pop('detected_scheme', None)
                     masked = self.browser_manager.proxy_manager.mask_proxy_for_logging(proxy_config)
-                    self.emit_log(f'ℹ️ Auto-detected {scheme.upper()} for {masked}')
+                    self.emit_log(f'ℹ️ Auto-detected type {scheme.upper()} for {masked}')
                     return scheme, failures
                 failures[scheme] = self._proxy_failure_reason(detail)
             # All four schemes failed on this target — retry the whole
@@ -6654,16 +6727,53 @@ class AutomationWorker(QObject):
                     return proxy_config, True, ''
             return proxy_config, ok, detail
 
+        # Sequential per-endpoint check: entries sharing one endpoint
+        # (same host:port, different session usernames — the rotating
+        # case) are checked ONE AT A TIME. The old code fired all of
+        # them concurrently (semaphore 15); the provider closed the
+        # excess simultaneous connections ("Connection closed while
+        # reading from the driver") and EVERY entry failed within a
+        # second — even though the same proxies pass an external
+        # checker that tests them one at a time (6 of 9 working).
+        # Different endpoints may still be checked concurrently (up
+        # to 3 at a time); only entries sharing an endpoint serialize.
+        # Grouping is by host:port (scheme stripped), so entries for
+        # the same endpoint in different schemes serialize too.
+        check_by_endpoint: Dict[str, List[Dict[str, str]]] = {}
+        for proxy_config in proxies:
+            server = proxy_config.get('server', '')
+            endpoint = server.split('://', 1)[-1] if '://' in server else server
+            check_by_endpoint.setdefault(endpoint, []).append(proxy_config)
+
+        async def _check_group(entries):
+            group_results = []
+            for proxy_config in entries:
+                group_results.append(await _check(proxy_config))
+            return group_results
+
+        check_sem = asyncio.Semaphore(3)
+
+        async def _bounded_group(entries):
+            async with check_sem:
+                return await _check_group(entries)
+
         # Sweep B7: overall timeout — the per-proxy probes run
-        # concurrently, but a wedged probe must not hold pre-flight
-        # (and ignore Stop) indefinitely. 300 s matches the detection
-        # cap: a slow proxy's retries (15 s x 3 attempts, plus the
-        # mislabel fallback) must fit inside it.
+        # sequentially per endpoint, but a wedged probe must not hold
+        # pre-flight (and ignore Stop) indefinitely. 300 s matches
+        # the detection cap: a slow proxy's retries (15 s x 3
+        # attempts, plus the mislabel fallback) must fit inside it.
+        # Trade-off, stated plainly: a long single-endpoint list of
+        # black-holed (timeout) entries is slower sequentially than
+        # concurrently — but concurrency is exactly what made every
+        # entry fail, so sequential is the only check the provider
+        # accepts; working entries answer in ~0.3 s and refused
+        # ones fail at once.
         try:
-            results = await asyncio.wait_for(
-                asyncio.gather(*[_bounded(_check(item)) for item in proxies]),
+            grouped = await asyncio.wait_for(
+                asyncio.gather(*[_bounded_group(entries) for entries in check_by_endpoint.values()]),
                 timeout=300,
             )
+            results = [item for group in grouped for item in group]
         except asyncio.TimeoutError:
             self.emit_log('✗ Proxy pre-flight timed out while testing proxies (300 s) — aborting run; check the proxies.', 'ERROR')
             return False
@@ -10881,9 +10991,11 @@ class AutomationWorker(QObject):
                             break
                         masked = proxy_manager.mask_proxy_for_logging(current_proxy)
                         remaining_after = proxy_manager.get_remaining_proxies()
+                        pass_no, pass_total = proxy_manager.current_loop_pass()
+                        pass_note = f' | 🔁 Pass {pass_no} of {pass_total}' if proxy_manager.proxy_mode == 'rotating' else ''
                         self.emit_log(
                             f'[Browser {browser_index}] 🟢 Launching browser | '
-                            f'🔷 Proxy: {masked} | 📊 Remaining proxies: {remaining_after}'
+                            f'🔷 Proxy: {masked} | 📊 Remaining proxies: {remaining_after}{pass_note}'
                         )
                 else:
                     self.emit_log(f'[Browser {browser_index}] 🟢 Launching browser (no proxy)')
@@ -11691,7 +11803,11 @@ class AutomationWorker(QObject):
             engines_str = ', '.join(dict.fromkeys(selected_browser_engines))
             self.emit_log(f'✓ Browser engine(s): {engines_str}')
             if proxy_manager.proxy_enabled and proxy_manager.get_proxy_count() > 0:
-                self.emit_log(f'✓ Proxy mode: Will continue until all {proxy_manager.get_proxy_count()} proxies consumed')
+                _proxy_total = proxy_manager.get_proxy_count()
+                if proxy_manager.proxy_mode == 'rotating' and proxy_manager.proxy_loop_count > 1:
+                    self.emit_log(f'✓ Proxy mode: Will continue until all {_proxy_total} proxies consumed × {proxy_manager.proxy_loop_count} passes ({_proxy_total * proxy_manager.proxy_loop_count} proxy uses)')
+                else:
+                    self.emit_log(f'✓ Proxy mode: Will continue until all {_proxy_total} proxies consumed')
             else:
                 self.emit_log(f'✓ No-proxy mode: Will run continuously until stopped')
             self.emit_log(f'━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━')
