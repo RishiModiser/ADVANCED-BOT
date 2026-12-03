@@ -101,12 +101,12 @@ class ActivationDialog(QDialog):
     def _build_ui(self, logo_path: Optional[Path]) -> None:
         self.setStyleSheet(
             """
-            QDialog { background: #f7f8fa; color: #1a1d21; border-top: 4px solid #0f766e; }
+            QDialog { background: #f8fafc; color: #1f2937; border-top: 4px solid #0f766e; }
             QLabel#eyebrow { color: #0f766e; font-size: 11px; letter-spacing: 1px; }
             QLabel#title { color: #1f2937; font-size: 24px; font-weight: 700; }
             QLabel#status { color: #6b7280; font-size: 12px; }
             QLineEdit {
-                background: #ffffff; color: #1a1d21; border: 1px solid #d0d0d0;
+                background: #ffffff; color: #1f2937; border: 1px solid #cbd5e1;
                 border-radius: 10px; padding: 13px; font-size: 14px;
             }
             QLineEdit:focus { border: 1px solid #0f766e; background: #f0fdfa; }
@@ -119,8 +119,8 @@ class ActivationDialog(QDialog):
             QPushButton:disabled { background: #e5e7eb; color: #9ca3af; }
             QPushButton#toggle { background: transparent; color: #0f766e; min-width: 65px; padding: 4px; }
             QPushButton#toggle:hover { background: #e6f4f2; }
-            QProgressBar { background: #e5e7eb; border: 0; border-radius: 2px; }
-            QProgressBar::chunk { background: #0f766e; border-radius: 2px; }
+            QProgressBar { background: #e2e8f0; border: 0; border-radius: 4px; }
+            QProgressBar::chunk { background: #0f766e; border-radius: 4px; }
             """
         )
         layout = QVBoxLayout(self)
@@ -224,7 +224,7 @@ class ActivationDialog(QDialog):
 
     def _set_status(self, message: str, error: bool) -> None:
         self.status_label.setText(message)
-        self.status_label.setStyleSheet("color: #b91c1c;" if error else "")
+        self.status_label.setStyleSheet("color: #dc2626;" if error else "")
 
     def _set_error(self, message: str, retry: bool = False) -> None:
         self._set_status(message, error=True)

@@ -302,7 +302,7 @@ class _DownloadRow(QWidget):
         self._bar.setVisible(False)
         self._bar.setTextVisible(True)
         self._bar.setStyleSheet(
-            "QProgressBar { border: 1px solid #d1d5db; border-radius: 6px; "
+            "QProgressBar { border: 1px solid #cbd5e1; border-radius: 6px; "
             "height: 14px; text-align: center; font-size: 11px; }"
             "QProgressBar::chunk { background-color: #0f766e; border-radius: 4px; }"
         )
