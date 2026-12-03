@@ -532,6 +532,9 @@ class LogManager:
 
     def __init__(self):
         self.logs = []
+        # Sweep L1: worker thread appends while the GUI thread can
+        # clear() — guard the list with a lock (log/clear/get only).
+        self._logs_lock = threading.Lock()
         self.max_logs = 1000
         self.file_logger = None
         self._file_handler = None
@@ -609,9 +612,10 @@ class LogManager:
         timestamp = datetime.now().strftime('%Y-%m-%d %H:%M:%S')
         log_entry = f'[{timestamp}] [{level}] {message}'
         
-        self.logs.append(log_entry)
-        if len(self.logs) > self.max_logs:
-            self.logs.pop(0)
+        with self._logs_lock:
+            self.logs.append(log_entry)
+            if len(self.logs) > self.max_logs:
+                self.logs.pop(0)
         
         # Log to file
         if level == 'ERROR':
@@ -625,11 +629,13 @@ class LogManager:
     
     def get_logs(self) -> List[str]:
         """Get all log entries."""
-        return self.logs.copy()
+        with self._logs_lock:
+            return self.logs.copy()
     
     def clear_logs(self):
         """Clear all log entries."""
-        self.logs.clear()
+        with self._logs_lock:
+            self.logs.clear()
 
 
 # ============================================================================
@@ -5197,14 +5203,19 @@ class BrowserManager:
                         "Where-Object { $_.CommandLine -and $_.CommandLine.IndexOf($root, [System.StringComparison]::OrdinalIgnoreCase) -ge 0 }; "
                         "$procs.Count"
                     )
-                    result = subprocess.run(
+                    # Sweep B7: blocking PowerShell inside async def
+                    # stalls the worker loop (Stop cannot be scheduled
+                    # while it runs) — run it in a thread.
+                    result = await asyncio.to_thread(
+                        subprocess.run,
                         ["powershell", "-NoProfile", "-NonInteractive", "-Command", script],
                         capture_output=True, text=True, timeout=10,
                         creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
                     )
                     remaining = int((result.stdout or "0").strip().split()[-1])
                 else:
-                    result = subprocess.run(
+                    result = await asyncio.to_thread(
+                        subprocess.run,
                         ["pgrep", "-f", profiles_root],
                         capture_output=True, text=True, timeout=10,
                     )
@@ -5243,6 +5254,10 @@ class AutomationWorker(QObject):
 
     log_signal = Signal(str)
     finished_signal = Signal()
+    # Sweep L4: (done, total) progress. Total is the proxy count when
+    # proxies bound the run, else 0 (indeterminate). Signal + emission
+    # only — no UI consumes it yet and none is invented here.
+    progress_signal = Signal(int, int)
 
     # H8: never random-click elements whose href/text matches these, and
     # never click anything that navigates off-domain.
@@ -5262,8 +5277,9 @@ class AutomationWorker(QObject):
         self.browser_manager.imported_useragents = config.get('imported_useragents', [])
         self.browser_manager.imported_cookies = config.get('imported_cookies', [])
         self.active_tasks = []     # Track all active async tasks for immediate cancellation
-        self.active_browsers = []  # Track open browser contexts (one per window) for stop cleanup
-        self.active_contexts = []  # Alias for active_browsers; both reference the same context objects
+        # Sweep B1: set by stop() when the worker thread/loop does not
+        # exist yet; run_automation() checks it before setting running.
+        self._stop_requested = False
         self._slot_contexts: Dict[int, Tuple[Any, str]] = {}  # Round 20 (S2): slot_num -> (live context, device) for re-tiling
         self.active_pages = []     # Track open pages for stop cleanup
         self._zoom_listener_context_ids = set()
@@ -5273,10 +5289,16 @@ class AutomationWorker(QObject):
         # purge exactly that context's zoom tasks/listeners.
         self._zoom_page_context_ids = {}
         self._event_loop = None  # H9: worker event loop, set in run()
-        self._captcha_unsolved = False  # H6: set when a CAPTCHA is detected but not solved
-        self._visit_proxy_failed = False  # B1: set when a visit dies on a proxy error
-        self._search_open_failed = False  # set when a search engine never opens (about:blank bug)
-        self._search_via_search = False  # S1: set when the target was reached from search results
+        # Sweep B4: per-visit outcome flags MUST be per-slot dicts
+        # keyed by slot/profile number — single shared booleans let
+        # concurrent slots corrupt each other's results (unsolved
+        # CAPTCHA read as solved, wrong proxy rotated). Same names as
+        # the FIX-PLAN shared contract; worker-part2 converts the
+        # read/write sites in L7000-9827.
+        self._captcha_unsolved_by_slot: Dict[int, bool] = {}  # H6: CAPTCHA detected but not solved
+        self._visit_proxy_failed_by_slot: Dict[int, bool] = {}  # B1: visit died on a proxy error
+        self._search_open_failed_by_slot: Dict[int, bool] = {}  # search engine never opened (about:blank bug)
+        self._search_via_search_by_slot: Dict[int, bool] = {}  # S1: target reached from search results
         self._slot_exit_reason: Dict[int, str] = {}  # B2: slot_num -> 'failures' | 'proxies' | 'stopped'
         # R19 A: last profile error per slot, so the slot loop can tell
         # a user-closed browser (TargetClosedError) from a real failure.
@@ -5312,17 +5334,64 @@ class AutomationWorker(QObject):
             return 'proxy connection failed'
         return (detail[:100] if detail else 'unknown error')
 
-    def _mark_visit_proxy_failed(self, context) -> None:
+    def _mark_visit_proxy_failed(self, context, slot_num: Optional[int] = None) -> None:
         """Record that the current visit died on a proxy error.
 
         Marks the proxy failed in the manager and flags the visit, so
         the visit layer raises a proxy error instead of returning False
         (which would make the slot retry the SAME dead proxy).
+        Sweep B4: the flag is per-slot — a shared boolean let one
+        slot consume another slot's proxy failure.
         """
         proxy_config = getattr(context, '_proxy_config', None)
         if proxy_config:
             self.browser_manager.proxy_manager.mark_proxy_failed(proxy_config)
-        self._visit_proxy_failed = True
+        slot = self._resolve_slot_num(slot_num, context=context)
+        self._visit_proxy_failed_by_slot[slot] = True
+
+    def _slot_num_for_context(self, context) -> int:
+        """Map a live browser context back to its slot number.
+
+        Sweep B4: the per-slot flag dicts are keyed by slot/profile
+        number; a context not in the live-slot map resolves to 0
+        (unknown slot) instead of raising.
+        """
+        if context is None:
+            return 0
+        for slot_num, (live_context, _device) in self._slot_contexts.items():
+            if live_context is context:
+                return slot_num
+        return 0
+
+    def _resolve_slot_num(self, slot_num: Optional[int], context=None, page=None) -> int:
+        """Resolve the per-slot flag key: an explicit number wins,
+        else the live-context map, else 0 (unknown slot)."""
+        if slot_num is not None:
+            return slot_num
+        ctx = context
+        if ctx is None and page is not None:
+            ctx = getattr(page, 'context', None)
+        return self._slot_num_for_context(ctx)
+
+    def _emit_progress(self, done: int) -> None:
+        """Emit progress_signal (done, total).
+
+        Sweep L4: the total is a real visit total only when proxies
+        bound the run (proxy count); with proxies disabled the run is
+        unbounded, so total is 0 (indeterminate). No UI consumes this
+        yet — signal + emission only, no UI invented.
+        """
+        total = 0
+        pm = getattr(getattr(self, 'browser_manager', None), 'proxy_manager', None)
+        if pm is not None and getattr(pm, 'proxy_enabled', False):
+            try:
+                total = int(pm.get_proxy_count() or 0)
+            except (AttributeError, TypeError, ValueError):
+                total = 0
+        try:
+            self.progress_signal.emit(int(done), total)
+        except Exception:
+            pass
 
     async def _probe_proxy(self, proxy_config: Dict[str, str]):
         """Test ONE proxy config through Playwright (no browser window).
@@ -5433,7 +5502,16 @@ class AutomationWorker(QObject):
         # never probed here (their mislabel fallback is in _check below).
         unknown = [p for p in proxies if p.get('detected_scheme') == 'unknown']
         if unknown:
-            await asyncio.gather(*[self._detect_proxy_scheme(p) for p in unknown])
+            # Sweep B7: overall timeout — scheme detection alone is up
+            # to 3 schemes x 2 attempts x 8 s per proxy.
+            try:
+                await asyncio.wait_for(
+                    asyncio.gather(*[self._detect_proxy_scheme(p) for p in unknown]),
+                    timeout=180,
+                )
+            except asyncio.TimeoutError:
+                self.emit_log('✗ Proxy pre-flight timed out during proxy-type detection (180 s) — aborting run; check the proxies.', 'ERROR')
+                return False
         # A proxy whose type could not be detected (none of HTTP, HTTPS
         # or SOCKS5 answered) is dead — drop it here with a clear log.
         # The regular check below needs a scheme to test with, so it
@@ -5484,7 +5562,17 @@ class AutomationWorker(QObject):
                     return proxy_config, True, ''
             return proxy_config, ok, detail
 
-        results = await asyncio.gather(*[_check(item) for item in proxies])
+        # Sweep B7: overall timeout — the per-proxy probes run
+        # concurrently, but a wedged probe must not hold pre-flight
+        # (and ignore Stop) indefinitely.
+        try:
+            results = await asyncio.wait_for(
+                asyncio.gather(*[_check(item) for item in proxies]),
+                timeout=180,
+            )
+        except asyncio.TimeoutError:
+            self.emit_log('✗ Proxy pre-flight timed out while testing proxies (180 s) — aborting run; check the proxies.', 'ERROR')
+            return False
         working = []
         dead = []
         for proxy_config, ok, detail in results:
@@ -5517,6 +5605,9 @@ class AutomationWorker(QObject):
     # _run_slot_pool). 100 still bounds a deterministically failing
     # slot in no-proxy mode (there is no proxy list to drain there).
     MAX_SLOT_REPLACEMENTS = 100
+
+    # Sweep B8: overall budget for one search visit (seconds).
+    SEARCH_VISIT_TIMEOUT_S = 300
 
     async def _run_slot_pool(self, make_slot, num_concurrent: int) -> None:
         """Run exactly N browser slots, respawning failed ones.
@@ -5551,11 +5642,16 @@ class AutomationWorker(QObject):
         for slot_num in range(1, requested + 1):
             _spawn(slot_num)
         self.emit_log(f'✓ Created {len(tasks)} browser slots (requested {requested})')
+        self._emit_progress(0)  # Sweep L4: progress starts at 0/total
 
         # Let the first wave open (interruptible so an instant Stop is
         # not delayed), then report the REAL open-window count.
         for _ in range(10):
             if not self.running:
+                break
+            # Sweep L2: break as soon as the first wave is fully open
+            # instead of always waiting the full 5 s.
+            if len(self.browser_manager.active_contexts) >= requested:
                 break
             await asyncio.sleep(0.5)
         opened = len(self.browser_manager.active_contexts)
@@ -5566,6 +5662,9 @@ class AutomationWorker(QObject):
             # instead of false-alarming on the one-shot count.
             for _ in range(10):
                 if not self.running:
+                    break
+                # Sweep L2: same early break on the re-check.
+                if len(self.browser_manager.active_contexts) >= requested:
                     break
                 await asyncio.sleep(0.5)
             opened = len(self.browser_manager.active_contexts)
@@ -5652,7 +5751,19 @@ class AutomationWorker(QObject):
                     await self.retile_live_windows()
                 # 'stopped': no respawn, no re-tile (the run is ending).
         if tasks:
-            await asyncio.gather(*tasks, return_exceptions=True)
+            # Sweep B12: never wait unboundedly for the slowest slot —
+            # cap the drain at 10 s, then cancel-and-abandon so
+            # finished_signal is not delayed until a slot ends naturally.
+            try:
+                await asyncio.wait_for(asyncio.gather(*tasks, return_exceptions=True), timeout=10)
+            except asyncio.TimeoutError:
+                still = [t for t in tasks if not t.done()]
+                for task in still:
+                    task.cancel()
+                self.emit_log(
+                    f'⚠ Slot pool: {len(still)} slot(s) still running after 10 s — abandoning them so the run can finish',
+                    'WARNING',
+                )
         # Round 20 (S2): the run is over — drop the re-tile map so no
         # stale (closed) context is ever re-tiled by a later run.
         self._slot_contexts.clear()
@@ -6248,19 +6359,43 @@ class AutomationWorker(QObject):
     async def _stop_all(self):
         """Cancel every pending task on the worker loop, then close all
         browsers. Runs on the worker loop (scheduled by stop())."""
+        # Sweep B5: cancel-then-gather in a loop until no pending tasks
+        # remain (tasks created after the first snapshot — a slot
+        # respawn, a zoom task, a close task spawned in a cancelled
+        # task's finally — must be cancelled too), bounded by one
+        # overall 10 s budget. A timeout is genuinely reported, never
+        # swallowed: the old `except Exception: pass` hid it.
+        deadline = time.monotonic() + 10
         try:
-            pending = [
-                task for task in asyncio.all_tasks()
-                if task is not asyncio.current_task() and not task.done()
-            ]
-            for task in pending:
-                task.cancel()
-            if pending:
-                await asyncio.wait_for(
-                    asyncio.gather(*pending, return_exceptions=True), timeout=10
-                )
-        except Exception:
-            pass
+            while True:
+                pending = [
+                    task for task in asyncio.all_tasks()
+                    if task is not asyncio.current_task() and not task.done()
+                ]
+                if not pending:
+                    break
+                for task in pending:
+                    task.cancel()
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    self.emit_log(
+                        f'⚠ Stop timed out: {len(pending)} task(s) still cancelling after 10 s — proceeding to force-close',
+                        'WARNING',
+                    )
+                    break
+                try:
+                    await asyncio.wait_for(
+                        asyncio.gather(*pending, return_exceptions=True), timeout=remaining
+                    )
+                except asyncio.TimeoutError:
+                    still = [t for t in pending if not t.done()]
+                    self.emit_log(
+                        f'⚠ Stop timed out: {len(still)} task(s) did not finish cancelling within 10 s — proceeding to force-close',
+                        'WARNING',
+                    )
+                    break
+        except Exception as exc:
+            self.emit_log(f'Stop cancellation error: {exc}', 'WARNING')
         try:
             await self.browser_manager.force_close_all()
         except Exception:
@@ -6280,14 +6415,24 @@ class AutomationWorker(QObject):
 
     def stop(self):
         """Stop the automation immediately and forcefully."""
+        # Sweep B1: record the request FIRST — if the worker thread has
+        # not started yet there is no event loop to schedule _stop_all
+        # on, and run_automation() must see this flag instead of
+        # unconditionally setting running=True.
+        self._stop_requested = True
         self.running = False
         self.emit_log('━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━')
         self.emit_log('🛑 STOP REQUESTED - Immediately stopping all concurrent browsers')
         self.emit_log('━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━')
         
         # Cancel all active tasks immediately without waiting
+        # Sweep B2: iterate a snapshot — _run_slot_pool mutates
+        # active_tasks on the worker thread while stop() runs on the
+        # GUI thread; iterating the live list can raise RuntimeError
+        # ("list changed size during iteration") and abort Stop before
+        # the force-close is even scheduled.
         cancelled_count = 0
-        for task in self.active_tasks:
+        for task in list(self.active_tasks):
             if not task.done():
                 task.cancel()
                 cancelled_count += 1
@@ -6304,7 +6449,19 @@ class AutomationWorker(QObject):
             # force-close all browsers) on the worker loop. Nothing
             # relaunches after this: every launch site re-checks the
             # running flag before opening a browser.
-            asyncio.run_coroutine_threadsafe(self._stop_all(), loop)
+            # Sweep B5: keep the future and report its exception via
+            # a done-callback — a failed Stop must never be silent.
+            stop_future = asyncio.run_coroutine_threadsafe(self._stop_all(), loop)
+            def _on_stop_done(fut):
+                try:
+                    exc = fut.exception()
+                except asyncio.CancelledError:
+                    return
+                except Exception:
+                    return
+                if exc is not None:
+                    self.emit_log(f'✗ Stop failed: {exc}', 'ERROR')
+            stop_future.add_done_callback(_on_stop_done)
             self.emit_log('✓ Force-close requested for all browsers')
         else:
             self.emit_log('⚠ No running worker event loop — browsers may stay open', 'WARNING')
@@ -6386,7 +6543,8 @@ class AutomationWorker(QObject):
     
     async def handle_referral_visit(self, page: Page, target_url: str, referral_sources: List[str], 
                                      utm_medium: str = 'social', utm_campaign: str = '', 
-                                     utm_term: str = '', utm_content: str = ''):
+                                     utm_term: str = '', utm_content: str = '',
+                                     slot_num: Optional[int] = None):
         """Handle referral visit - simulate traffic from social media referral URLs with UTM parameters.
         
         Creates realistic referral patterns using platform-specific referral URLs
@@ -6400,18 +6558,29 @@ class AutomationWorker(QObject):
             utm_campaign: UTM campaign name
             utm_term: Optional UTM term
             utm_content: Optional UTM content
+
+        Returns:
+            'referral' when the referrer was sent and verified,
+            'direct' when the visit landed but the referrer was not
+            sent (direct fallback — count as fallback, never as a
+            referral success), 'failed' when nothing was visited.
+            Navigation errors still raise (callers treat them as a
+            failed visit).
         """
         # M8: validate inputs before launching. No target URL means there is
         # nothing to visit; no referral source falls back to a direct visit
         # with a warning instead of crashing on random.choice([]).
         if not target_url:
             self.emit_log('Referral visit aborted: target URL is empty', 'ERROR')
-            return
+            return 'failed'
         if not referral_sources:
             self.emit_log('⚠ No referral sources configured — falling back to direct visit', 'WARNING')
+            # Sweep B11: stop gate before the fallback navigation.
+            if not self.running:
+                return 'failed'
             await page.goto(target_url, wait_until='domcontentloaded', timeout=60000)
             await asyncio.sleep(random.uniform(3, 5))
-            return
+            return 'direct'
 
         # Randomly select one referral source
         referrer = random.choice(referral_sources)
@@ -6454,6 +6623,11 @@ class AutomationWorker(QObject):
             referrer_sent = False
             self.emit_log(f'Navigating to target with {referrer.capitalize()} as referrer...')
 
+            # Sweep B11: stop gate before the initial navigation.
+            if not self.running:
+                self.emit_log('Stop requested — aborting referral visit before navigation', 'INFO')
+                return 'failed'
+
             # Navigate to target URL with referer header set and UTM parameters
             # This simulates clicking a link from the referral source without the redirect loop
             try:
@@ -6467,7 +6641,7 @@ class AutomationWorker(QObject):
                 # F3: a dead proxy must abort at once — retrying on the
                 # same proxy only burns time.
                 if self._is_proxy_error(nav_error):
-                    self._mark_visit_proxy_failed(page.context)
+                    self._mark_visit_proxy_failed(page.context, slot_num=slot_num)
                     raise
                 error_msg = str(nav_error)
                 if 'ERR_TOO_MANY_REDIRECTS' in error_msg or 'net::ERR' in error_msg:
@@ -6475,6 +6649,10 @@ class AutomationWorker(QObject):
                     # F1: retry WITH the referer — a fallback without it
                     # lands as direct traffic and must never be logged
                     # as a referral success.
+                    # Sweep B11: stop gate before the retry navigation.
+                    if not self.running:
+                        self.emit_log('Stop requested — aborting referral visit before retry navigation', 'INFO')
+                        return 'failed'
                     try:
                         response = await page.goto(
                             target_url_with_utm,
@@ -6484,10 +6662,14 @@ class AutomationWorker(QObject):
                         )
                     except Exception as retry_error:
                         if self._is_proxy_error(retry_error):
-                            self._mark_visit_proxy_failed(page.context)
+                            self._mark_visit_proxy_failed(page.context, slot_num=slot_num)
                             raise
                         # Last resort: direct visit, logged honestly as
                         # direct — never as a referral success.
+                        # Sweep B11: stop gate before the last-resort navigation.
+                        if not self.running:
+                            self.emit_log('Stop requested — aborting referral visit before last-resort navigation', 'INFO')
+                            return 'failed'
                         await page.goto(target_url_with_utm, wait_until='domcontentloaded', timeout=60000)
                         self.emit_log('⚠ Referrer could not be sent — visit landed as direct traffic, not a referral', 'WARNING')
                     else:
@@ -6532,14 +6714,15 @@ class AutomationWorker(QObject):
 
             if referrer_sent:
                 self.emit_log(f'✓ Successfully landed on target site via {referrer.capitalize()} referral')
-            else:
-                self.emit_log('✓ Landed on target site (direct visit — referrer was not sent)')
+                return 'referral'
+            self.emit_log('✓ Landed on target site (direct visit — referrer was not sent)')
+            return 'direct'
             
         except Exception as e:
             self.emit_log(f'Error during referral visit: {e}', 'ERROR')
             raise
     
-    async def detect_and_solve_captcha(self, page: Page) -> bool:
+    async def detect_and_solve_captcha(self, page: Page, slot_num: Optional[int] = None) -> bool:
         """Detect a CAPTCHA and attempt only the visible checkbox click.
 
         There is no automated CAPTCHA solver here: this only clicks the
@@ -6547,8 +6730,9 @@ class AutomationWorker(QObject):
         Returns True only when a CAPTCHA was detected and is no longer
         visible afterwards. Returns False both when no CAPTCHA is found
         and when a CAPTCHA is still present (unsolved) — in the latter
-        case `self._captcha_unsolved` is set so the caller can abort or
-        pause the visit instead of proceeding as if it were solved.
+        case `self._captcha_unsolved_by_slot[slot]` is set so the
+        caller can abort or pause the visit instead of proceeding as
+        if it were solved.
 
         Args:
             page: The Playwright page object to check for CAPTCHA
@@ -6557,7 +6741,9 @@ class AutomationWorker(QObject):
             bool: True only if a CAPTCHA was detected and is now gone
         """
         # H6: reset per call; True means "detected but NOT solved".
-        self._captcha_unsolved = False
+        # Sweep B4: per-slot dict — concurrent slots must not share it.
+        slot = self._resolve_slot_num(slot_num, page=page)
+        self._captcha_unsolved_by_slot[slot] = False
         # M5: specific Playwright exceptions for the selector checks below.
         from playwright.async_api import Error as PlaywrightError, TimeoutError as PlaywrightTimeoutError
         try:
@@ -6626,7 +6812,12 @@ class AutomationWorker(QObject):
                     
                     # Verify if CAPTCHA was solved by checking if it's still present
                     still_present = False
-                    for selector in captcha_selectors[:3]:  # Check main selectors
+                    # Sweep B9: re-check ALL 9 detection selectors, not
+                    # just the first 3 — a CAPTCHA detected via
+                    # [class*="recaptcha"], div.g-recaptcha, #recaptcha
+                    # or .captcha-container used to be reported solved
+                    # while still on the page.
+                    for selector in captcha_selectors:
                         try:
                             element = await page.query_selector(selector)
                             if element and await element.is_visible():
@@ -6641,13 +6832,13 @@ class AutomationWorker(QObject):
                         return True
                     # H6: never report success when the challenge is still
                     # there — flag it unsolved so the caller aborts the visit.
-                    self._captcha_unsolved = True
+                    self._captcha_unsolved_by_slot[slot] = True
                     self.emit_log('✗ CAPTCHA still present — NOT solved; visit must be aborted/paused', 'ERROR')
                     return False
 
                 except Exception as e:
                     self.emit_log(f'Error processing CAPTCHA: {e}', 'WARNING')
-                    self._captcha_unsolved = True
+                    self._captcha_unsolved_by_slot[slot] = True
                     return False
             
             return False
@@ -6683,7 +6874,31 @@ class AutomationWorker(QObject):
             return None
         return new_page
 
-    async def handle_search_visit(self, context: BrowserContext, target_domain: str, keyword: str, search_engine: str = 'Google'):
+    async def handle_search_visit(self, context: BrowserContext, target_domain: str, keyword: str, search_engine: str = 'Google',
+                                  slot_num: Optional[int] = None):
+        """Handle search visit - search on selected engine, find target domain, and click it.
+
+        Sweep B8: the whole visit is capped by one overall timeout
+        (SEARCH_VISIT_TIMEOUT_S); a visit that exceeds it is aborted
+        and reported as a failed (never-opened) search visit instead
+        of pinning the slot for minutes.
+        """
+        slot = self._resolve_slot_num(slot_num, context=context)
+        try:
+            return await asyncio.wait_for(
+                self._handle_search_visit_impl(context, target_domain, keyword, search_engine, slot_num=slot),
+                timeout=self.SEARCH_VISIT_TIMEOUT_S,
+            )
+        except asyncio.TimeoutError:
+            self.emit_log(
+                f'Search visit exceeded the {self.SEARCH_VISIT_TIMEOUT_S}s overall budget — aborting visit',
+                'ERROR',
+            )
+            self._search_open_failed_by_slot[slot] = True
+            return None
+
+    async def _handle_search_visit_impl(self, context: BrowserContext, target_domain: str, keyword: str, search_engine: str = 'Google',
+                                        slot_num: Optional[int] = None):
         """Handle search visit - search on selected engine, find target domain, and click it.
         
         New implementation with multi-engine support:
@@ -6808,6 +7023,9 @@ class AutomationWorker(QObject):
             except Exception as consent_error:
                 self.emit_log(f'Consent-redirect handling error: {consent_error}', 'WARNING')
             for _ in range(10):
+                # Sweep B8: stop gate inside the consent-redirect poll.
+                if not self.running:
+                    return 'blocked'
                 await asyncio.sleep(1)
                 host = (urlparse(page.url).hostname or '').lower()
                 if host != 'consent.google.com':
@@ -6860,10 +7078,27 @@ class AutomationWorker(QObject):
         else:
             self.emit_log('[INFO] Search visit with a direct connection (no proxy)')
         
+        # Sweep B4: per-slot flags — resolve this visit's slot once
+        # (from the caller, or via the live-context map) and use it
+        # for every flag read/write below.
+        slot = self._resolve_slot_num(slot_num, context=context)
+
+        async def _abort_if_stopped() -> bool:
+            """True when Stop was pressed (search page already closed).
+
+            Sweep B8 stop gate, shared by every retry/attempt below.
+            """
+            if self.running:
+                return False
+            self.emit_log('Stop requested — aborting search visit', 'INFO')
+            self._search_open_failed_by_slot[slot] = True
+            await page.close()
+            return True
+
         # S1: reset the per-visit flags the caller reads — a stale True
         # from an earlier visit would mislabel this one.
-        self._search_open_failed = False
-        self._search_via_search = False
+        self._search_open_failed_by_slot[slot] = False
+        self._search_via_search_by_slot[slot] = False
 
         # Create a NEW page/tab for search engine
         self.emit_log(f'Creating new tab for {search_engine}...')
@@ -6903,6 +7138,9 @@ class AutomationWorker(QObject):
                 if _search_proxy else 'direct connection'
             )
             for nav_attempt in range(1, max_nav_retries + 1):
+                # Sweep B8: stop gate before each open attempt.
+                if await _abort_if_stopped():
+                    return None
                 self.emit_log(f'Opening {search_engine}... (attempt {nav_attempt}/{max_nav_retries})')
                 try:
                     await page.goto(start_url, wait_until='domcontentloaded', timeout=30000)
@@ -6913,7 +7151,7 @@ class AutomationWorker(QObject):
                         # retry just reloads the browser's
                         # ERR_PROXY_CONNECTION_FAILED page. Abort the visit
                         # at once and let the slot move to the next proxy.
-                        self._mark_visit_proxy_failed(context)
+                        self._mark_visit_proxy_failed(context, slot_num=slot)
                         self.emit_log(f'Proxy failed while opening {search_engine} via {_nav_proxy_label} — aborting visit, no retry. {nav_err} | {await _page_state()}', 'ERROR')
                         break
                     err_text = str(nav_err).lower()
@@ -6946,7 +7184,7 @@ class AutomationWorker(QObject):
                 # and the slot then retries the SAME proxy 3x, each
                 # time a new browser sitting on about:blank.
                 if _search_proxy:
-                    self._mark_visit_proxy_failed(context)
+                    self._mark_visit_proxy_failed(context, slot_num=slot)
                     _nav_reason = (
                         f'{max_nav_retries} consecutive navigation timeouts'
                         if nav_timeout_count >= max_nav_retries
@@ -6965,7 +7203,7 @@ class AutomationWorker(QObject):
                         f'{await _page_state()}',
                         'ERROR',
                     )
-                self._search_open_failed = True
+                self._search_open_failed_by_slot[slot] = True
                 await page.close()
                 return None
 
@@ -6982,9 +7220,9 @@ class AutomationWorker(QObject):
             if search_engine == 'Google' and await _google_block_state() == 'blocked':
                 # R19 H2: flag the failure (and rotate the proxy) so
                 # the caller never mislabels it "target not found".
-                self._search_open_failed = True
+                self._search_open_failed_by_slot[slot] = True
                 if _search_proxy:
-                    self._mark_visit_proxy_failed(context)
+                    self._mark_visit_proxy_failed(context, slot_num=slot)
                 await page.close()
                 return None
             # R19 H3 (early): catch a block/CAPTCHA interstitial —
@@ -6998,10 +7236,13 @@ class AutomationWorker(QObject):
                     f'{search_engine} is showing a block/CAPTCHA page — aborting visit, no retry. {await _page_state()}',
                     'ERROR',
                 )
-                self._search_open_failed = True
+                self._search_open_failed_by_slot[slot] = True
                 if _search_proxy:
-                    self._mark_visit_proxy_failed(context)
+                    self._mark_visit_proxy_failed(context, slot_num=slot)
                 await page.close()
+                return None
+            # Sweep B8: stop gate before the direct-results wait.
+            if await _abort_if_stopped():
                 return None
             if direct_search_url:
                 for selector in engine_config['results_selector']:
@@ -7019,6 +7260,9 @@ class AutomationWorker(QObject):
                     )
             
             if not direct_results_ready:
+                # Sweep B8: stop gate before the homepage-typing fallback.
+                if await _abort_if_stopped():
+                    return None
                 if direct_search_url:
                     # Fall back to the homepage-typing path.
                     try:
@@ -7028,9 +7272,9 @@ class AutomationWorker(QObject):
                         # it and rotate the proxy (not only on a proxy
                         # error: any failed fallback nav means this
                         # proxy + engine combination is not opening).
-                        self._search_open_failed = True
+                        self._search_open_failed_by_slot[slot] = True
                         if _search_proxy:
-                            self._mark_visit_proxy_failed(context)
+                            self._mark_visit_proxy_failed(context, slot_num=slot)
                         self.emit_log(f'Homepage fallback navigation failed: {fallback_nav_error} | {await _page_state()}', 'ERROR')
                         await page.close()
                         return None
@@ -7039,9 +7283,9 @@ class AutomationWorker(QObject):
                         # R19 H2: flag the failure (and rotate the
                         # proxy) so the caller never mislabels it
                         # "target not found".
-                        self._search_open_failed = True
+                        self._search_open_failed_by_slot[slot] = True
                         if _search_proxy:
-                            self._mark_visit_proxy_failed(context)
+                            self._mark_visit_proxy_failed(context, slot_num=slot)
                         await page.close()
                         return None
                 # Handle consent popups first via the scoped ConsentManager
@@ -7084,9 +7328,9 @@ class AutomationWorker(QObject):
                     )
                     # R19 H2: flag the failure (and rotate the proxy)
                     # so the caller never mislabels it "target not found".
-                    self._search_open_failed = True
+                    self._search_open_failed_by_slot[slot] = True
                     if _search_proxy:
-                        self._mark_visit_proxy_failed(context)
+                        self._mark_visit_proxy_failed(context, slot_num=slot)
                     await page.close()
                     return None
 
@@ -7095,6 +7339,9 @@ class AutomationWorker(QObject):
                 max_retries = 3
             
                 for retry in range(max_retries):
+                    # Sweep B8: stop gate before each search-box retry.
+                    if await _abort_if_stopped():
+                        return None
                     for selector in engine_config['search_box_selectors']:
                         try:
                             # Wait for selector and ensure it's visible
@@ -7129,19 +7376,22 @@ class AutomationWorker(QObject):
                         # R19 H2: flag the failure (and rotate the
                         # proxy) so the caller never mislabels it
                         # "target not found".
-                        self._search_open_failed = True
+                        self._search_open_failed_by_slot[slot] = True
                         if _search_proxy:
-                            self._mark_visit_proxy_failed(context)
+                            self._mark_visit_proxy_failed(context, slot_num=slot)
                         await page.close()
                         return None
                     if search_engine == 'Google' and await _google_block_state() == 'blocked':
                         # R19 H2: flag the failure (and rotate the
                         # proxy) so the caller never mislabels it
                         # "target not found".
-                        self._search_open_failed = True
+                        self._search_open_failed_by_slot[slot] = True
                         if _search_proxy:
-                            self._mark_visit_proxy_failed(context)
+                            self._mark_visit_proxy_failed(context, slot_num=slot)
                         await page.close()
+                        return None
+                    # Sweep B8: stop gate before the one reload.
+                    if await _abort_if_stopped():
                         return None
                     reload_used = True
                     self.emit_log('Attempting one final page reload...')
@@ -7166,9 +7416,9 @@ class AutomationWorker(QObject):
                         # R19 H2: flag the failure (and rotate the
                         # proxy) so the caller never mislabels it
                         # "target not found".
-                        self._search_open_failed = True
+                        self._search_open_failed_by_slot[slot] = True
                         if _search_proxy:
-                            self._mark_visit_proxy_failed(context)
+                            self._mark_visit_proxy_failed(context, slot_num=slot)
                         await page.close()
                         return None
             
@@ -7237,18 +7487,21 @@ class AutomationWorker(QObject):
                 # Extra wait to ensure results are fully rendered
                 await asyncio.sleep(random.uniform(2, 3))
             
+            # Sweep B8: stop gate before the CAPTCHA check.
+            if await _abort_if_stopped():
+                return None
             # Check for CAPTCHA after search results load
-            captcha_solved = await self.detect_and_solve_captcha(page)
-            if self._captcha_unsolved:
+            captcha_solved = await self.detect_and_solve_captcha(page, slot_num=slot)
+            if self._captcha_unsolved_by_slot.get(slot, False):
                 # H6: CAPTCHA still present — do NOT proceed as if solved.
                 self.emit_log('✗ CAPTCHA unsolved — aborting search visit', 'ERROR')
                 # R19 H2 (all-failure-exits form): flag the failure and
                 # rotate the proxy — a fresh proxy may not hit the
                 # CAPTCHA, and the caller must not mislabel this
                 # "target not found".
-                self._search_open_failed = True
+                self._search_open_failed_by_slot[slot] = True
                 if _search_proxy:
-                    self._mark_visit_proxy_failed(context)
+                    self._mark_visit_proxy_failed(context, slot_num=slot)
                 await page.close()
                 return None
             if captcha_solved:
@@ -7414,7 +7667,7 @@ class AutomationWorker(QObject):
                             self.emit_log(f'Consent handling note: {consent_error}', 'DEBUG')
 
                         self.emit_log('✓ Successfully opened target domain in new tab')
-                        self._search_via_search = True
+                        self._search_via_search_by_slot[slot] = True
 
                         # Close the search results page and return the new page
                         await page.close()
@@ -7456,7 +7709,7 @@ class AutomationWorker(QObject):
                             self.emit_log(f'Consent handling note: {consent_error}', 'DEBUG')
                         
                         self.emit_log('✓ Successfully navigated to target domain in new tab')
-                        self._search_via_search = True
+                        self._search_via_search_by_slot[slot] = True
                         
                         # Close the search results page and return the new page
                         await page.close()
@@ -7479,7 +7732,7 @@ class AutomationWorker(QObject):
                             self.emit_log(f'Consent handling note: {consent_error}', 'DEBUG')
                         
                         self.emit_log('✓ Successfully navigated to target domain')
-                        self._search_via_search = True
+                        self._search_via_search_by_slot[slot] = True
                         return page
                         
                 except Exception as click_error:
@@ -7508,6 +7761,9 @@ class AutomationWorker(QObject):
                         await page.close()
                         return None
             else:
+                # Sweep B8: stop gate before the direct-fallback navigation.
+                if await _abort_if_stopped():
+                    return None
                 self.emit_log(f'⚠ Target domain "{target_domain_clean}" not found in top 10 search results', 'WARNING')
                 # FALLBACK: If not found, navigate directly to target domain IN NEW TAB
                 fallback_url = target_domain if target_domain.startswith('http') else f'https://{target_domain}'
@@ -7772,8 +8028,6 @@ class AutomationWorker(QObject):
                 return False
             
             self.emit_log(f'[Browser {profile_num}] Browser opened successfully')
-            self.active_browsers.append(context)
-            self.active_contexts.append(context)
             self._slot_contexts[profile_num] = (context, platform)  # Round 20 (S2): live slot for re-tiling
             await self.apply_window_grid_layout_to_context(
                 context,
@@ -7993,14 +8247,6 @@ class AutomationWorker(QObject):
                 
             finally:
                 # Always close context and remove from active tracking
-                try:
-                    self.active_browsers.remove(context)
-                except ValueError:
-                    pass
-                try:
-                    self.active_contexts.remove(context)
-                except ValueError:
-                    pass
                 self.browser_manager.remove_context(context)  # Round 20 (S5)
                 self._slot_contexts.pop(profile_num, None)  # Round 20 (S2)
                 await context.close()
@@ -8607,14 +8853,31 @@ class AutomationWorker(QObject):
         try:
             self.emit_log(f'[Visit {visit_num}] Processing URL: {target_url[:50]}...')
             fallback_visit = False  # S1: set True for a search fallback visit (see search branch below)
+            fallback_note = ''
             
             # Navigate based on visit type
             if visit_type == 'referral':
-                await self.handle_referral_visit(page, target_url, referral_sources,
-                                                utm_medium, utm_campaign, utm_term, utm_content)
+                # Sweep B11: tri-state — a referrer-less landing is a
+                # direct fallback, never a referral success.
+                referral_result = await self.handle_referral_visit(page, target_url, referral_sources,
+                                                utm_medium, utm_campaign, utm_term, utm_content,
+                                                slot_num=visit_num)
+                if referral_result == 'failed':
+                    self.emit_log(f'[Visit {visit_num}] Referral visit failed (see error above)', 'ERROR')
+                    return False
+                if referral_result == 'direct':
+                    fallback_visit = True
+                    fallback_note = 'referrer was not sent — landed as direct traffic'
+                    self.emit_log(f'[Visit {visit_num}] Referral not sent — landed as direct traffic, counted as fallback visit', 'WARNING')
+                # Sweep B10: a CAPTCHA on the referral target counts as
+                # a failed visit, not traffic.
+                await self.detect_and_solve_captcha(page, slot_num=visit_num)
+                if self._captcha_unsolved_by_slot.get(visit_num, False):
+                    self.emit_log(f'[Visit {visit_num}] CAPTCHA unsolved on referral target — visit FAILED', 'ERROR')
+                    return False
             elif visit_type == 'search':
                 # Search visit - opens selected search engine in a NEW tab, searches, and clicks target domain
-                search_page = await self.handle_search_visit(page.context, target_domain, search_keyword, search_engine)
+                search_page = await self.handle_search_visit(page.context, target_domain, search_keyword, search_engine, slot_num=visit_num)
                 if not search_page:
                     if getattr(self, '_visit_proxy_failed', False):
                         # The search died on a proxy error: raise (do not
@@ -8637,6 +8900,7 @@ class AutomationWorker(QObject):
                 # search results) is counted and logged as a fallback,
                 # never as a search success.
                 fallback_visit = not getattr(self, '_search_via_search', False)
+                fallback_note = 'target was not in search results'
                 if fallback_visit:
                     self.emit_log(f'[Visit {visit_num}] Target reached by direct fallback, NOT via a search click — counted as fallback visit', 'WARNING')
             else:
@@ -8647,6 +8911,12 @@ class AutomationWorker(QObject):
                     # CRITICAL FIX: Add wait after direct navigation to prevent immediate close
                     await asyncio.sleep(random.uniform(3, 5))
                     self.emit_log(f'[Visit {visit_num}] ✓ Successfully loaded page')
+                    # Sweep B10: a CAPTCHA on a direct visit counts as
+                    # a failed visit, not traffic.
+                    await self.detect_and_solve_captcha(page, slot_num=visit_num)
+                    if self._captcha_unsolved_by_slot.get(visit_num, False):
+                        self.emit_log(f'[Visit {visit_num}] CAPTCHA unsolved on direct visit — visit FAILED', 'ERROR')
+                        return False
                 except Exception as nav_error:
                     self.emit_log(f'[Visit {visit_num}] Navigation error: {nav_error}', 'ERROR')
                     raise
@@ -8674,7 +8944,7 @@ class AutomationWorker(QObject):
             if enable_interaction:
                 await self.handle_interaction(page, max_pages, enable_extra_pages)
             
-            self.emit_log(f'✓ [Visit {visit_num}] Completed successfully' + (' (fallback visit — target was not in search results)' if fallback_visit else ''))
+            self.emit_log(f'✓ [Visit {visit_num}] Completed successfully' + (f' (fallback visit — {fallback_note})' if fallback_visit else ''))
             return True
             
         except Exception as e:
@@ -8757,8 +9027,6 @@ class AutomationWorker(QObject):
                 return False
             
             self.emit_log(f'[Browser {profile_num}] Browser opened successfully')
-            self.active_browsers.append(context)
-            self.active_contexts.append(context)
             self._slot_contexts[profile_num] = (context, platform)  # Round 20 (S2): live slot for re-tiling
             await self.apply_window_grid_layout_to_context(
                 context,
@@ -8852,14 +9120,6 @@ class AutomationWorker(QObject):
                         self.active_pages.remove(page)
                     except ValueError:
                         pass
-                try:
-                    self.active_browsers.remove(context)
-                except ValueError:
-                    pass
-                try:
-                    self.active_contexts.remove(context)
-                except ValueError:
-                    pass
                 self.browser_manager.remove_context(context)  # Round 20 (S5)
                 self._slot_contexts.pop(profile_num, None)  # Round 20 (S2)
                 await context.close()
@@ -9067,6 +9327,7 @@ class AutomationWorker(QObject):
 
                 if result:
                     completed_ref[0] += 1
+                    self._emit_progress(completed_ref[0])  # Sweep L4
                     self.emit_log(
                         f'[Browser {browser_index}] ✓ Profile completed successfully '
                         f'(Total: {completed_ref[0]})'
@@ -9218,13 +9479,22 @@ class AutomationWorker(QObject):
     async def run_automation(self):
         """Main automation loop with concurrent execution, multiple URLs, and platform mixing support."""
         try:
+            # Sweep B1: a Stop pressed before the worker thread started
+            # must not be lost — this used to set running=True
+            # unconditionally, erasing it and running the full run.
+            if self._stop_requested:
+                self.emit_log('Stop was requested before the run started — aborting before any browser opens', 'WARNING')
+                return
+            self._stop_requested = False
             self.running = True
             self.emit_log('Starting automation...')
 
             # Close any browsers orphaned by a previous run (crash or a
             # terminated thread) BEFORE opening new ones, so they cannot
             # inflate the browser count.
-            orphaned = BrowserManager.close_orphaned_browsers()
+            # Sweep B7: the synchronous PowerShell kill blocks the
+            # worker loop (Stop cannot be scheduled while it runs).
+            orphaned = await asyncio.to_thread(BrowserManager.close_orphaned_browsers)
             if orphaned:
                 self.emit_log(f'✓ Closed {orphaned} leftover browser process(es) from a previous run', 'WARNING')
                 # R18: Stop-Process is fire-and-forget — the killed
@@ -9238,6 +9508,12 @@ class AutomationWorker(QObject):
                         f'⚠ {still_there} leftover browser process(es) still exiting — continuing anyway',
                         'WARNING',
                     )
+
+            # Sweep B7: Stop may have been pressed during the orphan
+            # cleanup — abort before any browser opens.
+            if not self.running:
+                self.emit_log('Stop requested during orphan cleanup — aborting before any browser opens', 'WARNING')
+                return
 
             # Check if RPA mode is enabled
             rpa_mode = self.config.get('rpa_mode', False)
@@ -9327,6 +9603,11 @@ class AutomationWorker(QObject):
             # before any browser opens — a dead proxy must never reach
             # the visit loop (it would only show ERR_PROXY_CONNECTION_FAILED).
             if not await self._validate_proxies():
+                return
+            # Sweep B7: Stop may have been pressed during the (long)
+            # pre-flight — abort before any browser opens.
+            if not self.running:
+                self.emit_log('Stop requested during proxy pre-flight — aborting before any browser opens', 'WARNING')
                 return
 
             # Reset active_tasks so stale references from any prior run don't affect stop()
@@ -9447,8 +9728,6 @@ class AutomationWorker(QObject):
                         used_proxy = getattr(context, '_proxy_config', None)
                         is_browser_open = True
                         active_browser_count += 1
-                        self.active_browsers.append(context)
-                        self.active_contexts.append(context)
                         self._slot_contexts[concurrent_num] = (context, platform)  # Round 20 (S2): live slot for re-tiling
                         await self.apply_window_grid_layout_to_context(
                             context,
@@ -9546,14 +9825,6 @@ class AutomationWorker(QObject):
                             active_browser_count -= 1
                             self.emit_log(f'🔴 [Browser {concurrent_num}] Browser closed | Active: {active_browser_count}/{num_concurrent}')
                         if context:
-                            try:
-                                self.active_browsers.remove(context)
-                            except ValueError:
-                                pass
-                            try:
-                                self.active_contexts.remove(context)
-                            except ValueError:
-                                pass
                             self.browser_manager.remove_context(context)  # Round 20 (S5)
                             self._slot_contexts.pop(concurrent_num, None)  # Round 20 (S2)
                             try:
@@ -9706,6 +9977,11 @@ class AutomationWorker(QObject):
             # the visit loop (it would only show ERR_PROXY_CONNECTION_FAILED).
             if not await self._validate_proxies():
                 return
+            # Sweep B7: Stop may have been pressed during the (long)
+            # pre-flight — abort before any browser opens.
+            if not self.running:
+                self.emit_log('Stop requested during proxy pre-flight — aborting before any browser opens', 'WARNING')
+                return
 
             consent_manager = ConsentManager(self.log_manager) if enable_consent else None
 
@@ -9825,7 +10101,17 @@ class AutomationWorker(QObject):
         for task in pending:
             task.cancel()
         if pending:
-            await asyncio.gather(*pending, return_exceptions=True)
+            # Sweep B6: the final drain used to wait forever — a stuck
+            # task outlasted the GUI's 5 s wait and forced a thread
+            # terminate() on every slow stop. Cap at 5 s, log-and-abandon.
+            try:
+                await asyncio.wait_for(asyncio.gather(*pending, return_exceptions=True), timeout=5)
+            except asyncio.TimeoutError:
+                still = [t for t in pending if not t.done()]
+                self.emit_log(
+                    f'⚠ Shutdown: {len(still)} task(s) still pending after 5 s — abandoning them so shutdown can finish',
+                    'WARNING',
+                )
 
 
 # ============================================================================
