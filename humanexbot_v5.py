@@ -14382,13 +14382,13 @@ class AppGUI(QMainWindow):
         # Start is disabled because browsers are missing — a tooltip
         # alone is too easy to miss. Visibility is driven by
         # handle_browser_setup / _on_browser_components_changed.
-        # Premium notification: teal-on-slate with a ⚠️ alert icon,
-        # like a real notification — not a plain amber strip. Same
-        # wording, same show/hide conditions; only the presentation.
+        # Flat notification: teal-on-slate with a ⚠️ alert icon and
+        # NO border and NO rounded corners — a clean flat strip, not
+        # a boxed card. Same wording, same show/hide conditions;
+        # only the presentation.
         self.missing_components_banner = QFrame()
         self.missing_components_banner.setStyleSheet(
-            'QFrame { background-color: #f0fdfa; border: 1px solid #0f766e; '
-            'border-left: 4px solid #0f766e; border-radius: 10px; }'
+            'QFrame { background-color: #f0fdfa; border: none; }'
         )
         banner_layout = QHBoxLayout(self.missing_components_banner)
         banner_layout.setContentsMargins(12, 10, 12, 10)

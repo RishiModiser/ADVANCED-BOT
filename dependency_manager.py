@@ -20,7 +20,7 @@ from pathlib import Path
 from typing import Callable, Dict, Iterable, Optional
 
 from PySide6.QtCore import QObject, QThread, Qt, QTimer, Signal, Slot
-from PySide6.QtWidgets import QGroupBox, QHBoxLayout, QLabel, QMessageBox, QPushButton, QProgressBar, QVBoxLayout, QWidget
+from PySide6.QtWidgets import QGroupBox, QHBoxLayout, QLabel, QPushButton, QProgressBar, QVBoxLayout, QWidget
 
 from app_runtime import (
     ORBITA_MAJOR_CANDIDATES,
@@ -521,6 +521,13 @@ class _DownloadRow(QWidget):
         super().__init__(parent)
         self.setObjectName('downloadRow')
         self._action = action
+        # Monotonic progress: multi-file installers (pip with several
+        # packages, Playwright with chromium + headless shell) report
+        # a fresh 0% for each new file, which made the bar drop back
+        # to 0 and climb again — read as "re-downloading the same
+        # item in a loop". The bar only ever rises within one run;
+        # finish() resets it for the next run.
+        self._max_percent = -1
         outer = QVBoxLayout(self)
         outer.setContentsMargins(0, 0, 0, 0)
         outer.setSpacing(2)
@@ -641,8 +648,13 @@ class _DownloadRow(QWidget):
         # second click is impossible. finish()/refresh() restore it.
         self._button.setVisible(False)
         if percent >= 0:
+            # Monotonic: never let the bar go backwards within one
+            # run — a new file in a multi-file install restarts at
+            # 0%, and showing that drop is what read as a loop. The
+            # text below still shows the real current file/amount.
+            self._max_percent = max(self._max_percent, percent)
             self._bar.setRange(0, 100)
-            self._bar.setValue(max(0, min(100, percent)))
+            self._bar.setValue(max(0, min(100, self._max_percent)))
         else:
             # Indeterminate: the installer is working but reports no
             # measurable total. Honest "working" state, not a fake %.
@@ -652,6 +664,8 @@ class _DownloadRow(QWidget):
 
     def finish(self, ok: bool, message: str) -> None:
         self._bar.setVisible(False)
+        # Next run starts its progress from 0 again.
+        self._max_percent = -1
         # Round 12: the button was hidden by set_progress() during the
         # download — show it again; the refresh() that follows sets the
         # correct text/enabled state for the new status.
@@ -720,6 +734,9 @@ class SystemRequirementsPanel(QGroupBox):
     this component"). Progress is never faked: if the installer
     reports no measurable total, the bar is indeterminate with honest
     "working" text instead of an invented percentage.
+    Downloads run in parallel: several rows may download at once,
+    each on its own worker thread with per-row live progress, and
+    "Download all missing" starts every row that needs one.
     """
 
     all_installed_changed = Signal(bool)
@@ -746,6 +763,12 @@ class SystemRequirementsPanel(QGroupBox):
             'background-color: #f0fdfa; border-radius: 8px; padding: 6px 10px;'
         )
         layout.addWidget(self.summary_label)
+        # Parallel downloads: one button to start every missing/broken
+        # item at once — each runs on its own worker thread, so they
+        # download concurrently with per-row live progress.
+        self.download_all_btn = QPushButton('Download all missing')
+        self.download_all_btn.clicked.connect(self._download_all_missing)
+        layout.addWidget(self.download_all_btn)
         self._add_row(layout, "Chromium Browser",
                       lambda cb, b="chromium": self._install_browser(b, cb),
                       lambda: self._browser_status("Chromium Browser", "chromium"))
@@ -964,19 +987,37 @@ class SystemRequirementsPanel(QGroupBox):
                        or "Microsoft Visual C++ Runtime installation failed.")
         return ok, message
 
+    def _download_all_missing(self) -> None:
+        # Start a download for every row that needs one (Missing or
+        # Broken, has an action, not already downloading) — each on
+        # its own worker thread, so they run in parallel. Rows that
+        # are already installed, not applicable, or mid-download are
+        # skipped; a row that just finished flips to Installed (see
+        # _action_finished) and is never restarted by this button.
+        for row in self._rows.values():
+            if row.action is None:
+                continue
+            if getattr(row, '_current_status', None) in _INSTALLED_LIKE:
+                continue
+            if getattr(row, '_current_status', None) == "Not applicable":
+                continue
+            if any(r is row for r, _t in self._jobs.values()):
+                continue
+            self._start_action(row)
+
     def _start_action(self, row: _DownloadRow) -> None:
-        if any(thread.isRunning() for thread in self._threads):
-            # R19 C: a click while another install runs used to do
-            # nothing at all — say so instead of silently ignoring it.
-            QMessageBox.information(
-                self,
-                "Download in progress",
-                "Another download is already running — please wait for "
-                "it to finish before starting another one.",
-            )
+        # Parallel downloads: several rows may download at once, each
+        # on its own worker thread. Only guard this row itself — a
+        # second start for a row that already has a live job is a
+        # no-op (its button is hidden by set_progress anyway; this
+        # closes the race before the first progress signal arrives).
+        # The old global guard ("Another download is already running")
+        # and the disable-all-rows block are removed.
+        if any(r is row for r, _t in self._jobs.values()):
             return
-        for other in self._rows.values():
-            other.button.setEnabled(False)
+        # Disable this row's button straight away so a fast
+        # double-click cannot spawn a second worker for the same row.
+        row.button.setEnabled(False)
         thread = QThread(self)
         worker = _InstallWorker(row.action)
         worker.moveToThread(thread)
@@ -1009,7 +1050,19 @@ class SystemRequirementsPanel(QGroupBox):
             return
         row, _thread = job
         row.finish(ok, message)
-        self.refresh()
+        if ok:
+            # Flip this row to Installed now (its action already
+            # verified with the same probe the UI shows). The plain
+            # refresh() below would re-probe immediately, and a flaky
+            # re-probe used to leave the row Missing — so the same
+            # item was downloaded again and again.
+            self.refresh(finished_row=row, finished_ok=True)
+        else:
+            # Keep the "Failed: …" text finish() just set: a plain
+            # refresh() would overwrite it with the bare "Missing"
+            # status. Re-enable the button here for Retry instead.
+            row.button.setEnabled(True)
+            self.refresh()
 
     @Slot()
     def _cleanup_job(self) -> None:
@@ -1040,26 +1093,35 @@ class SystemRequirementsPanel(QGroupBox):
         )
         self.summary_label.setText(f'{ready} of {len(rows)} ready')
 
-    def refresh(self) -> None:
-        # Round 12: same busy guard BrowserComponentsPanel already has
-        # — a refresh during a download must not re-enable the
-        # downloading row's button via set_status (that is how the
-        # Orbita Download button came back mid-download).
+    def refresh(self, finished_row: Optional[_DownloadRow] = None,
+                finished_ok: Optional[bool] = None) -> None:
+        # Round 12: a refresh during a download must not re-enable
+        # the downloading row's button via set_status (that is how the
+        # Orbita Download button came back mid-download). Parallel
+        # downloads: only rows with a live job are busy — skip those
+        # rows entirely, so set_status cannot overwrite their live
+        # progress text or show the Download button mid-download.
         # Sweep startup B5: probe each browser at most once per
         # refresh — browser_health_details() starts Playwright once
         # and probes both executables; the old code ran it once per
         # browser row plus browser_health() on top (3 Playwright
         # starts per refresh, on the GUI thread).
         details = browser_health_details()
-        busy = any(thread.isRunning() for thread in self._threads)
+        busy_rows = {r for r, _t in self._jobs.values()}
         for name, row in self._rows.items():
+            if row in busy_rows:
+                # A row that just finished successfully flips to
+                # Installed here (see _action_finished) — its action
+                # already verified with the same probe. Any other
+                # busy row is still downloading: leave it alone.
+                if row is finished_row and finished_ok:
+                    row.set_status(RequirementStatus(name, "Installed"))
+                continue
             if name in self._browser_row_names:
                 row.set_status(self._browser_status(
                     name, self._browser_row_names[name], details))
             else:
                 row.set_status(self._refreshers[name]())
-            if busy:
-                row.button.setEnabled(False)
         health = {name: state for name, (state, _reason) in details.items()}
         self.all_installed_changed.emit(
             all(state == "installed" for state in health.values())
@@ -1125,39 +1187,49 @@ class BrowserComponentsPanel(QGroupBox):
     def all_installed(self) -> bool:
         return not self.missing_browsers()
 
-    def refresh(self) -> None:
+    def refresh(self, finished_row: Optional[_DownloadRow] = None,
+                finished_ok: Optional[bool] = None) -> None:
         health = browser_health()
-        busy = any(thread.isRunning() for thread in self._threads)
+        # Parallel downloads: only rows with a live job are busy —
+        # skip those rows so set_status cannot overwrite their live
+        # progress text or show the Download button mid-download.
+        busy_rows = {r for r, _t in self._jobs.values()}
         for browser in SUPPORTED_BROWSERS:
+            row = self._rows[browser]
+            if row in busy_rows:
+                # A row that just finished successfully flips to
+                # Installed here (see _download_finished).
+                if row is finished_row and finished_ok:
+                    row.set_status(RequirementStatus(
+                        f"{browser.title()} Browser", "Installed"))
+                continue
             state = health.get(browser, "missing")
-            self._rows[browser].set_status(
+            row.set_status(
                 RequirementStatus(
                     browser,
                     "Installed" if state == "installed"
                     else "Broken" if state == "broken" else "Missing",
                 )
             )
-            if busy:
-                self._rows[browser].button.setEnabled(False)
         if "orbita" in self._rows:
-            self._rows["orbita"].set_status(orbita_status())
-            if busy:
-                self._rows["orbita"].button.setEnabled(False)
+            row = self._rows["orbita"]
+            if row in busy_rows:
+                if row is finished_row and finished_ok:
+                    row.set_status(RequirementStatus(
+                        "Orbita Browser", "Installed"))
+            else:
+                row.set_status(orbita_status())
         self.all_installed_changed.emit(not self.missing_browsers())
 
     def _start_download(self, row: _DownloadRow) -> None:
-        if any(thread.isRunning() for thread in self._threads):
-            # R19 C: same silent-ignore as _start_action above — the
-            # startup dialog's twin of this method. Say so instead.
-            QMessageBox.information(
-                self,
-                "Download in progress",
-                "Another download is already running — please wait for "
-                "it to finish before starting another one.",
-            )
+        # Parallel downloads: same as SystemRequirementsPanel
+        # ._start_action — several rows may download at once, each on
+        # its own worker thread. Only guard this row itself.
+        if any(r is row for r, _t in self._jobs.values()):
             return
-        for other in self._rows.values():
-            other.button.setEnabled(False)
+        # Disable this row's button straight away so a fast
+        # double-click cannot spawn a second worker for the same row.
+        row.button.setEnabled(False)
         thread = QThread(self)
         worker = _InstallWorker(row.action)
         worker.moveToThread(thread)
@@ -1201,7 +1273,16 @@ class BrowserComponentsPanel(QGroupBox):
             return
         row, _thread = job
         row.finish(ok, message)
-        self.refresh()
+        if ok:
+            # Flip this row to Installed now (its action already
+            # verified with the same probe the UI shows) — see
+            # SystemRequirementsPanel._action_finished.
+            self.refresh(finished_row=row, finished_ok=True)
+        else:
+            # Keep the "Failed: …" text finish() just set; re-enable
+            # the button here for Retry.
+            row.button.setEnabled(True)
+            self.refresh()
 
     @Slot()
     def _cleanup_job(self) -> None:
