@@ -11,6 +11,7 @@ import re
 import shutil
 import subprocess
 import sys
+import traceback
 import urllib.error
 import urllib.request
 import zipfile
@@ -18,7 +19,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable, Dict, Iterable, Optional
 
-from PySide6.QtCore import QObject, QThread, Qt, Signal, Slot
+from PySide6.QtCore import QObject, QThread, Qt, QTimer, Signal, Slot
 from PySide6.QtWidgets import QGroupBox, QHBoxLayout, QLabel, QMessageBox, QPushButton, QProgressBar, QVBoxLayout, QWidget
 
 from app_runtime import (
@@ -33,6 +34,7 @@ from app_runtime import (
     orbita_browser_path,
     orbita_browser_root,
     orbita_installation_status,
+    resource_path,
     run_command_streaming,
 )
 
@@ -49,7 +51,16 @@ def _pinned_requirements() -> Dict[str, str]:
     empty map and callers fall back to the bare package name.
     """
     pinned: Dict[str, str] = {}
-    requirements_file = Path(__file__).resolve().parent / "requirements.txt"
+    # Sweep B1: in the frozen build requirements.txt lives in _MEIPASS
+    # (bundled via humanexbot_v5.spec datas), not next to __file__.
+    requirements_file = None
+    for _candidate in (resource_path("requirements.txt"),
+                       Path(__file__).resolve().parent / "requirements.txt"):
+        if _candidate.is_file():
+            requirements_file = _candidate
+            break
+    if requirements_file is None:
+        return pinned
     try:
         for line in requirements_file.read_text(encoding="utf-8").splitlines():
             line = line.strip()
@@ -61,6 +72,37 @@ def _pinned_requirements() -> Dict[str, str]:
     except OSError:
         pass
     return pinned
+
+
+# Sweep B3: downloads must have a timeout. urllib.request.urlretrieve
+# takes no timeout, so downloads go through urlopen() with chunked reads
+# instead — a stalled connection raises TimeoutError (a failed download
+# with an error + Retry) instead of hanging the worker thread forever.
+_DOWNLOAD_TIMEOUT_SECONDS = 300
+
+
+def _download_url(url: str, target: Path, reporthook=None,
+                  timeout: int = _DOWNLOAD_TIMEOUT_SECONDS) -> None:
+    """Download *url* to *target* with a timeout, reporting progress.
+
+    Raises HTTPError / URLError / OSError / TimeoutError like urlretrieve
+    did, so existing callers' except clauses keep working.
+    """
+    request = urllib.request.Request(url, headers={"User-Agent": "HumanexBot"})
+    with urllib.request.urlopen(request, timeout=timeout) as response:
+        total = response.headers.get("Content-Length")
+        total_size = int(total) if total and total.isdigit() else -1
+        downloaded = 0
+        block_size = 1024 * 1024
+        with open(target, "wb") as out:
+            while True:
+                chunk = response.read(block_size)
+                if not chunk:
+                    break
+                out.write(chunk)
+                downloaded += len(chunk)
+                if reporthook is not None:
+                    reporthook(max(1, downloaded // block_size), block_size, total_size)
 
 
 @dataclass(frozen=True)
@@ -94,6 +136,13 @@ def package_status() -> list[RequirementStatus]:
             importlib.import_module(module_name)
         except (ImportError, importlib.metadata.PackageNotFoundError):
             result.append(RequirementStatus(requirement, "Missing"))
+            continue
+        except Exception as exc:
+            # Sweep B6: a corrupt install whose __init__ raises (e.g.
+            # ValueError) is Broken — it must not propagate out of the
+            # Downloads worker thread and strand the row.
+            result.append(RequirementStatus(
+                requirement, "Broken", f"import failed: {exc}"))
             continue
         # Semantic comparison (Round 12): a NEWER-than-pinned version
         # is Installed — it works, and Repair would only downgrade it.
@@ -341,7 +390,10 @@ def download_orbita_browser(progress_cb: Callable[[int, str], None]) -> tuple[bo
         extracted_dir = root / f"orbita-browser-{major}"
         temp_extract_dir = root / f"temp-extract-{major}"
         try:
-            urllib.request.urlretrieve(url, target, reporthook=_report)
+            _download_url(url, target, reporthook=_report)
+        except TimeoutError as exc:
+            target.unlink(missing_ok=True)
+            return False, f"Orbita download timed out: {exc}"
         except urllib.error.HTTPError as exc:
             # 404 = this major is not published yet — try the next one.
             # Any other HTTP error is a real failure, not a missing major.
@@ -353,39 +405,40 @@ def download_orbita_browser(progress_cb: Callable[[int, str], None]) -> tuple[bo
         except (OSError, urllib.error.URLError) as exc:
             target.unlink(missing_ok=True)
             return False, f"Orbita download failed: {exc}"
+        # Sweep B19: read only the first 4 bytes (not the whole ~100 MB
+        # archive into RAM) and delete the failed ZIP instead of leaving
+        # it on disk.
+        with open(target, "rb") as _fh:
+            _magic = _fh.read(4)
+        if target.stat().st_size < 1_000_000 or _magic != b"PK\x03\x04":
+            target.unlink(missing_ok=True)
+            return False, "Downloaded Orbita archive failed verification."
+        # Sweep B7: extract + verify into the temp dir FIRST. The
+        # currently installed Orbita is only swapped out after the new
+        # copy's chrome.exe exists and its GoLogin signature verifies —
+        # a failed download/extraction no longer deletes the working
+        # install.
+        progress_cb(-1, "Extracting\u2026")
+        shutil.rmtree(temp_extract_dir, ignore_errors=True)
+        temp_extract_dir.mkdir(parents=True, exist_ok=True)
         try:
-            if target.stat().st_size < 1_000_000 or target.read_bytes()[:4] != b"PK\x03\x04":
-                return False, "Downloaded Orbita archive failed verification."
-            progress_cb(-1, "Extracting\u2026")
-            shutil.rmtree(extracted_dir, ignore_errors=True)
-            shutil.rmtree(temp_extract_dir, ignore_errors=True)
-            temp_extract_dir.mkdir(parents=True, exist_ok=True)
             with zipfile.ZipFile(target, "r") as zip_ref:
                 # Round 26 (G2a): safe extraction - a member with an
                 # absolute path or a '..' component is rejected
                 # (Zip Slip) instead of writing outside the temp dir.
                 _safe_extract_zip(zip_ref, temp_extract_dir)
-            extracted_dir.mkdir(parents=True, exist_ok=True)
-            subfolders = [
-                entry for entry in temp_extract_dir.iterdir() if entry.is_dir()
-            ]
-            if subfolders:
-                for item in subfolders[0].iterdir():
-                    shutil.move(str(item), str(extracted_dir / item.name))
-            else:
-                # No wrapper folder — the files are already at the top.
-                for item in temp_extract_dir.iterdir():
-                    shutil.move(str(item), str(extracted_dir / item.name))
-            shutil.rmtree(temp_extract_dir, ignore_errors=True)
-            target.unlink(missing_ok=True)
         except (OSError, zipfile.BadZipFile) as exc:
-            shutil.rmtree(extracted_dir, ignore_errors=True)
             shutil.rmtree(temp_extract_dir, ignore_errors=True)
             target.unlink(missing_ok=True)
             return False, f"Orbita extraction failed: {exc}"
-        exe = extracted_dir / "chrome.exe"
+        subfolders = [
+            entry for entry in temp_extract_dir.iterdir() if entry.is_dir()
+        ]
+        staged_dir = subfolders[0] if subfolders else temp_extract_dir
+        exe = staged_dir / "chrome.exe"
         if not exe.is_file():
-            shutil.rmtree(extracted_dir, ignore_errors=True)
+            shutil.rmtree(temp_extract_dir, ignore_errors=True)
+            target.unlink(missing_ok=True)
             return False, f"Orbita {major} downloaded but chrome.exe did not verify."
         # Round 26 (G2b): GoLogin publishes no SHA-256 for the Windows
         # Orbita ZIP, so verify the extracted binary's Authenticode
@@ -394,15 +447,37 @@ def download_orbita_browser(progress_cb: Callable[[int, str], None]) -> tuple[bo
         # and the extracted folder is removed.
         subject = _authenticode_signer_subject(exe)
         if subject is None or "gologin" not in subject.lower():
-            shutil.rmtree(extracted_dir, ignore_errors=True)
+            shutil.rmtree(temp_extract_dir, ignore_errors=True)
+            target.unlink(missing_ok=True)
             detail = f" (signer: {subject})" if subject else " (unsigned or untrusted)"
             return False, (
                 f"Orbita {major} downloaded but chrome.exe failed signature "
                 f"verification - expected a GoLogin-signed binary{detail}."
             )
+        backup_dir = root / f"orbita-browser-{major}.old"
+        shutil.rmtree(backup_dir, ignore_errors=True)
+        if extracted_dir.exists():
+            shutil.move(str(extracted_dir), str(backup_dir))
+        extracted_dir.mkdir(parents=True, exist_ok=True)
+        try:
+            for item in list(staged_dir.iterdir()):
+                shutil.move(str(item), str(extracted_dir / item.name))
+        except OSError as exc:
+            shutil.rmtree(extracted_dir, ignore_errors=True)
+            if backup_dir.exists():
+                shutil.move(str(backup_dir), str(extracted_dir))
+            shutil.rmtree(temp_extract_dir, ignore_errors=True)
+            target.unlink(missing_ok=True)
+            return False, f"Orbita extraction failed: {exc}"
+        shutil.rmtree(temp_extract_dir, ignore_errors=True)
+        target.unlink(missing_ok=True)
         if orbita_installation_status() == "installed":
+            shutil.rmtree(backup_dir, ignore_errors=True)
             return True, f"Orbita {major} is ready."
+        # New copy does not run — restore the previous install.
         shutil.rmtree(extracted_dir, ignore_errors=True)
+        if backup_dir.exists():
+            shutil.move(str(backup_dir), str(extracted_dir))
         return False, f"Orbita {major} downloaded but chrome.exe did not verify."
     return False, last_error or "No Orbita version could be downloaded."
 
@@ -531,7 +606,7 @@ class _DownloadRow(QWidget):
         # Broken/Partial items get the amber state here: the chain
         # above leaves unknown statuses unstyled, and a genuinely
         # broken item must never look like a healthy one.
-        if status.status in ("Broken", "Partial"):
+        if status.status in ("Broken", "Partial") or status.status.endswith(" Broken"):
             self._state.setText(f"{status.status}{detail}")
             self._state.setStyleSheet("color: #b45309; font-weight: bold;")
         # Repair exists ONLY for a genuinely broken/partial item. A
@@ -548,7 +623,7 @@ class _DownloadRow(QWidget):
             self._button.setText("Download")
             self._button.setEnabled(False)
             self._button.setVisible(True)
-        elif status.status in ("Broken", "Partial"):
+        elif status.status in ("Broken", "Partial") or status.status.endswith(" Broken"):
             self._button.setText("Repair")
             self._button.setEnabled(True)
             self._button.setVisible(True)
@@ -612,7 +687,10 @@ class _InstallWorker(QObject):
             # Catch-all (same as _BrowserSetupWorker in humanexbot_v5.py):
             # any other error must still emit finished, otherwise the row
             # stays stuck on "Downloading…" with no error and no Retry.
-            self.finished.emit(False, str(exc))
+            # Sweep B6: log the traceback so a silent worker failure is
+            # diagnosable from the log.
+            traceback.print_exc()
+            self.finished.emit(False, str(exc) or type(exc).__name__)
 
     def _emit_progress(self, percent: int, text: str) -> None:
         self.progress.emit(percent, text)
@@ -655,6 +733,8 @@ class SystemRequirementsPanel(QGroupBox):
         self._jobs: dict[_InstallWorker, tuple[_DownloadRow, QThread]] = {}
         self._rows: dict[str, _DownloadRow] = {}
         self._refreshers: dict[str, Callable[[], RequirementStatus]] = {}
+        self._browser_row_names = {"Chromium Browser": "chromium",
+                                   "Firefox Browser": "firefox"}
         layout = QVBoxLayout(self)
         layout.setSpacing(10)
         # Summary pill (D8, P2): "N of M ready" — computed in
@@ -688,7 +768,11 @@ class SystemRequirementsPanel(QGroupBox):
             )
         self._add_row(layout, "Microsoft Visual C++ Runtime", self._install_vcredist,
                       vcredist_status)
-        self.refresh()
+        # Sweep startup B5: do not probe browsers synchronously in
+        # __init__ (the panel is built during init_ui, before the
+        # window shows). The first refresh runs on the event loop,
+        # after show().
+        QTimer.singleShot(0, self.refresh)
 
     def _add_row(self, layout: QVBoxLayout, name: str,
                  action: Optional[Callable[[Callable[[int, str], None]], tuple[bool, str]]],
@@ -700,14 +784,19 @@ class SystemRequirementsPanel(QGroupBox):
         self._rows[name] = row
         self._refreshers[name] = refresher
 
-    def _browser_status(self, name: str, browser: str) -> RequirementStatus:
+    def _browser_status(self, name: str, browser: str,
+                      details: Optional[Dict[str, tuple]] = None) -> RequirementStatus:
         """Real health for a Playwright browser row.
 
         'installed' only when the executable exists AND reports its
         version; 'broken' when it exists but cannot run (Repair
         re-installs it); 'missing' when there is no executable.
+        Pass *details* (one browser_health_details() result shared by
+        the whole refresh) instead of re-probing per row (startup B5).
         """
-        state, reason = browser_health_details().get(browser, ("missing", ""))
+        if details is None:
+            details = browser_health_details()
+        state, reason = details.get(browser, ("missing", ""))
         if state == "installed":
             return RequirementStatus(name, "Installed")
         if state == "broken":
@@ -719,8 +808,21 @@ class SystemRequirementsPanel(QGroupBox):
         return RequirementStatus(name, "Missing")
 
     def _library_summary(self) -> RequirementStatus:
-        missing = [item.name for item in package_status() if item.status == "Missing"]
-        return RequirementStatus("Required Libraries", f"{len(missing)} Missing" if missing else "Installed")
+        # Sweep B10: a Broken library (installed but older than the
+        # pin) is not ready — it used to report "Installed" and count
+        # towards the "N of M ready" pill while the row below said
+        # "Broken — Repair".
+        statuses = package_status()
+        missing = [item.name for item in statuses if item.status == "Missing"]
+        broken = [item.name for item in statuses if item.status == "Broken"]
+        if missing or broken:
+            parts = []
+            if missing:
+                parts.append(f"{len(missing)} Missing")
+            if broken:
+                parts.append(f"{len(broken)} Broken")
+            return RequirementStatus("Required Libraries", ", ".join(parts))
+        return RequirementStatus("Required Libraries", "Installed")
 
     def _install_browser(self, browser: str, progress_cb: Callable[[int, str], None]) -> tuple[bool, str]:
         result = install_missing_browsers_streaming(
@@ -736,7 +838,10 @@ class SystemRequirementsPanel(QGroupBox):
         return False, detail[-1][:120] if detail else f"{browser.title()} installation failed."
 
     def _install_libraries(self, progress_cb: Callable[[int, str], None]) -> tuple[bool, str]:
-        missing = [item.name for item in package_status() if item.status == "Missing"]
+        # Sweep B10: repair Broken libraries too (upgrade to the pin),
+        # not just Missing ones.
+        missing = [item.name for item in package_status()
+                   if item.status in ("Missing", "Broken")]
         if not missing:
             return True, "All required libraries are installed."
         pinned = _pinned_requirements()
@@ -745,8 +850,9 @@ class SystemRequirementsPanel(QGroupBox):
             [sys.executable, "-m", "pip", "install", *specs],
             _streaming_installer_progress(progress_cb),
         )
-        still_missing = [item.name for item in package_status() if item.status == "Missing"]
-        if result.returncode == 0 and not still_missing:
+        still_missing = [item.name for item in package_status()
+                       if item.status in ("Missing", "Broken")]
+        if not still_missing:
             return True, "All required libraries are installed."
         detail = (result.stdout or "").strip().splitlines()
         return False, (detail[-1][:120] if detail else "Library installation failed.")
@@ -762,7 +868,10 @@ class SystemRequirementsPanel(QGroupBox):
         try:
             version = importlib.metadata.version(package)
             importlib.import_module({"python-dateutil": "dateutil"}.get(package, package))
-            return result.returncode == 0, f"{package} {version} is installed."
+            # Sweep B9: pip can exit non-zero for an already-satisfied
+            # install while the package still verifies importable —
+            # that is a success, not "Failed: ... is installed."
+            return True, f"{package} {version} is installed."
         except (ImportError, importlib.metadata.PackageNotFoundError):
             detail = (result.stdout or "").strip().splitlines()
             return False, (detail[-1][:120] if detail else f"{package} could not be verified.")
@@ -796,10 +905,22 @@ class SystemRequirementsPanel(QGroupBox):
             else:
                 progress_cb(-1, "Downloading\u2026")
 
-        urllib.request.urlretrieve(
-            "https://aka.ms/vs/17/release/vc_redist.x64.exe", target, reporthook=_report
-        )
-        if target.stat().st_size < 1_000_000 or target.read_bytes()[:2] != b"MZ":
+        # Sweep B3: urlretrieve has no timeout — a stalled download
+        # hung the row forever. _download_url() times out (300 s) and
+        # the row shows an error + Retry.
+        try:
+            _download_url(
+                "https://aka.ms/vs/17/release/vc_redist.x64.exe", target, reporthook=_report
+            )
+        except TimeoutError:
+            target.unlink(missing_ok=True)
+            return False, "Visual C++ download timed out — Retry to try again."
+        except (OSError, urllib.error.URLError) as exc:
+            target.unlink(missing_ok=True)
+            return False, f"Visual C++ download failed: {exc}"
+        with open(target, "rb") as _fh:
+            _magic = _fh.read(2)
+        if target.stat().st_size < 1_000_000 or _magic != b"MZ":
             target.unlink(missing_ok=True)
             return False, "Downloaded Visual C++ installer failed verification."
         # Round 26 (G2c): verify the Authenticode signature before
@@ -828,12 +949,20 @@ class SystemRequirementsPanel(QGroupBox):
             )
         except subprocess.TimeoutExpired:
             return False, "Visual C++ installer timed out after 10 minutes — Retry to try again."
-        return (
-            result.returncode in (0, 1638, 3010) and vcredist_status().status == "Installed",
-            "Microsoft Visual C++ Runtime installation completed."
-            if result.returncode in (0, 1638, 3010)
-            else (result.stderr or "Microsoft Visual C++ Runtime installation failed."),
-        )
+        # Sweep B8: pick the message from the same ok value as the
+        # flag — returncode 3010 is a success that needs a reboot, and
+        # the old code reported it as "Failed: ... completed."
+        ok = (result.returncode in (0, 1638, 3010)
+              and vcredist_status().status == "Installed")
+        if ok and result.returncode == 3010:
+            message = ("Microsoft Visual C++ Runtime installed — "
+                       "restart Windows to finish.")
+        elif ok:
+            message = "Microsoft Visual C++ Runtime installation completed."
+        else:
+            message = (result.stderr
+                       or "Microsoft Visual C++ Runtime installation failed.")
+        return ok, message
 
     def _start_action(self, row: _DownloadRow) -> None:
         if any(thread.isRunning() for thread in self._threads):
@@ -916,12 +1045,22 @@ class SystemRequirementsPanel(QGroupBox):
         # — a refresh during a download must not re-enable the
         # downloading row's button via set_status (that is how the
         # Orbita Download button came back mid-download).
+        # Sweep startup B5: probe each browser at most once per
+        # refresh — browser_health_details() starts Playwright once
+        # and probes both executables; the old code ran it once per
+        # browser row plus browser_health() on top (3 Playwright
+        # starts per refresh, on the GUI thread).
+        details = browser_health_details()
         busy = any(thread.isRunning() for thread in self._threads)
         for name, row in self._rows.items():
-            row.set_status(self._refreshers[name]())
+            if name in self._browser_row_names:
+                row.set_status(self._browser_status(
+                    name, self._browser_row_names[name], details))
+            else:
+                row.set_status(self._refreshers[name]())
             if busy:
                 row.button.setEnabled(False)
-        health = browser_health()
+        health = {name: state for name, (state, _reason) in details.items()}
         self.all_installed_changed.emit(
             all(state == "installed" for state in health.values())
         )

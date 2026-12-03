@@ -51,5 +51,8 @@ Filename: "{app}\{#AppExeName}"; Description: "Launch {#AppName}"; Flags: nowait
 [Code]
 function VCRedistNeeded(): Boolean;
 begin
-  Result := not FileExists(ExpandConstant('{sys}\vcruntime140.dll'));
+  { Sweep B20: match vcredist_status() in dependency_manager.py, which
+    requires BOTH DLLs — a machine with only vcruntime140.dll used to
+    skip the redist at install time and report Partial afterwards. }
+  Result := not (FileExists(ExpandConstant('{sys}\vcruntime140.dll')) and FileExists(ExpandConstant('{sys}\msvcp140.dll')));
 end;
