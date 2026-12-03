@@ -633,6 +633,28 @@ class LogManager:
                         _handler.close()
                 except Exception:
                     pass
+        # Quick fix: the FIRST logging.info() call in the process (e.g.
+        # "startup_lock_acquired=..." in main(), before any LogManager
+        # exists) makes the logging module call basicConfig() for us,
+        # which installs a default-format StreamHandler on the root
+        # logger. This setup then added a second, formatted
+        # StreamHandler — so every line printed TWICE (once as
+        # "INFO:root:..." and once as "2026-... [INFO] ..."), and
+        # DEBUG records (asyncio's "Using proactor: IocpProactor")
+        # leaked to the terminal through the unfiltered default
+        # handler. Drop any pre-existing console handler first, so
+        # exactly one console handler remains: the INFO-level one
+        # added below, with one format. DEBUG still goes to the log
+        # file only (file handler level DEBUG).
+        for _handler in list(root_logger.handlers):
+            if isinstance(_handler, logging.StreamHandler) and not isinstance(
+                _handler, logging.FileHandler
+            ):
+                root_logger.removeHandler(_handler)
+                try:
+                    _handler.close()
+                except Exception:
+                    pass
         file_handler = None
         if log_file is not None:
             try:
@@ -3891,13 +3913,25 @@ class ProxyManager:
             # rotate to a different exit IP, so deduping would shrink
             # the pool.
             proxies.append(proxy_config)
-            logging.info("Proxy parsed successfully: %s", proxy_config['server'])
 
         # Remember the split for the counter: only malformed lines are
         # invalid. last_parse_duplicates stays 0 (kept for
         # compatibility) — duplicates are entries now, not skips.
         self.last_parse_malformed = malformed
         self.last_parse_duplicates = 0
+        # Quick fix: one summary line per CHANGE, not one line per
+        # entry. The counter re-parses on every keystroke, so logging
+        # each entry spammed the terminal (~10 lines in 7 ms for one
+        # paste). Log only when the result changes — pasting N lines
+        # logs once, typing does not spam at all.
+        _summary = (len(proxies), malformed)
+        if _summary != getattr(self, '_last_logged_proxy_summary', None):
+            self._last_logged_proxy_summary = _summary
+            if malformed:
+                logging.info("Proxies loaded: %d entries (%d malformed skipped)",
+                             len(proxies), malformed)
+            else:
+                logging.info("Proxies loaded: %d entries", len(proxies))
         return proxies
 
     def initialize_queue(self):
@@ -12289,6 +12323,12 @@ class AppGUI(QMainWindow):
             )
             self.start_btn.setToolTip(message)
             self._set_missing_components_banner(True)
+            # Quick fix: the pill used to say "● Ready" while Start
+            # was disabled for missing browsers — say what is actually
+            # blocking instead (existing 'error'/amber state, no new QSS).
+            if not self._is_run_active():
+                self._set_status_pill(
+                    'error', '● Setup needed — download browsers')
 
     def retry_browser_setup(self) -> None:
         """Re-run browser provisioning without restarting the app."""
@@ -12871,15 +12911,6 @@ class AppGUI(QMainWindow):
         main_layout.addWidget(self.content_panel)
         main_layout.setStretch(0, 0)
         main_layout.setStretch(1, 1)
-
-        # In-app retry for browser provisioning (P3-13). Hidden until the
-        # background browser setup fails, so Start is never left disabled
-        # with only a tooltip and no way forward.
-        self.retry_browser_setup_btn = QPushButton('🔄 Retry browser setup')
-        self.retry_browser_setup_btn.setVisible(False)
-        self.retry_browser_setup_btn.setProperty('primary', True)
-        self.retry_browser_setup_btn.clicked.connect(self.retry_browser_setup)
-        self.statusBar().addPermanentWidget(self.retry_browser_setup_btn)
     
     def create_sidebar(self) -> QWidget:
         """Create the original HumanexBot sidebar navigation."""
@@ -14571,7 +14602,7 @@ class AppGUI(QMainWindow):
         # Control buttons
         control_btn_layout = QHBoxLayout()
         
-        self.start_btn = QPushButton('▶️ Start Automation')
+        self.start_btn = QPushButton('▶️ Start')
         self.start_btn.clicked.connect(self.start_automation)
         # R19 F: Start gets its own 'go' green — the shared 'primary'
         # token stays teal for the other five primary buttons.
@@ -14587,7 +14618,20 @@ class AppGUI(QMainWindow):
         self.stop_btn.setFont(QFont('Segoe UI', 12, QFont.Bold))
         self.stop_btn.setMinimumHeight(50)
         control_btn_layout.addWidget(self.stop_btn)
-        
+
+        # Quick fix: Retry used to live in the status bar
+        # (addPermanentWidget), where the long status messages squeezed
+        # it off the bottom-right window edge. It belongs with the
+        # other controls, in the Start/Stop row — hidden until the
+        # browser setup fails, exactly as before (P3-13).
+        self.retry_browser_setup_btn = QPushButton('🔄 Retry browser setup')
+        self.retry_browser_setup_btn.setVisible(False)
+        self.retry_browser_setup_btn.setProperty('primary', True)
+        self.retry_browser_setup_btn.setFont(QFont('Segoe UI', 12, QFont.Bold))
+        self.retry_browser_setup_btn.setMinimumHeight(50)
+        self.retry_browser_setup_btn.clicked.connect(self.retry_browser_setup)
+        control_btn_layout.addWidget(self.retry_browser_setup_btn)
+
         control_layout.addLayout(control_btn_layout)
         
         # Status
@@ -14682,7 +14726,7 @@ class AppGUI(QMainWindow):
             '2. Set traffic behavior patterns in "Traffic Behaviour" tab\n'
             '3. (Optional) Configure proxy settings in "Proxy Settings" tab\n'
             '4. (Optional) Create custom RPA scripts in "RPA Script Creator" tab\n'
-            '5. Click "Start Automation" to begin\n'
+            '5. Click "Start" to begin\n'
             '6. Monitor progress in the "Logs" tab\n'
             '7. Click "Stop" to halt the automation at any time'
         )
@@ -14814,7 +14858,11 @@ class AppGUI(QMainWindow):
         info.setWordWrap(True)
         layout.addWidget(info)
 
-        layout.addWidget(BrowserComponentsPanel(dialog, include_orbita='orbita' in missing))
+        panel = BrowserComponentsPanel(dialog, include_orbita='orbita' in missing)
+        # Quick fix: keep a reference so closeEvent can stop this
+        # panel's download workers too (see _shutdown_download_workers).
+        self._missing_browsers_panel = panel
+        layout.addWidget(panel)
 
         open_btn = QPushButton('Open Downloads')
         open_btn.clicked.connect(dialog.accept)
@@ -14828,6 +14876,7 @@ class AppGUI(QMainWindow):
         button_row.addWidget(close_btn)
         layout.addLayout(button_row)
         dialog.exec()
+        self._missing_browsers_panel = None
 
     @Slot(bool)
     def _on_browser_components_changed(self, all_installed: bool) -> None:
@@ -14847,8 +14896,18 @@ class AppGUI(QMainWindow):
             if retry_btn is not None:
                 retry_btn.setVisible(False)
             self.statusBar().showMessage('Browser components ready.', 5000)
+            # Quick fix: restore the Ready pill once the gate is met
+            # (it may have been set to "Setup needed" above) — but
+            # never clobber a live run's pill.
+            if not self._is_run_active():
+                self._set_status_pill('ready', '● Ready')
         else:
             self._set_missing_components_banner(True)
+            # Quick fix: keep the pill truthful while browsers are
+            # missing, so it never reads "● Ready" with Start disabled.
+            if not self._is_run_active():
+                self._set_status_pill(
+                    'error', '● Setup needed — download browsers')
 
     def start_automation(self):
         """Start the automation process."""
@@ -15272,6 +15331,47 @@ class AppGUI(QMainWindow):
             QMessageBox.critical(self, 'Error', f'Failed to start automation: {e}\n\nCheck the Logs tab for details, then try again.')
             self.automation_finished()
     
+    def _shutdown_download_workers(self) -> None:
+        """Stop Downloads worker threads before the app exits.
+
+        Quick fix: closeEvent already quits the browser-setup and
+        automation threads (sweep B12 / P3-1); the Downloads panels'
+        worker threads were missed, so closing the app mid-download
+        aborted with "QThread: Destroyed while thread is still
+        running". Only called once the close is confirmed, so a
+        cancelled close leaves downloads running.
+        """
+        panel = getattr(self, 'downloads_panel', None)
+        if panel is not None:
+            try:
+                panel.shutdown_workers()
+            except RuntimeError:
+                pass
+        dialog_panel = getattr(self, '_missing_browsers_panel', None)
+        if dialog_panel is not None:
+            try:
+                dialog_panel.shutdown_workers()
+            except RuntimeError:
+                pass
+
+    def _is_run_active(self) -> bool:
+        """True while an automation run is active (pill guard).
+
+        Quick fix: the status pill must only flip to "Setup needed"
+        when no run is active — never clobber the Running / Stopped /
+        Error state of a live or just-finished run.
+        """
+        worker = getattr(self, 'automation_worker', None)
+        if worker is not None and getattr(worker, 'running', False):
+            return True
+        thread = getattr(self, 'automation_thread', None)
+        if thread is not None:
+            try:
+                return bool(thread.isRunning())
+            except RuntimeError:
+                return False
+        return False
+
     def _set_status_pill(self, state: str, text: str) -> None:
         """Set the status pill state + text (D5, property-driven QSS).
 
@@ -16915,7 +17015,14 @@ class AppGUI(QMainWindow):
             try:
                 if isValid(browser_thread) and browser_thread.isRunning():
                     browser_thread.quit()
-                    browser_thread.wait(5000)
+                    if not browser_thread.wait(5000):
+                        # Quick fix: quit() alone cannot stop a hung
+                        # probe thread, and a still-running QThread
+                        # destroyed at exit aborts with "QThread:
+                        # Destroyed while thread is still running".
+                        # Terminate it — Retry can restart the check.
+                        browser_thread.terminate()
+                        browser_thread.wait(5000)
             except RuntimeError:
                 pass
         if self.automation_worker and self.automation_worker.running:
@@ -16940,6 +17047,7 @@ class AppGUI(QMainWindow):
                         )
                         event.ignore()
                         return
+                self._shutdown_download_workers()
                 event.accept()
             else:
                 event.ignore()
@@ -16953,6 +17061,7 @@ class AppGUI(QMainWindow):
                 BrowserManager.close_orphaned_browsers()
             except Exception:
                 pass
+            self._shutdown_download_workers()
             event.accept()
 
 
