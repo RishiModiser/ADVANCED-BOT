@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import ctypes
 import importlib
 import importlib.metadata
 import os
@@ -158,6 +159,151 @@ def orbita_status() -> RequirementStatus:
     return RequirementStatus("Orbita Browser", "Missing")
 
 
+def _authenticode_signer_subject(path: Path) -> Optional[str]:
+    """Return the signer subject of *path*'s Authenticode signature, or None.
+
+    The signature must verify (WinVerifyTrust, valid chain to a trusted
+    root) - an unsigned file, a tampered file, or an untrusted chain
+    returns None. The subject is the signing certificate's display
+    name (e.g. "Microsoft Corporation"). Windows only; returns None on
+    any other platform and on any error (fail closed). No online
+    revocation check is done, so this works offline. Callers compare
+    the subject to the expected publisher (substring, case-insensitive)
+    so a publisher rename is diagnosable from the returned subject.
+    """
+    if platform.system() != "Windows":
+        return None
+    try:
+        wintrust = ctypes.windll.wintrust
+        crypt32 = ctypes.windll.crypt32
+
+        class _GUID(ctypes.Structure):
+            _fields_ = [
+                ("Data1", ctypes.c_uint32),
+                ("Data2", ctypes.c_uint16),
+                ("Data3", ctypes.c_uint16),
+                ("Data4", ctypes.c_ubyte * 8),
+            ]
+
+        class _WinTrustFileInfo(ctypes.Structure):
+            _fields_ = [
+                ("cbStruct", ctypes.c_uint32),
+                ("pcwszFilePath", ctypes.c_wchar_p),
+                ("hFile", ctypes.c_void_p),
+                ("pgKnownSubject", ctypes.POINTER(_GUID)),
+            ]
+
+        class _WinTrustData(ctypes.Structure):
+            _fields_ = [
+                ("cbStruct", ctypes.c_uint32),
+                ("pPolicyCallbackData", ctypes.c_void_p),
+                ("pSIPClientData", ctypes.c_void_p),
+                ("dwUIChoice", ctypes.c_uint32),
+                ("fdwRevocationChecks", ctypes.c_uint32),
+                ("dwUnionChoice", ctypes.c_uint32),
+                ("pFile", ctypes.POINTER(_WinTrustFileInfo)),
+                ("dwStateAction", ctypes.c_uint32),
+                ("hWVTStateData", ctypes.c_void_p),
+                ("pwszURLReference", ctypes.c_wchar_p),
+                ("dwProvFlags", ctypes.c_uint32),
+                ("dwUIContext", ctypes.c_uint32),
+                ("pSignatureSettings", ctypes.c_void_p),
+            ]
+
+        # WINTRUST_ACTION_GENERIC_VERIFY_V2
+        action = _GUID(0xAAC56B, 0xCD44, 0x11D0,
+                       (0x8C, 0xC2, 0x00, 0xC0, 0x4F, 0xC2, 0x95, 0xEE))
+        file_info = _WinTrustFileInfo()
+        file_info.cbStruct = ctypes.sizeof(_WinTrustFileInfo)
+        file_info.pcwszFilePath = str(path)
+        file_info.hFile = None
+        file_info.pgKnownSubject = None
+        data = _WinTrustData()
+        data.cbStruct = ctypes.sizeof(_WinTrustData)
+        data.dwUIChoice = 2  # WTD_UI_NONE: no dialogs
+        data.fdwRevocationChecks = 0  # WTD_REVOKE_NONE: works offline
+        data.dwUnionChoice = 1  # WTD_CHOICE_FILE
+        data.pFile = ctypes.pointer(file_info)
+        data.dwStateAction = 1  # WTD_STATEACTION_VERIFY
+        data.dwProvFlags = 0
+        data.dwUIContext = 0  # WTD_UICONTEXT_EXECUTE
+        try:
+            status = wintrust.WinVerifyTrust(
+                None, ctypes.byref(action), ctypes.byref(data)
+            )
+        finally:
+            # Release the verification state (even on failure).
+            data.dwStateAction = 2  # WTD_STATEACTION_CLOSE
+            try:
+                wintrust.WinVerifyTrust(
+                    None, ctypes.byref(action), ctypes.byref(data)
+                )
+            except Exception:
+                pass
+        if status != 0:
+            return None
+
+        # Signature is valid and trusted - read the signer certificate.
+        encoding = ctypes.c_uint32(0)
+        content_type = ctypes.c_uint32(0)
+        format_type = ctypes.c_uint32(0)
+        cert_store = ctypes.c_void_p(0)
+        crypt_msg = ctypes.c_void_p(0)
+        cert_context = ctypes.c_void_p(0)
+        # CERT_QUERY_OBJECT_FILE=1,
+        # CERT_QUERY_CONTENT_FLAG_PKCS7_SIGNED_EMBED=0x400,
+        # CERT_QUERY_FORMAT_FLAG_BINARY=1
+        if not crypt32.CryptQueryObject(
+            1, ctypes.c_wchar_p(str(path)), 0x400, 1, 0,
+            ctypes.byref(encoding), ctypes.byref(content_type),
+            ctypes.byref(format_type), ctypes.byref(cert_store),
+            ctypes.byref(crypt_msg), ctypes.byref(cert_context),
+        ):
+            return None
+        try:
+            if not cert_context:
+                return None
+            # CERT_NAME_SIMPLE_DISPLAY_TYPE=4
+            size = crypt32.CertGetNameStringW(
+                cert_context, 4, 0, None, None, 0
+            )
+            if size <= 1:
+                return None
+            buffer = ctypes.create_unicode_buffer(size)
+            if crypt32.CertGetNameStringW(
+                cert_context, 4, 0, None, buffer, size
+            ) <= 1:
+                return None
+            return buffer.value or None
+        finally:
+            if cert_context:
+                crypt32.CertFreeCertificateContext(cert_context)
+            if crypt_msg:
+                crypt32.CryptMsgClose(crypt_msg)
+            if cert_store:
+                crypt32.CertCloseStore(cert_store, 0)
+    except Exception:
+        return None
+
+
+def _safe_extract_zip(zip_ref: zipfile.ZipFile, target_dir: Path) -> None:
+    """Extract *zip_ref* into *target_dir*, refusing Zip Slip.
+
+    Every member path is resolved and required to stay inside the target
+    directory; an absolute path or a '..' component raises
+    zipfile.BadZipFile before anything is written. The caller treats
+    that as a failed download and removes the temp directory.
+    """
+    target = target_dir.resolve()
+    for member in zip_ref.infolist():
+        resolved = (target / member.filename).resolve()
+        if not resolved.is_relative_to(target):
+            raise zipfile.BadZipFile(
+                f"unsafe member path in archive: {member.filename!r}"
+            )
+    zip_ref.extractall(target_dir)
+
+
 def download_orbita_browser(progress_cb: Callable[[int, str], None]) -> tuple[bool, str]:
     """Download Orbita into the bot's own folder and extract it.
 
@@ -215,7 +361,10 @@ def download_orbita_browser(progress_cb: Callable[[int, str], None]) -> tuple[bo
             shutil.rmtree(temp_extract_dir, ignore_errors=True)
             temp_extract_dir.mkdir(parents=True, exist_ok=True)
             with zipfile.ZipFile(target, "r") as zip_ref:
-                zip_ref.extractall(temp_extract_dir)
+                # Round 26 (G2a): safe extraction - a member with an
+                # absolute path or a '..' component is rejected
+                # (Zip Slip) instead of writing outside the temp dir.
+                _safe_extract_zip(zip_ref, temp_extract_dir)
             extracted_dir.mkdir(parents=True, exist_ok=True)
             subfolders = [
                 entry for entry in temp_extract_dir.iterdir() if entry.is_dir()
@@ -235,7 +384,23 @@ def download_orbita_browser(progress_cb: Callable[[int, str], None]) -> tuple[bo
             target.unlink(missing_ok=True)
             return False, f"Orbita extraction failed: {exc}"
         exe = extracted_dir / "chrome.exe"
-        if exe.is_file() and orbita_installation_status() == "installed":
+        if not exe.is_file():
+            shutil.rmtree(extracted_dir, ignore_errors=True)
+            return False, f"Orbita {major} downloaded but chrome.exe did not verify."
+        # Round 26 (G2b): GoLogin publishes no SHA-256 for the Windows
+        # Orbita ZIP, so verify the extracted binary's Authenticode
+        # signature (subject GoLogin) before running it. Fail closed:
+        # an unsigned, untrusted, or wrongly-signed binary is rejected
+        # and the extracted folder is removed.
+        subject = _authenticode_signer_subject(exe)
+        if subject is None or "gologin" not in subject.lower():
+            shutil.rmtree(extracted_dir, ignore_errors=True)
+            detail = f" (signer: {subject})" if subject else " (unsigned or untrusted)"
+            return False, (
+                f"Orbita {major} downloaded but chrome.exe failed signature "
+                f"verification - expected a GoLogin-signed binary{detail}."
+            )
+        if orbita_installation_status() == "installed":
             return True, f"Orbita {major} is ready."
         shutil.rmtree(extracted_dir, ignore_errors=True)
         return False, f"Orbita {major} downloaded but chrome.exe did not verify."
@@ -603,12 +768,14 @@ class SystemRequirementsPanel(QGroupBox):
             return True, "Microsoft Visual C++ Runtime is already installed."
         target = app_data_path("downloads") / "vc_redist.x64.exe"
         target.parent.mkdir(parents=True, exist_ok=True)
-        # Official Microsoft evergreen link (aka.ms/vs/17/release) — the
+        # Official Microsoft evergreen link (aka.ms/vs/17/release) - the
         # download URL is the official one. NOTE: no SHA-256 is pinned
         # here because Microsoft does not publish a fixed hash for this
         # evergreen link (the binary is re-issued). The size + MZ checks
-        # below are only a sanity check, NOT integrity verification, and
-        # the download is rejected (fail closed) if either check fails.
+        # below are only a sanity check. Integrity is verified by the
+        # Authenticode signature check (Round 26, G2c) before the
+        # installer is executed: it must be signed by Microsoft
+        # Corporation, or the download is rejected (fail closed).
         # A published SHA-256 should be pinned here if Microsoft ever
         # provides one for a fixed redistributable build.
         def _report(block_num: int, block_size: int, total_size: int) -> None:
@@ -629,6 +796,17 @@ class SystemRequirementsPanel(QGroupBox):
         if target.stat().st_size < 1_000_000 or target.read_bytes()[:2] != b"MZ":
             target.unlink(missing_ok=True)
             return False, "Downloaded Visual C++ installer failed verification."
+        # Round 26 (G2c): verify the Authenticode signature before
+        # executing the downloaded installer. Fail closed: an unsigned,
+        # untrusted, or wrongly-signed binary is deleted, never run.
+        subject = _authenticode_signer_subject(target)
+        if subject is None or "microsoft corporation" not in subject.lower():
+            target.unlink(missing_ok=True)
+            detail = f" (signer: {subject})" if subject else " (unsigned or untrusted)"
+            return False, (
+                "Downloaded Visual C++ installer failed signature "
+                f"verification - expected a Microsoft-signed binary{detail}."
+            )
         progress_cb(-1, "Installing\u2026")
         try:
             result = subprocess.run(
