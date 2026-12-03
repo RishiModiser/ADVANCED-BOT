@@ -4147,6 +4147,127 @@ class ProxyManager:
     def get_proxy_count(self) -> int:
         """Get total number of loaded proxies."""
         return len(self.proxy_list)
+
+    @staticmethod
+    def proxy_identity(proxy_config: Dict[str, str]) -> Tuple:
+        """Normalized identity of one parsed proxy config.
+
+        Two entries are the SAME proxy when they reach the same
+        endpoint with the same credentials: hostname lowercased
+        with any trailing dot stripped, port as an int, and the
+        scheme as written (lowercased; 'unknown' for a scheme-less
+        line — type detection happens at Start and must not merge
+        a line typed as http:// with one typed bare).
+        Authentication is part of the identity: the same endpoint
+        with a different username/password is a DIFFERENT proxy
+        (rotating providers hand out one endpoint with many
+        session credentials), so it is never counted as a
+        duplicate. Credentials are compared exactly (case
+        matters) and never appear in any log or label — this
+        tuple is for counting only.
+        """
+        server = proxy_config.get('server', '')
+        if '://' in server:
+            scheme, address = server.split('://', 1)
+            scheme = scheme.lower()
+        else:
+            scheme = 'unknown'
+            address = server
+        host, _, port = address.rpartition(':')
+        host = host.lower()
+        if host.endswith('.'):
+            host = host[:-1]
+        try:
+            port_num = int(port)
+        except (TypeError, ValueError):
+            port_num = port
+        return (scheme, host, port_num,
+                proxy_config.get('username'), proxy_config.get('password'))
+
+    @staticmethod
+    def count_unique_proxies(proxies: List[Dict[str, str]]) -> int:
+        """Distinct proxy identities in a parsed list."""
+        return len({ProxyManager.proxy_identity(p) for p in proxies})
+
+    @staticmethod
+    def count_duplicate_proxies(proxies: List[Dict[str, str]]) -> int:
+        """Entries beyond the first occurrence of each identity (0 = no repeats)."""
+        return len(proxies) - ProxyManager.count_unique_proxies(proxies)
+
+    @staticmethod
+    def deduplicate_proxies(proxies: List[Dict[str, str]]) -> List[Dict[str, str]]:
+        """First occurrence of each identity, in original order."""
+        seen = set()
+        kept = []
+        for proxy_config in proxies:
+            identity = ProxyManager.proxy_identity(proxy_config)
+            if identity in seen:
+                continue
+            seen.add(identity)
+            kept.append(proxy_config)
+        return kept
+
+    def analyze_proxy_text(self, proxy_text: str) -> Dict[str, Any]:
+        """Parse proxy text and report counts WITHOUT logging.
+
+        Same single-line parser as parse_proxy_list (so the GUI
+        counter always agrees with what Start would load), but
+        pure: it runs on every keystroke, so it must not log.
+        Returns {'proxies', 'total', 'valid', 'unique',
+        'duplicates', 'invalid': [(line_num, reason), ...]}.
+        'total' counts every entered line (blank lines and '#'
+        comments excluded); 'invalid' carries only the line
+        number and the parser's reason — never the raw line,
+        which may contain a password.
+        """
+        proxies: List[Dict[str, str]] = []
+        invalid: List[Tuple[int, str]] = []
+        total = 0
+        for line_num, raw_line in enumerate(proxy_text.split('\n'), 1):
+            line = raw_line.strip()
+            if not line or line.startswith('#'):
+                continue
+            total += 1
+            try:
+                proxies.append(self._parse_proxy_line(line))
+            except ValueError as e:
+                invalid.append((line_num, str(e)))
+        unique = self.count_unique_proxies(proxies)
+        return {
+            'proxies': proxies,
+            'total': total,
+            'valid': len(proxies),
+            'unique': unique,
+            'duplicates': len(proxies) - unique,
+            'invalid': invalid,
+        }
+
+    def deduplicate_proxy_text(self, proxy_text: str) -> str:
+        """Drop repeated proxy lines from raw text, keep first occurrence.
+
+        Blank lines and '#' comments are kept as-is; malformed
+        lines are kept too (the user may still be typing them) —
+        only a well-formed line whose normalized identity was
+        already seen is removed. The returned text is what the
+        input box gets when the user enables 'Remove duplicates'.
+        """
+        seen = set()
+        kept_lines = []
+        for raw_line in proxy_text.split('\n'):
+            line = raw_line.strip()
+            if not line or line.startswith('#'):
+                kept_lines.append(raw_line)
+                continue
+            try:
+                identity = self.proxy_identity(self._parse_proxy_line(line))
+            except ValueError:
+                kept_lines.append(raw_line)
+                continue
+            if identity in seen:
+                continue
+            seen.add(identity)
+            kept_lines.append(raw_line)
+        return '\n'.join(kept_lines)
     
     @staticmethod
     def _mask_ipv6_host(host: str) -> str:
@@ -5055,6 +5176,7 @@ class BrowserManager:
             self.log_manager.log('Initializing Playwright...')
             self.playwright = await async_playwright().start()
             self.log_manager.log('✓ Playwright started successfully')
+            self.log_manager.log('Browser engine initialized')
             # Log the exact managed browser executables so there is no
             # doubt which browser the bot launches: the Playwright
             # bundled Chromium (the same one the Downloads section
@@ -6863,6 +6985,7 @@ class AutomationWorker(QObject):
         for slot_num in range(1, requested + 1):
             _spawn(slot_num)
         self.emit_log(f'✓ Created {len(tasks)} browser slots (requested {requested})')
+        self.emit_log(f'Requested QA browser slots: {requested}')
         self._emit_progress(0)  # Sweep L4: progress starts at 0/total
 
         # Let the first wave open (interruptible so an instant Stop is
@@ -6897,6 +7020,7 @@ class AutomationWorker(QObject):
                 'starting or failed to open; see the slot logs above.',
                 'WARNING',
             )
+        self.emit_log(f'Active browser slots: {opened}')
 
         # Round 20 (S6): periodic live-count audit, piggybacked on the
         # wait loop (no new thread/timer) — logs only, never respawns.
@@ -11323,6 +11447,11 @@ class AutomationWorker(QObject):
             # the visit loop (it would only show ERR_PROXY_CONNECTION_FAILED).
             if not await self._validate_proxies():
                 return
+            # §9: only when proxies are actually enabled — with
+            # proxies off _validate_proxies returns True without
+            # testing anything, so the line would be a lie there.
+            if proxy_manager.proxy_enabled:
+                self.emit_log('Connectivity tests completed')
             # Sweep B7: Stop may have been pressed during the (long)
             # pre-flight — abort before any browser opens.
             if not self.running:
@@ -11772,6 +11901,11 @@ class AutomationWorker(QObject):
             # the visit loop (it would only show ERR_PROXY_CONNECTION_FAILED).
             if not await self._validate_proxies():
                 return
+            # §9: only when proxies are actually enabled — with
+            # proxies off _validate_proxies returns True without
+            # testing anything, so the line would be a lie there.
+            if proxy_manager.proxy_enabled:
+                self.emit_log('Connectivity tests completed')
             # Sweep B7: Stop may have been pressed during the (long)
             # pre-flight — abort before any browser opens.
             if not self.running:
@@ -14582,6 +14716,33 @@ class AppGUI(QMainWindow):
         self.proxy_count_label = QLabel('📊 Proxies loaded: 0')
         self.proxy_count_label.setStyleSheet('color: #15803d; font-weight: bold; font-size: 12px;')
         proxy_list_layout.addWidget(self.proxy_count_label)
+
+        # Invalid-line details: the parser's per-line reason, shown
+        # in the GUI (not just the log) so a bad line can be fixed
+        # without hunting through the log file. Only the line number
+        # and the reason are shown — never the raw line, which may
+        # contain a password. Hidden when every line parses.
+        self.proxy_invalid_label = QLabel('')
+        self.proxy_invalid_label.setObjectName('hintLabel')
+        self.proxy_invalid_label.setWordWrap(True)
+        self.proxy_invalid_label.setStyleSheet('color: #b91c1c; font-size: 12px;')
+        self.proxy_invalid_label.hide()
+        proxy_list_layout.addWidget(self.proxy_invalid_label)
+
+        # Remove duplicates: OFF by default and never automatic.
+        # Duplicates are KEPT by design (rotating proxies need every
+        # pasted line — the same endpoint with different session
+        # credentials is a different proxy). Only an explicit tick
+        # here removes repeats, keeping the first occurrence.
+        self.proxy_remove_dupes_check = QCheckBox('Remove duplicate proxies (keep first occurrence)')
+        self.proxy_remove_dupes_check.setChecked(self._load_proxy_remove_duplicates_setting())
+        self.proxy_remove_dupes_check.setToolTip(
+            'Duplicates are kept by default: rotating proxies need every pasted line. '
+            'Tick this to delete repeated lines (first occurrence kept).'
+        )
+        self.proxy_remove_dupes_check.stateChanged.connect(self._on_remove_duplicates_toggled)
+        self.proxy_remove_dupes_check.setEnabled(False)
+        proxy_list_layout.addWidget(self.proxy_remove_dupes_check)
         
         # Import from file button
         import_btn = QPushButton('📁 Import from File')
@@ -14621,38 +14782,87 @@ class AppGUI(QMainWindow):
         self.proxy_import_btn.setEnabled(enabled)
         self.proxy_mode_combo.setEnabled(enabled)
         self.proxy_loop_count_spin.setEnabled(enabled)
+        self.proxy_remove_dupes_check.setEnabled(enabled)
     
     def update_proxy_count(self):
-        """Update proxy count label based on current input."""
+        """Update the proxy counts from the current input (live, per edit).
+
+        Total / Valid / Unique / Duplicates / Invalid, from the same
+        parser Start uses (ProxyManager.analyze_proxy_text), so the
+        counter always agrees with what a run would load. Invalid
+        lines list their line number + the parser's reason in the
+        label below the counter — never the raw line, which may
+        contain a password. Duplicates are counted, never hidden:
+        they stay in the pool unless the user ticks 'Remove
+        duplicates'.
+        """
         try:
             proxy_text = self.proxy_list_input.toPlainText()
             if not proxy_text.strip():
                 self.proxy_count_label.setText('📊 Proxies loaded: 0')
+                self.proxy_invalid_label.setText('')
+                self.proxy_invalid_label.hide()
                 return
-            
-            # Reuse proxy manager for parsing (same parser Start uses, so
-            # the counter always agrees with what a run would load).
-            proxies = self._proxy_count_manager.parse_proxy_list(proxy_text)
-            count = len(proxies)
-            # Only lines the parser actually rejected are invalid.
-            # Duplicates are NOT skipped: every well-formed line is a
-            # separate entry (rotating proxies need every pasted line,
-            # even an exact repeat), so count includes them all.
-            invalid = getattr(self._proxy_count_manager, 'last_parse_malformed', 0)
-            if invalid > 0:
-                self.proxy_count_label.setText(
-                    f'📊 Proxies loaded: {count} ({invalid} line(s) invalid — check format ip:port)'
-                )
-            else:
-                self.proxy_count_label.setText(f'📊 Proxies loaded: {count}')
 
-            if count > 0 and invalid == 0:
+            stats = self._proxy_count_manager.analyze_proxy_text(proxy_text)
+            total = stats['total']
+            valid = stats['valid']
+            unique = stats['unique']
+            duplicates = stats['duplicates']
+            invalid = stats['invalid']
+            self.proxy_count_label.setText(
+                f'📊 Proxies: {total} total · {valid} valid · {unique} unique · '
+                f'{duplicates} duplicate(s) · {len(invalid)} invalid'
+            )
+
+            if invalid:
+                # First 5 reasons, then a roll-up — a 500-line paste
+                # must not grow the label without bound.
+                shown = '; '.join(
+                    f'Line {line_num}: {reason}'
+                    for line_num, reason in invalid[:5]
+                )
+                if len(invalid) > 5:
+                    shown += f'; …and {len(invalid) - 5} more invalid line(s)'
+                self.proxy_invalid_label.setText(f'⚠ Invalid: {shown}')
+                self.proxy_invalid_label.show()
+            else:
+                self.proxy_invalid_label.setText('')
+                self.proxy_invalid_label.hide()
+
+            if valid > 0 and not invalid:
                 self.proxy_count_label.setStyleSheet('color: #15803d; font-weight: bold; font-size: 12px;')
             else:
                 self.proxy_count_label.setStyleSheet('color: #dc2626; font-weight: bold; font-size: 12px;')
-        except Exception as e:
-            self.proxy_count_label.setText(f'📊 Proxies loaded: 0 (Error parsing)')
+        except Exception:
+            self.proxy_count_label.setText('📊 Proxies loaded: 0 (Error parsing)')
             self.proxy_count_label.setStyleSheet('color: #dc2626; font-weight: bold; font-size: 12px;')
+
+    def _on_remove_duplicates_toggled(self, state):
+        """'Remove duplicates' ticked: drop repeated lines, keep first.
+
+        Only runs on the explicit user tick — duplicates are never
+        removed while typing. Persists the choice; the Start path
+        re-applies it as a backstop (a paste made after the tick).
+        """
+        checked = state in (Qt.Checked, Qt.Checked.value)
+        self._save_bot_setting('proxy_remove_duplicates', bool(checked))
+        if not checked:
+            return
+        try:
+            text = self.proxy_list_input.toPlainText()
+            deduped = self._proxy_count_manager.deduplicate_proxy_text(text)
+            if deduped != text:
+                self.proxy_list_input.setPlainText(deduped)
+                # setPlainText fires textChanged -> update_proxy_count.
+                self.log_manager.log('Duplicate proxies removed (first occurrence kept)')
+        except Exception:
+            pass
+
+    def _load_proxy_remove_duplicates_setting(self) -> bool:
+        """Saved 'Remove duplicates' choice; default False (KEEP)."""
+        stored = self._load_bot_setting('proxy_remove_duplicates', False)
+        return bool(stored) if isinstance(stored, bool) else False
 
     def _load_proxy_mode_setting(self) -> str:
         """Load the saved proxy mode, defaulting to 'rotating'.
@@ -15762,6 +15972,28 @@ class AppGUI(QMainWindow):
                 # Parse proxy list
                 self.automation_worker.browser_manager.proxy_manager.proxy_list = \
                     self.automation_worker.browser_manager.proxy_manager.parse_proxy_list(config['proxy_list'])
+
+                # §9 status lines: entries parsed, unique identities,
+                # and any malformed lines skipped (the GUI counter
+                # shows the per-line reasons; the log keeps the count).
+                _pm_start = self.automation_worker.browser_manager.proxy_manager
+                _parsed_total = len(_pm_start.proxy_list)
+                self.log_manager.log(f'Proxy entries parsed: {_parsed_total}')
+                self.log_manager.log(f'Unique proxies: {ProxyManager.count_unique_proxies(_pm_start.proxy_list)}')
+                _malformed = getattr(_pm_start, 'last_parse_malformed', 0)
+                if _malformed:
+                    self.log_manager.log(f'{_malformed} proxy line(s) skipped as invalid — see the proxy counter for the reasons', 'WARNING')
+
+                # 'Remove duplicates' backstop: the tick dedupes the
+                # input text when pressed, but a paste made after the
+                # tick can reintroduce repeats — dedupe the parsed
+                # pool too so the setting is honoured at Start.
+                if self.proxy_remove_dupes_check.isChecked():
+                    _deduped = ProxyManager.deduplicate_proxies(_pm_start.proxy_list)
+                    _removed = _parsed_total - len(_deduped)
+                    if _removed:
+                        _pm_start.proxy_list = _deduped
+                        self.log_manager.log(f'Removed {_removed} duplicate proxy entr(y/ies) (first occurrence kept)')
 
                 # Proxy mode + loop count from the proxy section.
                 # Rotating loops the list for the loop count; Sticky
@@ -17664,6 +17896,10 @@ def main():
         license_expires_at=getattr(activation, 'verified_expires_at', None)
     )
     window.show()
+    # §9 status lines: the GUI log the user sees starts here, so
+    # startup is visible in the Logs tab as well as the log file.
+    window.log_manager.log('Application initialized')
+    window.log_manager.log('GUI ready')
     if orphaned:
         window.statusBar().showMessage(
             f"✓ Closed {orphaned} leftover browser process(es) from a previous "
