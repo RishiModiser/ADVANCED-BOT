@@ -135,6 +135,56 @@ except ProfileValidationError:
     check("malformed proxy rejected", True)
 
 # ---------------------------------------------------------------------------
+# 1b. Fingerprint field (Orbita W4, M3) — store round-trip
+# ---------------------------------------------------------------------------
+_fp = {
+    "timezone": "Asia/Tokyo", "locale": "ja-JP", "language": "ja",
+    "resolution": "1920x1080", "hardware_concurrency": 16,
+    "device_memory": 4, "canvas": "real", "webgl": "off",
+    "webrtc": "relay_only", "platform": "MacIntel",
+    "user_agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7)",
+}
+fp_rec = store2.create_profile("Tokyo", fingerprint=_fp)
+check("create stores the fingerprint dict",
+      fp_rec["fingerprint"] == _fp, str(fp_rec.get("fingerprint")))
+_fp["timezone"] = "Mars/Olympus"  # mutating the caller's dict must not leak in
+check("stored fingerprint is a deep copy of the caller's dict",
+      fp_rec["fingerprint"]["timezone"] == "Asia/Tokyo")
+store3 = ProfileStore(data_dir=root)
+check("fingerprint persists across restarts",
+      store3.get_profile(fp_rec["id"])["fingerprint"] == fp_rec["fingerprint"])
+try:
+    new_profile_record("Bad fp", fingerprint="1920x1080")
+    check("non-dict fingerprint rejected", False, "no error raised")
+except ProfileValidationError:
+    check("non-dict fingerprint rejected", True)
+check("fingerprint defaults to None when unset",
+      new_profile_record("Plain")["fingerprint"] is None)
+edited_fp = store3.update_profile(fp_rec["id"], fingerprint={"timezone": "Europe/Berlin"})
+check("edit replaces the fingerprint dict",
+      edited_fp["fingerprint"] == {"timezone": "Europe/Berlin"})
+try:
+    store3.update_profile(fp_rec["id"], fingerprint="nope")
+    check("edit rejects non-dict fingerprint", False, "no error raised")
+except ProfileValidationError:
+    check("edit rejects non-dict fingerprint", True)
+fp_clone = store3.clone_profile(fp_rec["id"])
+check("clone copies the fingerprint",
+      fp_clone["fingerprint"] == {"timezone": "Europe/Berlin"})
+fp_clone["fingerprint"]["timezone"] = "Asia/Tokyo"
+check("clone fingerprint is a deep copy",
+      store3.get_profile(fp_rec["id"])["fingerprint"] == {"timezone": "Europe/Berlin"})
+exported = store3.export_profile(fp_rec["id"])
+imported = store3.import_profile(exported)
+check("export/import round-trips the fingerprint",
+      imported["fingerprint"] == {"timezone": "Europe/Berlin"}
+      and imported["id"] != fp_rec["id"])
+legacy = {"name": "Legacy", "locale": "en-US"}  # pre-W4 record, no fingerprint key
+imported_legacy = store3.import_profile(legacy)
+check("record without a fingerprint key imports as None",
+      imported_legacy["fingerprint"] is None)
+
+# ---------------------------------------------------------------------------
 # 2. Clone / reset / delete
 # ---------------------------------------------------------------------------
 clone = store2.clone_profile(rec["id"])
@@ -486,11 +536,12 @@ check("create_context takes the in-use lock at the dir step",
       "_profile_registry.acquire(" in _create_src)
 check("create_context uses the profile proxy instead of the queue",
       "_profile_proxy_config(profile_record)" in _create_src)
-check("create_context applies the profile UA / locale / timezone / resolution",
-      "profile_record['user_agent']" in _create_src
-      and "fingerprint['locale'] = profile_record['locale']" in _create_src
-      and "fingerprint['timezone'] = _profile_tz.strip()" in _create_src
-      and "viewport = {'width': _res_w, 'height': _res_h}" in _create_src)
+check("create_context applies the profile UA / locale / timezone / resolution via the M4 fold",
+      "profile_record.get('fingerprint')" in _create_src
+      and "_folded['locale'] = profile_record['locale'].strip()" in _create_src
+      and "_folded['timezone'] = _fold_tz.strip()" in _create_src
+      and "_folded['resolution'] = profile_record['resolution']" in _create_src
+      and "_folded['user_agent'] = profile_record['user_agent'].strip()" in _create_src)
 check("create_context tags a persistent context (never a temp dir)",
       "context._profile_id = profile_record['id']" in _create_src
       and "context._persistent_profile_dir = user_data_dir" in _create_src)
