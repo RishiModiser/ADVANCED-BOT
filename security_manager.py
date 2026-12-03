@@ -1,9 +1,17 @@
 #!/usr/bin/env python3
 """
-Advanced Security Manager for HUMANEX BOT v5.0
-Provides enterprise-grade protection against cracking, tampering, and unauthorized use.
+Security Manager for HUMANEX BOT v5.0.
+
+Provides device/user-bound encryption for the bot's stored data (the
+cookie cache, config files, and the non-Windows license fallback),
+plus rate limiting and a startup integrity check of the security
+directory's key files. It does NOT make the installed app undecryptable
+or tamper-proof: the shipped bundle is readable Python bytecode, and a
+process running as the same Windows user can call DPAPI just like the
+app can. See the Round 26 security audit for the honest ceiling.
 """
 
+import ctypes
 import os
 import sys
 import json
@@ -30,19 +38,42 @@ except ImportError:
 # Encrypted-blob format (encrypt_bytes / decrypt_bytes, and the cookie
 # cache in humanexbot_v5.py):
 #   bytes 0..3  magic b'HXB1' ("Humanex Bot" envelope)
-#   byte  4     format version (currently 1)
+#   byte  4     format version (2 = current, 1 = legacy)
 #   bytes 5..   Fernet token (AES-128-CBC + HMAC-SHA256, as produced by
 #               cryptography.fernet)
 # The magic + version let callers tell an encrypted blob apart from a
-# legacy plaintext file without trying to decrypt it. The PBKDF2 salt
-# is NOT stored in the blob: the key is derived from the HWID (or a
-# caller-supplied password) plus the per-install salt persisted in the
-# security dir (pbkdf2.salt), exactly as encrypt_config/decrypt_config
-# do. A blob therefore decrypts only on the install that created it;
-# if the salt file is lost or regenerated, old blobs are undecryptable
-# and callers must treat them as corrupt.
+# legacy plaintext file without trying to decrypt it, and let
+# decrypt_bytes() pick the right key derivation for the blob's version.
+#
+# Version 2 (current, Round 26): the Fernet key is derived from a
+# random 32-byte master key with PBKDF2 (per-purpose - see
+# _derive_purpose_key - plus the per-install salt in pbkdf2.salt).
+# The master key itself is stored DPAPI-protected in security/master.key
+# (envelope b'HXMK1' + the DPAPI blob), so it cannot leave the Windows
+# user + machine that created it. A copied app-data folder is useless
+# on another machine/user: DPAPI cannot unprotect the master key there,
+# so v2 blobs do not decrypt. (A process running as the SAME user can
+# still call DPAPI - that is inherent to DPAPI user scope, not a flaw
+# in this scheme; see the Round 26 audit.)
+#
+# Version 1 (legacy): the key is derived from the HWID (or a
+# caller-supplied password) plus the per-install salt. The HWID and the
+# salt are both plaintext files in the same directory tree, so a v1
+# blob decrypts anywhere the folder is copied to. v1 blobs are still
+# readable (migration path: decrypt with the legacy derivation, then
+# re-encrypt as v2 - see migrate_blob()), and new blobs are v1 only
+# when no master key exists: on non-Windows (no DPAPI) or when a caller
+# supplies a password (portable by design). On Windows, encryption with
+# no master key fails closed instead of silently writing a v1 blob.
+#
+# The per-install salt (pbkdf2.salt) is NOT stored in the blob; it is
+# persisted in the security dir. If the salt file is lost or
+# regenerated, old blobs are undecryptable and callers must treat them
+# as corrupt.
 ENCRYPTED_MAGIC = b'HXB1'
-ENCRYPTED_FORMAT_VERSION = 1
+ENCRYPTED_FORMAT_VERSION = 2
+ENCRYPTED_FORMAT_VERSION_LEGACY = 1
+MASTER_KEY_MAGIC = b'HXMK1'
 _ENCRYPTED_HEADER_LEN = len(ENCRYPTED_MAGIC) + 1
 
 
@@ -61,17 +92,73 @@ def is_encrypted_blob(data) -> bool:
 
 
 
+if os.name == "nt":
+    class _DpapiBlob(ctypes.Structure):
+        _fields_ = [("cbData", ctypes.c_uint32),
+                    ("pbData", ctypes.POINTER(ctypes.c_ubyte))]
+
+    def _dpapi_protect(payload: bytes) -> bytes:
+        """Protect *payload* with Windows DPAPI (current user + machine).
+
+        Same pattern as license_client.py's _dpapi_protect (duplicated
+        here because license_client imports this module for the LOCAL2
+        license envelope - importing it back would be a cycle). Raises
+        OSError if DPAPI fails.
+        """
+        crypt = ctypes.windll.crypt32.CryptProtectData
+        local_free = ctypes.windll.kernel32.LocalFree
+        source = (ctypes.c_ubyte * len(payload)).from_buffer_copy(payload)
+        blob_in = _DpapiBlob(len(payload), source)
+        blob_out = _DpapiBlob()
+        if not crypt(ctypes.byref(blob_in), None, None, None, None, 0,
+                     ctypes.byref(blob_out)):
+            raise OSError("Windows data protection failed")
+        try:
+            return ctypes.string_at(blob_out.pbData, blob_out.cbData)
+        finally:
+            local_free(blob_out.pbData)
+
+    def _dpapi_unprotect(payload: bytes) -> bytes:
+        """Reverse _dpapi_protect. Raises OSError if DPAPI fails (e.g. the
+        blob was protected by a different user or machine)."""
+        crypt = ctypes.windll.crypt32.CryptUnprotectData
+        local_free = ctypes.windll.kernel32.LocalFree
+        source = (ctypes.c_ubyte * len(payload)).from_buffer_copy(payload)
+        blob_in = _DpapiBlob(len(payload), source)
+        blob_out = _DpapiBlob()
+        if not crypt(ctypes.byref(blob_in), None, None, None, None, 0,
+                     ctypes.byref(blob_out)):
+            raise OSError("Windows data protection failed")
+        try:
+            return ctypes.string_at(blob_out.pbData, blob_out.cbData)
+        finally:
+            local_free(blob_out.pbData)
+else:
+    def _dpapi_protect(payload: bytes) -> bytes:
+        raise OSError("Windows data protection is not available on this platform")
+
+    def _dpapi_unprotect(payload: bytes) -> bytes:
+        raise OSError("Windows data protection is not available on this platform")
+
+
 class SecurityManager:
     """
-    Comprehensive security manager for bot protection.
-    
-    Features:
-    - Hardware ID binding
-    - File integrity checking
-    - Configuration encryption
-    - Anti-tampering measures
-    - Rate limiting
-    - Secure logging
+    Device/user-bound encryption for the bot's stored data, plus rate
+    limiting and a startup integrity check.
+
+    What it actually provides:
+    - Cookie/config/file encryption (Fernet) keyed by a DPAPI-bound
+      master key on Windows (v2 blobs) or the HWID + per-install salt
+      elsewhere (v1 blobs, legacy).
+    - A checksum baseline over the security directory's key files
+      (verify_integrity) - catches accidental corruption, not a
+      determined attacker (the baseline is unsigned plaintext).
+    - Rate limiting and (log-only) environment notes.
+
+    What it does NOT provide: tamper-proofing, or any protection
+    against a process running as the same user (DPAPI user scope is
+    decryptable by any same-user process) or against someone
+    inspecting the installed app. See the Round 26 security audit.
     """
     
     def __init__(self, app_name: str = "HUMANEX BOT v5.0", data_dir: Optional[Path] = None):
@@ -85,6 +172,11 @@ class SecurityManager:
         self.config_file = self.security_dir / "config.enc"
         self.integrity_file = self.security_dir / "integrity.json"
         self.salt_file = self.security_dir / "pbkdf2.salt"
+        # Round 26 (G1): the DPAPI-protected master key (b'HXMK1' +
+        # DPAPI blob). Created lazily by _get_or_create_master_key()
+        # on first encryption, or eagerly at startup by
+        # ensure_key_material().
+        self.master_key_file = self.security_dir / "master.key"
         
         self._master_key = None
         self._session_token = None
@@ -252,6 +344,93 @@ class SecurityManager:
         )
         return base64.urlsafe_b64encode(kdf.derive(key_source.encode()))
 
+    def _get_or_create_master_key(self) -> Optional[bytes]:
+        """Return the 32-byte DPAPI-bound master key, creating it once.
+
+        Windows only. The key is random per install and stored
+        DPAPI-protected in security/master.key, so it cannot leave the
+        Windows user + machine that created it. Returns None on
+        non-Windows, or if DPAPI fails (fail closed - the caller must
+        not silently fall back to the portable v1 derivation on
+        Windows). A stored key that cannot be unprotected (corrupt
+        file, or a folder copied from another machine/user) is replaced
+        with a fresh key: the old v2 blobs are unrecoverable either way,
+        and regenerating lets the app keep working.
+        """
+        if self._master_key is not None:
+            return self._master_key
+        if os.name != "nt":
+            return None
+        stored = None
+        try:
+            if self.master_key_file.exists():
+                envelope = self.master_key_file.read_bytes()
+                if envelope.startswith(MASTER_KEY_MAGIC):
+                    stored = _dpapi_unprotect(envelope[len(MASTER_KEY_MAGIC):])
+        except Exception:
+            stored = None
+        if stored is not None and len(stored) == 32:
+            self._master_key = stored
+            return self._master_key
+        if self.master_key_file.exists():
+            # Present but unusable (bad magic, corrupt blob, wrong
+            # length, or a folder copied from another machine/user):
+            # replace it. The old v2 blobs are unrecoverable either way.
+            self._log_security_event("master_key_regenerated", {})
+        try:
+            master = secrets.token_bytes(32)
+            self.master_key_file.write_bytes(
+                MASTER_KEY_MAGIC + _dpapi_protect(master)
+            )
+            self._master_key = master
+            return self._master_key
+        except Exception:
+            return None
+
+    def _derive_purpose_key(self, purpose: str) -> Optional[bytes]:
+        """Derive a Fernet key for *purpose* from the DPAPI master key.
+
+        PBKDF2-HMAC-SHA256 (100 000 iterations) over the master key plus
+        the purpose label, salted with the per-install salt. The purpose
+        label domain-separates keys so a blob for one purpose (e.g. the
+        cookie cache, "bytes") cannot be decrypted as another (e.g. a
+        config blob, "config"). Returns None when no master key is
+        available (non-Windows, or DPAPI failure).
+        """
+        master = self._get_or_create_master_key()
+        if master is None:
+            return None
+        kdf = PBKDF2HMAC(
+            algorithm=hashes.SHA256(),
+            length=32,
+            salt=self._get_or_create_salt(),
+            iterations=100000,
+        )
+        return base64.urlsafe_b64encode(
+            kdf.derive(master + b"|" + purpose.encode("utf-8"))
+        )
+
+    def ensure_key_material(self) -> None:
+        """Create the per-install key files if they do not exist yet.
+
+        Called at startup (before verify_integrity) so the integrity
+        baseline - written on first run - covers them; they are created
+        lazily on first encryption otherwise, so this only moves the
+        creation earlier. Never raises.
+        """
+        try:
+            self.get_hardware_id()
+        except Exception:
+            pass
+        try:
+            self._get_or_create_salt()
+        except Exception:
+            pass
+        try:
+            self._get_or_create_master_key()
+        except Exception:
+            pass
+
     def encrypt_config(self, config_data: Dict[str, Any],
                       password: Optional[str] = None) -> bool:
         """
@@ -272,12 +451,30 @@ class SecurityManager:
             return False
         
         try:
-            # Use password or hardware ID as key source
-            key_source = password or self.get_hardware_id()
+            # Round 26 (G1): no password -> the DPAPI-bound master key
+            # (purpose "config"). On Windows without a master key, fail
+            # closed instead of silently writing a portable v1 blob;
+            # on non-Windows there is no DPAPI, so the HWID +
+            # per-install salt derivation is the best available. A
+            # caller password is portable by design, so it keeps the
+            # legacy derivation.
+            key = None
+            if password is None:
+                key = self._derive_purpose_key("config")
+                if key is None and os.name == "nt":
+                    self._log_security_event(
+                        "encryption_error",
+                        {"error": "DPAPI master key unavailable; refusing to encrypt config"},
+                    )
+                    return False
+            if key is None:
+                # Caller password, or no master key (non-Windows):
+                # legacy HWID/password + per-install salt derivation.
+                key_source = password or self.get_hardware_id()
 
-            # Per-install random salt (generated once, persisted in the
-            # security dir); never the static app name.
-            key = self._derive_key(key_source, self._get_or_create_salt())
+                # Per-install random salt (generated once, persisted in the
+                # security dir); never the static app name.
+                key = self._derive_key(key_source, self._get_or_create_salt())
 
             # Encrypt data
             fernet = Fernet(key)
@@ -315,34 +512,41 @@ class SecurityManager:
             return None
         
         try:
-            # Use password or hardware ID as key source
-            key_source = password or self.get_hardware_id()
+            with open(self.config_file, 'rb') as f:
+                encrypted = f.read()
 
-            # Try the per-install salt first; fall back to the legacy
-            # static (app-name) salt so configs encrypted before the
-            # per-install salt existed can still be decrypted.
+            # Round 26 (G1): try the DPAPI master key (purpose "config")
+            # first - that is what new blobs use. Then the legacy
+            # derivations (per-install salt, then the old static
+            # app-name salt) so configs encrypted before this release
+            # still decrypt. A wrong key just fails the Fernet
+            # authentication and we move on to the next candidate.
+            candidate_keys = []
+            if password is None:
+                purpose_key = self._derive_purpose_key("config")
+                if purpose_key is not None:
+                    candidate_keys.append(purpose_key)
+            key_source = password or self.get_hardware_id()
             salts = [self._stored_salt(), self._legacy_salt(self.app_name)]
             salts = [s for s in salts if s is not None]
             # Deduplicate while preserving order.
             seen = set()
             salts = [s for s in salts if not (s in seen or seen.add(s))]
-
-            with open(self.config_file, 'rb') as f:
-                encrypted = f.read()
+            for salt in salts:
+                candidate_keys.append(self._derive_key(key_source, salt))
 
             last_error = None
-            for salt in salts:
+            for key in candidate_keys:
                 try:
-                    key = self._derive_key(key_source, salt)
                     fernet = Fernet(key)
                     decrypted = fernet.decrypt(encrypted)
                     return json.loads(decrypted.decode())
-                except Exception as e:  # InvalidToken or bad payload; try next salt
+                except Exception as e:  # InvalidToken or bad payload; try next key
                     last_error = e
                     continue
 
             raise last_error if last_error is not None else ValueError(
-                "decryption failed with all known salts"
+                "decryption failed with all known keys"
             )
 
         except Exception as e:
@@ -376,7 +580,8 @@ class SecurityManager:
         return None
 
     def encrypt_bytes(self, plaintext: bytes,
-                      password: Optional[str] = None) -> Optional[bytes]:
+                      password: Optional[str] = None,
+                      purpose: str = "bytes") -> Optional[bytes]:
         """
         Encrypt arbitrary bytes to an encrypted blob.
 
@@ -384,9 +589,16 @@ class SecurityManager:
         writes to this manager's own fixed config file: the caller
         decides where the returned blob is stored (e.g. the cookie
         cache). Format is ENCRYPTED_MAGIC + version byte + Fernet
-        token; see the module constants above. The key is derived
-        from the hardware ID (or *password* if given) plus the
-        per-install PBKDF2 salt, exactly as encrypt_config() does.
+        token; see the module constants above.
+
+        Key (Round 26, G1): with no *password*, the key is derived
+        from the DPAPI-bound master key for *purpose* (v2 blob) - so
+        the blob decrypts only on the Windows user + machine that
+        created it. On Windows, if no master key is available, this
+        fails closed (returns None) instead of silently writing a
+        portable v1 blob. On non-Windows (no DPAPI) and when a caller
+        *password* is given (portable by design), the legacy HWID /
+        password + per-install salt derivation is used (v1 blob).
 
         Returns the encrypted blob, or None if the cryptography
         package is unavailable or encryption fails.
@@ -399,34 +611,58 @@ class SecurityManager:
             return None
 
         try:
-            key_source = password or self.get_hardware_id()
-            key = self._derive_key(key_source, self._get_or_create_salt())
+            version = ENCRYPTED_FORMAT_VERSION
+            key = None
+            if password is None:
+                key = self._derive_purpose_key(purpose)
+                if key is None and os.name == "nt":
+                    # No DPAPI master key on Windows: fail closed.
+                    self._log_security_event(
+                        "encryption_error",
+                        {"error": "DPAPI master key unavailable; refusing to encrypt"},
+                    )
+                    return None
+            if key is None:
+                # Caller password, or non-Windows (no DPAPI): legacy
+                # HWID/password + per-install salt derivation (v1).
+                version = ENCRYPTED_FORMAT_VERSION_LEGACY
+                key_source = password or self.get_hardware_id()
+                key = self._derive_key(key_source, self._get_or_create_salt())
             token = Fernet(key).encrypt(bytes(plaintext))
-            return ENCRYPTED_MAGIC + bytes([ENCRYPTED_FORMAT_VERSION]) + token
+            return ENCRYPTED_MAGIC + bytes([version]) + token
         except Exception as e:
             self._log_security_event("encryption_error", {"error": str(e)})
             return None
 
     def decrypt_bytes(self, blob: bytes,
-                      password: Optional[str] = None) -> Optional[bytes]:
+                      password: Optional[str] = None,
+                      purpose: str = "bytes") -> Optional[bytes]:
         """
         Decrypt a blob produced by encrypt_bytes().
+
+        The version byte picks the key derivation: v2 blobs use the
+        DPAPI-bound master key for *purpose*; v1 blobs (legacy) use
+        the HWID / password + per-install salt derivation, so blobs
+        written before Round 26 still decrypt (and callers should
+        re-encrypt them via migrate_blob()). A v2 blob whose master
+        key is unavailable (another machine/user, DPAPI failure) does
+        NOT fall back to the legacy derivation - that would defeat
+        the point of the DPAPI binding.
 
         Returns the plaintext bytes, or None when the blob is not in
         the encrypted format (check is_encrypted_blob() first to tell
         that case apart), its version is unsupported, the cryptography
-        package is unavailable, or no known salt decrypts it
+        package is unavailable, or no known key decrypts it
         (corrupt/truncated blob, or a blob from another install).
         """
         if not is_encrypted_blob(blob):
             return None
 
-        if blob[len(ENCRYPTED_MAGIC)] != ENCRYPTED_FORMAT_VERSION:
+        version = blob[len(ENCRYPTED_MAGIC)]
+        if version not in (ENCRYPTED_FORMAT_VERSION,
+                           ENCRYPTED_FORMAT_VERSION_LEGACY):
             self._log_security_event("decryption_error", {
-                "error": (
-                    "unsupported encrypted-blob version "
-                    f"{blob[len(ENCRYPTED_MAGIC)]}"
-                ),
+                "error": f"unsupported encrypted-blob version {version}",
             })
             return None
 
@@ -438,12 +674,49 @@ class SecurityManager:
             return None
 
         try:
-            key_source = password or self.get_hardware_id()
             token = bytes(blob[_ENCRYPTED_HEADER_LEN:])
+            if version == ENCRYPTED_FORMAT_VERSION:
+                key = self._derive_purpose_key(purpose)
+                if key is None:
+                    return None
+                try:
+                    return Fernet(key).decrypt(token)
+                except Exception:
+                    return None
+            # Legacy v1 blob: HWID/password + salt derivation.
+            key_source = password or self.get_hardware_id()
             return self._try_decrypt_token(token, key_source)
         except Exception as e:
             self._log_security_event("decryption_error", {"error": str(e)})
             return None
+
+    def migrate_blob(self, blob: bytes,
+                     password: Optional[str] = None,
+                     purpose: str = "bytes") -> Optional[bytes]:
+        """Re-encrypt a legacy (v1) blob under the current (v2) scheme.
+
+        Returns the new blob; the input unchanged if it is already v2,
+        if it cannot be upgraded (no master key: non-Windows, or DPAPI
+        failure on Windows - the blob stays v1), or if it was encrypted
+        with a caller *password* (password blobs stay v1 by design, as
+        passwords are portable); or None if the blob cannot be
+        decrypted (corrupt, or from another install) or cannot be
+        re-encrypted (e.g. DPAPI unavailable on Windows - fail closed).
+        Callers should keep the original blob when this returns None,
+        so no data is lost.
+        """
+        if not is_encrypted_blob(blob):
+            return None
+        if blob[len(ENCRYPTED_MAGIC)] == ENCRYPTED_FORMAT_VERSION:
+            return blob
+        if password is not None:
+            return blob
+        if self._get_or_create_master_key() is None:
+            return blob
+        plaintext = self.decrypt_bytes(blob, password=password, purpose=purpose)
+        if plaintext is None:
+            return None
+        return self.encrypt_bytes(plaintext, password=password, purpose=purpose)
 
     def encrypt_file(self, source_path, destination_path,
                      password: Optional[str] = None) -> bool:
@@ -572,49 +845,6 @@ class SecurityManager:
             "modified_files": modified_files,
             "checked_files": len(current_checksums)
         }
-    
-    def mask_sensitive_data(self, text: str, 
-                           patterns: Optional[List[str]] = None) -> str:
-        """
-        Mask sensitive data in logs and output.
-        
-        Args:
-            text: Text to mask
-            patterns: List of regex patterns to mask (default: common patterns)
-            
-        Returns:
-            Masked text
-        """
-        import re
-        
-        if patterns is None:
-            patterns = [
-                r'\b\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3}\b',  # IP addresses
-                r'\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Z|a-z]{2,}\b',  # Emails
-                r'\b[A-Za-z0-9]{32,}\b',  # API keys/tokens (32+ chars)
-                r'password["\s:=]+[^\s"]+',  # Passwords
-                r'api[_-]?key["\s:=]+[^\s"]+',  # API keys
-                r'token["\s:=]+[^\s"]+',  # Tokens
-            ]
-        
-        masked_text = text
-        for pattern in patterns:
-            masked_text = re.sub(pattern, '[REDACTED]', masked_text, flags=re.IGNORECASE)
-        
-        return masked_text
-    
-    def get_security_status(self) -> Dict[str, Any]:
-        """Get comprehensive security status."""
-        status = {
-            "timestamp": datetime.now().isoformat(),
-            "hardware_id": self.get_hardware_id()[:16] + "...",  # Partial HWID
-            "crypto_available": CRYPTO_AVAILABLE,
-            "session_active": self._session_token is not None,
-            "platform": platform.system(),
-            "security_dir": str(self.security_dir.exists())
-        }
-        
-        return status
 
 
 class RateLimiter:
@@ -663,42 +893,22 @@ class RateLimiter:
         return self.time_window - elapsed
 
 
-# Convenience functions for easy integration
-def create_security_manager(app_name: str = "HUMANEX BOT v5.0") -> SecurityManager:
-    """Create and initialize security manager."""
-    return SecurityManager(app_name)
+# Shared accessor for code that needs the Fernet scheme without owning
+# a SecurityManager (e.g. license_client.py's LOCAL2 envelope).
+_default_manager: Optional[SecurityManager] = None
 
 
-if __name__ == "__main__":
-    # Demo usage
-    print("=== Advanced Security Manager Demo ===\n")
-    
-    security = SecurityManager()
-    
-    # Generate hardware ID
-    hwid = security.get_hardware_id()
-    print(f"Hardware ID: {hwid[:32]}...")
-    
-    # Test encryption
-    test_config = {
-        "proxy": "192.168.1.1:8080",
-        "api_key": "secret_key_12345",
-        "user": "admin"
-    }
-    
-    print(f"\nEncryption Test:")
-    if security.encrypt_config(test_config):
-        print("  Config encrypted successfully")
-        decrypted = security.decrypt_config()
-        if decrypted == test_config:
-            print("  Config decrypted successfully")
-        else:
-            print("  Decryption failed!")
-    
-    # Security status
-    status = security.get_security_status()
-    print(f"\nSecurity Status:")
-    print(f"  Platform: {status['platform']}")
-    print(f"  Crypto Available: {status['crypto_available']}")
-    
-    print("\n=== Demo Complete ===")
+def get_default_security_manager() -> Optional[SecurityManager]:
+    """Return a shared default SecurityManager, creating it on first use.
+
+    Returns None if the manager cannot be created (e.g. the security
+    directory is unwritable). Callers must fail closed when this
+    returns None - never fall back to storing a secret in plaintext.
+    """
+    global _default_manager
+    if _default_manager is None:
+        try:
+            _default_manager = SecurityManager()
+        except Exception:
+            return None
+    return _default_manager

@@ -22,6 +22,12 @@ from typing import Any, Dict, Optional
 
 from app_runtime import app_data_path
 
+# Round 26 (G6): the non-Windows license fallback (LOCAL2) encrypts the
+# payload with the same Fernet scheme as the cookie cache. This import
+# is safe: security_manager only depends on the standard library and
+# the cryptography package, so there is no import cycle.
+from security_manager import get_default_security_manager
+
 PRODUCTION_API_URL = "https://adsenseloadingmethod.com/license_system/check_license.php"
 PRODUCT_NAME = "HUMANEX BOT v5.0"
 USER_AGENT = f"{PRODUCT_NAME} license client"
@@ -42,9 +48,13 @@ class LicenseConfigurationError(RuntimeError):
 class SecureActivationStore:
     """Persist activation data outside the installation directory.
 
-    Windows uses DPAPI.  The non-Windows fallback is intentionally limited to
-    development platforms and authenticates the payload with a machine-bound
-    key; the production Windows build never uses it.
+    Windows uses DPAPI. The non-Windows fallback (Round 26, G6) encrypts
+    the payload with the same Fernet scheme as the cookie cache
+    (envelope LOCAL2) instead of storing it as plaintext base64
+    (LOCAL1, read-only for backward compatibility); the production
+    Windows build never uses either fallback. If encryption is
+    unavailable on a non-Windows platform, saving fails closed
+    (raises) rather than writing the license key in plaintext.
     """
 
     def __init__(self, path: Optional[Path] = None) -> None:
@@ -74,15 +84,41 @@ class SecureActivationStore:
     def _protect(payload: bytes) -> bytes:
         if os.name == "nt":
             return b"DPAPI1" + _dpapi_protect(payload)
-        key = _machine_secret()
-        mac = hashlib.sha256(key + payload).digest()
-        return b"LOCAL1" + base64.urlsafe_b64encode(mac + payload)
+        # Round 26 (G6): encrypt the fallback payload with the shared
+        # Fernet scheme (LOCAL2, purpose "license") instead of
+        # plaintext base64. On non-Windows there is no DPAPI, so this
+        # uses the per-install salt + HWID derivation (v1 blob) - still
+        # a real encryption key, not a MAC over plaintext. Fail closed
+        # if encryption is unavailable: never write the license key in
+        # plaintext. (The activation dialog catches RuntimeError and
+        # shows "could not be saved securely" instead of crashing.)
+        manager = get_default_security_manager()
+        encrypted = None
+        if manager is not None:
+            encrypted = manager.encrypt_bytes(payload, purpose="license")
+        if encrypted is None:
+            raise RuntimeError(
+                "License activation cannot be stored securely on this "
+                "platform (encryption unavailable)."
+            )
+        return b"LOCAL2" + encrypted
 
     @staticmethod
     def _unprotect(value: bytes) -> bytes:
         if value.startswith(b"DPAPI1") and os.name == "nt":
             return _dpapi_unprotect(value[6:])
+        if value.startswith(b"LOCAL2"):
+            manager = get_default_security_manager()
+            if manager is None:
+                raise ValueError("Activation data cannot be decrypted (encryption unavailable)")
+            plaintext = manager.decrypt_bytes(value[6:], purpose="license")
+            if plaintext is None:
+                raise ValueError("Activation data could not be decrypted")
+            return plaintext
         if value.startswith(b"LOCAL1"):
+            # Legacy plaintext-base64 fallback (pre-Round-26): readable
+            # for backward compatibility; the next save re-writes it
+            # as LOCAL2. Do not write new LOCAL1 blobs.
             decoded = base64.urlsafe_b64decode(value[6:])
             if len(decoded) < 32:
                 raise ValueError("Activation data is truncated")

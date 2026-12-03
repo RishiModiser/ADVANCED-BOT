@@ -323,8 +323,10 @@ class _LazyAppDataPath:
 _BOT_SETTINGS_FILE = _LazyAppDataPath('bot_settings.json')
 # Cookie cache path. The '.json' name is legacy: the file now holds an
 # encrypted blob (magic b'HXB1' + version + Fernet token, see
-# security_manager); the path is kept so a legacy plaintext cache can
-# be migrated in place by _load_cached_cookies().
+# security_manager - v2 blobs are keyed by a DPAPI-bound master key on
+# Windows, v1 blobs by the HWID + per-install salt); the path is kept
+# so a legacy plaintext cache can be migrated in place by
+# _load_cached_cookies().
 _COOKIES_CACHE_FILE = _LazyAppDataPath('cookies_cache.json')
 
 
@@ -4803,7 +4805,16 @@ class BrowserManager:
                     # direct connection — that would leak the real IP while
                     # the fingerprint was generated for the proxy geo.
                     # Mark the proxy failed and abort this profile instead.
-                    self.log_manager.log(f'✗ Proxy connection failed: {proxy_error}', 'ERROR')
+                    # Round 26 (G7): log the masked proxy label + the
+                    # error TYPE, never the raw exception - the raw
+                    # string can embed the proxy server address, and the
+                    # codebase policy is to never log raw proxy strings.
+                    self.log_manager.log(
+                        f'✗ Proxy connection failed '
+                        f'({type(proxy_error).__name__}): '
+                        f'{self.proxy_manager.mask_proxy_for_logging(proxy_config)}',
+                        'ERROR'
+                    )
                     self.log_manager.log(f'✗ Proxy server: {proxy_config.get("server", "unknown")}', 'ERROR')
                     self.proxy_manager.mark_proxy_failed(proxy_config)
                     self.log_manager.log('✗ Profile aborted: proxy failed, no direct-connection fallback', 'ERROR')
@@ -10480,6 +10491,39 @@ class AppGUI(QMainWindow):
                 print(f"Security initialization warning: {e}")
         
         self.log_manager = LogManager()
+        # Round 26 (G5): verify the security directory's key material
+        # at startup. Honest scope: this catches accidental corruption
+        # or disk errors, not a determined attacker (the baseline is an
+        # unsigned plaintext file in the same writable directory), so
+        # it only logs a WARNING. Files created after the first run's
+        # baseline are not covered until the baseline is re-established.
+        if self.security_manager is not None:
+            try:
+                self.security_manager.ensure_key_material()
+                integrity = self.security_manager.verify_integrity([
+                    str(self.security_manager.hwid_file),
+                    str(self.security_manager.salt_file),
+                    str(self.security_manager.master_key_file),
+                    str(self.security_manager.config_file),
+                ])
+            except Exception as e:
+                integrity = {"verified": False, "modified_files": [],
+                             "error": str(e)}
+            if not integrity.get("verified", False):
+                detail = (
+                    f"modified files: {integrity.get('modified_files')}"
+                    if integrity.get("modified_files")
+                    else f"error: {integrity.get('error', 'unknown')}"
+                )
+                self.log_manager.log(
+                    'Security integrity check failed: a key-material file '
+                    'in the security directory is missing, unreadable, or '
+                    f'changed ({detail}). This catches accidental '
+                    'corruption or disk errors only - it cannot stop a '
+                    'determined attacker. Stored cookies/config may be '
+                    'unreadable.',
+                    'WARNING'
+                )
         self.automation_thread = None
         self.automation_worker = None
         # Create a reusable proxy manager for counting
@@ -14212,7 +14256,9 @@ class AppGUI(QMainWindow):
             QMessageBox.information(
                 self, 'Done',
                 f'Cookies downloaded successfully to:\n{file_path}\n\n'
-                f'{len(self.imported_cookies)} cookies for {len(domains)} domain(s).'
+                f'{len(self.imported_cookies)} cookies for {len(domains)} domain(s).\n\n'
+                'This file is plaintext — anyone who can read it can hijack '
+                'these sessions. Store it securely and delete it when done.'
             )
         except Exception as e:
             QMessageBox.critical(self, 'Error', f'Failed to download cookies: {str(e)}\n\nTry choosing a different location.')
@@ -14230,14 +14276,16 @@ class AppGUI(QMainWindow):
         """Cache cookies on disk (encrypted) for automatic restore.
 
         The cache file holds an encrypted blob (security_manager:
-        magic b'HXB1' + version byte + Fernet token, keyed by HWID +
-        per-install PBKDF2 salt), written with owner-only permissions
-        (0o600 on POSIX). If encryption is unavailable (security
-        manager missing or cryptography package missing) nothing is
-        written — a plaintext cache is never created — and False is
-        returned; the cookies stay in memory for this session only.
-        An empty cookie list deletes the cache file. Returns True
-        when the cache was written (or deleted) as requested.
+        magic b'HXB1' + version byte + Fernet token, keyed by the
+        DPAPI-bound master key on Windows - v2; older v1 blobs were
+        keyed by HWID + per-install PBKDF2 salt), written with
+        owner-only permissions (0o600 on POSIX). If encryption is
+        unavailable (security manager missing or cryptography package
+        missing) nothing is written - a plaintext cache is never
+        created - and False is returned; the cookies stay in memory
+        for this session only. An empty cookie list deletes the cache
+        file. Returns True when the cache was written (or deleted) as
+        requested.
         """
         try:
             if self.imported_cookies:
@@ -14279,8 +14327,10 @@ class AppGUI(QMainWindow):
         by an older version as plaintext JSON is migrated once: it is
         read, loaded, and immediately re-written encrypted (see
         _cache_imported_cookies), so no plaintext copy remains on
-        disk. A corrupted, truncated, or undecryptable cache is
-        logged as a warning, deleted, and treated as empty — startup
+        disk. A v1 blob (HWID + per-install salt) is likewise migrated
+        once to the v2 scheme (DPAPI-bound master key) after it
+        decrypts. A corrupted, truncated, or undecryptable cache is
+        logged as a warning, deleted, and treated as empty - startup
         never crashes on it. If decryption is impossible right now
         (security manager or cryptography package unavailable) the
         file is left in place so a later run can still read it.
@@ -14313,8 +14363,9 @@ class AppGUI(QMainWindow):
                 plaintext = self.security_manager.decrypt_bytes(raw)
                 if plaintext is None:
                     # Truncated, corrupted, or encrypted on another
-                    # install (key is HWID + per-install salt):
-                    # unrecoverable, so drop it.
+                    # install (v2: the DPAPI master key does not leave
+                    # the original user + machine; v1: the HWID +
+                    # per-install salt differ): unrecoverable, so drop it.
                     self.imported_cookies[:] = []
                     self._set_cookies_file_label('No file selected', loaded=False)
                     self.log_manager.log(
@@ -14368,6 +14419,31 @@ class AppGUI(QMainWindow):
                     self.log_manager.log(
                         'Migrated legacy plaintext cookie cache to encrypted format'
                     )
+            elif self.security_manager is not None and CRYPTO_AVAILABLE and is_encrypted_blob(raw):
+                # Round 26 (G1): migrate a v1 blob (HWID + per-install
+                # salt) to the v2 scheme (DPAPI-bound master key) once.
+                # migrate_blob() returns the blob unchanged when it is
+                # already v2 or cannot be upgraded, and None when it
+                # cannot be re-encrypted (e.g. DPAPI unavailable) - the
+                # original v1 blob is kept in that case, so no data is
+                # lost.
+                migrated = self.security_manager.migrate_blob(raw)
+                if migrated is not None and migrated != raw:
+                    try:
+                        with _COOKIES_CACHE_FILE.open('wb') as f:
+                            f.write(migrated)
+                        try:
+                            os.chmod(_COOKIES_CACHE_FILE, 0o600)
+                        except (OSError, NotImplementedError):
+                            pass
+                        self.log_manager.log(
+                            'Migrated cookie cache to the device-bound (DPAPI) encryption scheme'
+                        )
+                    except Exception as e:
+                        self.log_manager.log(
+                            f'Cookie cache migration warning: {str(e)}',
+                            'WARNING'
+                        )
         else:
             self.imported_cookies[:] = []
             self._set_cookies_file_label('No file selected', loaded=False)
