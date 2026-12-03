@@ -23,7 +23,7 @@ import threading
 import shutil
 import base64
 from datetime import datetime
-from typing import List, Dict, Any, Optional, Tuple
+from typing import List, Dict, Any, Optional, Tuple, Callable
 from pathlib import Path
 
 from user_agents import USER_AGENTS
@@ -62,6 +62,16 @@ try:
     import aiohttp
 except ImportError:
     aiohttp = None  # Will handle gracefully in ProxyGeolocation
+
+# L11: log once per run when aiohttp is missing — geolocation and proxy
+# mode depend on it. Guarded by a module-level flag so it logs exactly
+# once instead of once per profile (the per-profile abort is unchanged).
+_aiohttp_missing_logged = False
+if aiohttp is None and not _aiohttp_missing_logged:
+    _aiohttp_missing_logged = True
+    logging.warning(
+        "aiohttp is None — geolocation unavailable, proxy mode cannot run"
+    )
 
 # Import security manager for advanced protection
 try:
@@ -212,13 +222,6 @@ SPONSORED_SELECTORS = [
     '.promotion', '.advertisement-demo'
 ]
 
-# Ad detection selectors for demo/test ads (NOT real ad networks)
-AD_DETECTION_SELECTORS = [
-    '.ad-container', '.advertisement', '.ad-box', '.ad-banner',
-    '.promo-ad', '.demo-ad', '.test-ad', '[data-ad="true"]',
-    '[data-testid*="ad"]', '.sponsored-content', '.ad-placeholder',
-    'div[id*="ad-"]', 'div[class*="ad-"]'
-]
 
 # ============================================================================
 # SAFE/DEMO SPONSORED SELECTOR LISTS
@@ -260,14 +263,13 @@ SAFE_CLICK_TARGETS = [
 
 # Default ad selectors shown in the Ad Selectors panel.
 # Users can add/remove/toggle selectors from the GUI; this list is the factory default.
+# M2: bare-'ad' substring defaults removed — they match almost any
+# element with "ad" in its id/class/href (e.g. "header", "download").
+# Only the plural 'ads' token and explicit sponsor/banner/advertisement
+# markers remain.
 AD_SELECTORS: List[Dict[str, Any]] = [
     {"selector": "iframe[src*='ads']", "enabled": True},
-    {"selector": "iframe[src*='ad']", "enabled": True},
-    {"selector": "div[id*='ad']", "enabled": True},
-    {"selector": "div[class*='ad']", "enabled": True},
-    {"selector": "ins[id*='ad']", "enabled": True},
     {"selector": "ins[class*='ads']", "enabled": True},
-    {"selector": "a[href*='ad']", "enabled": True},
     {"selector": "a[href*='ads']", "enabled": True},
     # NOTE: "div[data-ad-*]" / "div[data-ads-*]" were removed: '*' is not a
     # valid suffix wildcard in a CSS attribute name, so those selectors
@@ -277,7 +279,6 @@ AD_SELECTORS: List[Dict[str, Any]] = [
     {"selector": "[class*='banner']", "enabled": True},
     {"selector": "[id*='sponsor']", "enabled": True},
     {"selector": "[class*='sponsor']", "enabled": True},
-    {"selector": "div[aria-label*='ad']", "enabled": True},
     {"selector": "div[aria-label*='sponsor']", "enabled": True},
     {"selector": "div[role='button']:has-text('Ad')", "enabled": True},
     {"selector": "div:has-text('Sponsored')", "enabled": True},
@@ -1396,7 +1397,83 @@ class ConsentManager:
     def reset_handled_popups(self) -> None:
         """Clear handled-popup memory; call after a navigation (new page state)."""
         self.handled_popups.clear()
-    
+
+    # Bare generic labels that only count as consent when they are the
+    # WHOLE label (exact equality). A "Book now" / "Yesterday" /
+    # "Continue to checkout" label must never match on a substring.
+    _GENERIC_CONSENT_LABELS = frozenset({
+        'ok', 'okay', 'yes', 'continue', 'proceed', 'confirm',
+        'allow', 'enable', 'got it',
+    })
+
+    @staticmethod
+    def _consent_text_matches(text: str, phrases) -> bool:
+        """Whole-word/phrase match for consent button labels.
+
+        Normalise the label (lower, collapse whitespace). A phrase
+        matches iff it appears as a whole word or whole phrase
+        (``\b`` boundaries; inner spaces match any whitespace).
+        Bare generic words (``ok``, ``yes``, ...) match ONLY on exact
+        equality with the whole label.
+        """
+        label = ' '.join((text or '').lower().split())
+        if not label:
+            return False
+        for phrase in phrases:
+            phrase = ' '.join(phrase.lower().split())
+            if not phrase:
+                continue
+            if phrase in ConsentManager._GENERIC_CONSENT_LABELS:
+                if label == phrase:
+                    return True
+                continue
+            pattern = r'\b' + r'\s+'.join(
+                re.escape(part) for part in phrase.split(' ')
+            ) + r'\b'
+            if re.search(pattern, label):
+                return True
+        return False
+
+    async def _popup_id(self, element) -> str:
+        """Stable id for a consent element (tag|id|class|text[:50])."""
+        try:
+            return await element.evaluate(
+                'el => (el.tagName || "") + "|" + (el.id || "") + "|" +'
+                ' (typeof el.className === "string" ? el.className : "") + "|" +'
+                ' (el.textContent || "").trim().slice(0, 50)'
+            )
+        except Exception:
+            return ''
+
+    async def _is_consent_dialog(self, dialog) -> bool:
+        """True when a dialog is itself a consent dialog.
+
+        Checks the dialog's own text/class/id and its ancestors'
+        class/id for a cookie/consent/gdpr/privacy marker. The dialog's
+        role alone does NOT qualify (H2): a checkout / delete-confirm /
+        payment dialog is also role="dialog".
+        """
+        try:
+            return await dialog.evaluate(
+                """(el) => {
+                    const re = /cookie|consent|gdpr|privacy/i;
+                    const text = (el.textContent || '');
+                    if (re.test(text)) return true;
+                    let node = el;
+                    while (node) {
+                        if (node.getAttribute) {
+                            const cls = (typeof node.className === 'string' ? node.className : '');
+                            const id = node.id || '';
+                            if (re.test(cls) || re.test(id)) return true;
+                        }
+                        node = node.parentElement;
+                    }
+                    return false;
+                }"""
+            )
+        except Exception:
+            return False
+
     async def _click_consent(self, element, label: str) -> bool:
         """Click a consent control and verify it actually went away.
 
@@ -1509,8 +1586,9 @@ class ConsentManager:
         """True when the element sits inside a consent container.
 
         A consent container is an ancestor (or the element itself) with
-        role dialog/alertdialog/alert, aria-modal="true", or a class/id
-        containing cookie/consent/gdpr/privacy/banner/notice. The unscoped
+        role dialog/alertdialog, aria-modal="true", or a class/id
+        containing cookie/consent/gdpr/privacy. role="alert" qualifies
+        only when a consent marker is also present (M9). The unscoped
         strategies (text scan, iframes) must only click elements that pass
         this check, so an ordinary page's "OK" / "Continue" button is never
         clicked as if it were a cookie banner (R24 F1).
@@ -1518,16 +1596,21 @@ class ConsentManager:
         try:
             return await element.evaluate(
                 """(el) => {
-                    const re = /cookie|consent|gdpr|privacy|banner|notice/i;
+                    const re = /cookie|consent|gdpr|privacy/i;
                     let node = el;
+                    let sawConsentMarker = false;
                     while (node) {
                         if (node.getAttribute) {
                             const role = (node.getAttribute('role') || '').toLowerCase();
-                            if (role === 'dialog' || role === 'alertdialog' || role === 'alert') return true;
+                            if (role === 'dialog' || role === 'alertdialog') return true;
                             if ((node.getAttribute('aria-modal') || '').toLowerCase() === 'true') return true;
                             const cls = (typeof node.className === 'string' ? node.className : '');
                             const id = node.id || '';
-                            if (re.test(cls) || re.test(id)) return true;
+                            if (re.test(cls) || re.test(id)) {
+                                sawConsentMarker = true;
+                                return true;
+                            }
+                            if (role === 'alert' && sawConsentMarker) return true;
                         }
                         node = node.parentElement;
                     }
@@ -1567,11 +1650,7 @@ class ConsentManager:
                                     continue
                                 # Stable identifier (tag/id/class/text) instead
                                 # of outerHTML[:100], which collides and churns.
-                                element_id = await element.evaluate(
-                                    'el => (el.tagName || "") + "|" + (el.id || "") + "|" +'
-                                    ' (typeof el.className === "string" ? el.className : "") + "|" +'
-                                    ' (el.textContent || "").trim().slice(0, 50)'
-                                )
+                                element_id = await self._popup_id(element)
                                 if element_id in self.handled_popups:
                                     continue
 
@@ -1588,7 +1667,14 @@ class ConsentManager:
             return False
     
     async def _handle_role_based_dialogs(self, page: Page) -> bool:
-        """Strategy 2: Detect dialogs by ARIA roles."""
+        """Strategy 2: Detect dialogs by ARIA roles.
+
+        H2: a dialog only counts when it is itself a consent dialog —
+        an accept-worded button in a checkout / delete-confirm /
+        payment dialog is never clicked. Button labels match
+        whole-word only; bare generics ('ok', 'yes', ...) match only
+        as the whole label.
+        """
         try:
             # Check for dialogs, alertdialogs, and modals
             role_selectors = [
@@ -1597,22 +1683,33 @@ class ConsentManager:
                 '[role="alert"]',
                 '[aria-modal="true"]'
             ]
-            
+
             for role_selector in role_selectors:
                 dialogs = await page.query_selector_all(role_selector)
                 for dialog in dialogs:
                     is_visible = await dialog.is_visible()
                     if is_visible:
+                        # H2: the dialog itself must be a consent
+                        # dialog (a role="dialog" alone does not
+                        # qualify — see _is_consent_dialog).
+                        if not await self._is_consent_dialog(dialog):
+                            continue
                         # Look for accept/allow buttons within dialog
                         buttons = await dialog.query_selector_all('button, a, [role="button"]')
                         for button in buttons:
                             try:
                                 text = (await button.inner_text()).lower()
-                                # Check if text matches any ACCEPT consent phrase.
+                                # Whole-word match only; bare generics
+                                # match only as the whole label.
                                 # Reject/settings phrases must never count as success.
-                                if any(consent_text in text for consent_text in CONSENT_ACCEPT_BUTTON_TEXTS):
+                                if self._consent_text_matches(text, CONSENT_ACCEPT_BUTTON_TEXTS):
+                                    element_id = await self._popup_id(button)
+                                    if element_id and element_id in self.handled_popups:
+                                        continue
                                     await HumanBehavior.random_delay(500, 1500)
                                     if await self._click_consent(button, text[:30]):
+                                        if element_id:
+                                            self._remember_handled_popup(element_id)
                                         return True
                             except Exception:
                                 continue
@@ -1641,15 +1738,28 @@ class ConsentManager:
                 for container in containers:
                     is_visible = await container.is_visible()
                     if is_visible:
+                        # M4: the container itself must be a consent
+                        # container — class patterns alone are broad
+                        # (e.g. [class*="banner"] matches ad banners).
+                        if not await self._is_inside_consent_container(container):
+                            continue
                         # Look for buttons inside
                         buttons = await container.query_selector_all('button, a, [role="button"]')
                         for button in buttons:
                             try:
                                 text = (await button.inner_text()).lower()
-                                # Prioritize accept/allow buttons
-                                if any(word in text for word in ['accept', 'allow', 'agree', 'ok', 'okay', 'got it']):
+                                # Whole-word match only; bare generics
+                                # match only as the whole label.
+                                if self._consent_text_matches(text, ['accept', 'allow', 'agree', 'ok', 'okay', 'got it']):
+                                    if not await self._is_inside_consent_container(button):
+                                        continue
+                                    element_id = await self._popup_id(button)
+                                    if element_id and element_id in self.handled_popups:
+                                        continue
                                     await HumanBehavior.random_delay(500, 1500)
                                     if await self._click_consent(button, text[:30]):
+                                        if element_id:
+                                            self._remember_handled_popup(element_id)
                                         return True
                             except Exception:
                                 continue
@@ -1667,6 +1777,20 @@ class ConsentManager:
                     continue
                 
                 try:
+                    # M10: only consent-manager frames (or at least not
+                    # ad/chat frames) may be clicked inside. Empty /
+                    # about:blank frame URLs fall back to the container
+                    # check alone.
+                    frame_url = (frame.url or '').lower()
+                    if frame_url and not frame_url.startswith('about:'):
+                        frame_host = frame_url.split('://', 1)[-1].split('/', 1)[0]
+                        ad_chat_markers = (
+                            'doubleclick', 'googlesyndication', 'ads',
+                            'advert', 'chat', 'intercom', 'zendesk',
+                            'drift', 'hubspot',
+                        )
+                        if any(m in frame_host for m in ad_chat_markers):
+                            continue
                     # Check for consent-related content in iframe (accept texts only)
                     for text in ['accept', 'agree', 'allow', 'ok', 'okay', 'consent']:
                         for base in ['button', 'a']:
@@ -1681,8 +1805,18 @@ class ConsentManager:
                                         # consent control.
                                         if not await self._is_inside_consent_container(element):
                                             continue
+                                        # Frame-relative id, prefixed with
+                                        # the frame URL to avoid cross-frame
+                                        # collisions.
+                                        element_id = await self._popup_id(element)
+                                        if element_id:
+                                            element_id = f'{frame.url}|{element_id}'
+                                        if element_id and element_id in self.handled_popups:
+                                            continue
                                         await HumanBehavior.random_delay(500, 1500)
                                         if await self._click_consent(element, f'iframe: {text}'):
+                                            if element_id:
+                                                self._remember_handled_popup(element_id)
                                             return True
                             except Exception:
                                 continue
@@ -1719,6 +1853,14 @@ class ConsentManager:
                     element = props[key].as_element()
                     if element is None:
                         continue
+                    # M4: the overlay itself must be a consent
+                    # container — a high-z sticky header / chat widget /
+                    # video player is not a consent dialog.
+                    try:
+                        if not await self._is_inside_consent_container(element):
+                            continue
+                    except Exception:
+                        continue
                     try:
                         buttons = await element.query_selector_all('button, a, [role="button"]')
                     except Exception:
@@ -1726,10 +1868,15 @@ class ConsentManager:
                     for button in buttons:
                         try:
                             text = (await button.inner_text()).lower()
-                            if any(word in text for word in ['accept', 'agree', 'allow', 'ok', 'okay', 'got it']):
+                            if self._consent_text_matches(text, ['accept', 'agree', 'allow', 'ok', 'okay', 'got it']):
                                 if await button.is_visible():
+                                    element_id = await self._popup_id(button)
+                                    if element_id and element_id in self.handled_popups:
+                                        continue
                                     await HumanBehavior.random_delay(500, 1500)
                                     if await self._click_consent(button, text[:30]):
+                                        if element_id:
+                                            self._remember_handled_popup(element_id)
                                         return True
                         except Exception:
                             continue
@@ -1751,9 +1898,32 @@ class ConsentManager:
         try:
             button_handle = await page.evaluate_handle("""() => {
                 const re = /\\b(accept|agree|allow|consent)\\b/i;
+                const consentRe = /cookie|consent|gdpr|privacy/i;
                 const hosts = Array.from(document.querySelectorAll('*'))
                     .filter(el => el.shadowRoot);
                 for (const host of hosts) {
+                    // M11: the shadow host must itself be consent-related
+                    // (light-DOM equivalent of the container check).
+                    let node = host;
+                    let isConsentHost = false;
+                    while (node) {
+                        if (node.getAttribute) {
+                            const role = (node.getAttribute('role') || '').toLowerCase();
+                            if (role === 'dialog' || role === 'alertdialog'
+                                || (node.getAttribute('aria-modal') || '').toLowerCase() === 'true') {
+                                isConsentHost = true;
+                                break;
+                            }
+                            const cls = (typeof node.className === 'string' ? node.className : '');
+                            const id = node.id || '';
+                            if (consentRe.test(cls) || consentRe.test(id)) {
+                                isConsentHost = true;
+                                break;
+                            }
+                        }
+                        node = node.parentElement;
+                    }
+                    if (!isConsentHost) continue;
                     const buttons = host.shadowRoot.querySelectorAll('button, a, [role="button"]');
                     for (const button of buttons) {
                         const label = (button.textContent || '').trim().toLowerCase();
@@ -1784,22 +1954,6 @@ class ConsentManager:
         except Exception:
             return False
     
-    async def continuous_consent_monitoring(self, page: Page, duration_seconds: int = 5):
-        """Continuously monitor and handle popups that appear during browsing.
-        
-        Args:
-            page: Playwright Page object
-            duration_seconds: How long to monitor for popups
-        """
-        try:
-            start_time = time.time()
-            while time.time() - start_time < duration_seconds:
-                await self.handle_consents(page, max_retries=1)
-                await asyncio.sleep(2)  # Check every 2 seconds
-        except Exception as e:
-            self.log_manager.log(f'Continuous monitoring error: {e}', 'DEBUG')
-
-
 # ============================================================================
 # SPONSORED CLICK ENGINE
 # ============================================================================
@@ -1826,6 +1980,46 @@ def _classify_selector(selector: str) -> str:
     return 'normal'
 
 
+def _is_valid_css_selector(selector: str) -> bool:
+    """Lightweight structural check for a user-entered CSS selector.
+
+    No browser page exists when a selector is added from the GUI, so
+    this checks structure only: balanced [], () and quotes, no control
+    characters, non-empty. A selector that passes here is still vetted
+    per-scan (an invalid one is logged and skipped, never fatal).
+    """
+    s = selector.strip()
+    if not s:
+        return False
+    if any(ord(ch) < 32 or ord(ch) == 127 for ch in s):
+        return False
+    stack = []
+    pairs = {']': '[', ')': '('}
+    quote = None
+    escaped = False
+    for ch in s:
+        if escaped:
+            escaped = False
+            continue
+        if ch == '\\':
+            escaped = True
+            continue
+        if quote is not None:
+            if ch == quote:
+                quote = None
+            continue
+        if ch in ('"', "'"):
+            quote = ch
+            continue
+        if ch in '[(':
+            stack.append(ch)
+        elif ch in '])':
+            if not stack or stack[-1] != pairs[ch]:
+                return False
+            stack.pop()
+    return not stack and quote is None
+
+
 class RandomAdClickEngine:
     """Handles random ad / promo click interactions with unified selector support.
 
@@ -1835,9 +2029,13 @@ class RandomAdClickEngine:
     """
 
     def __init__(self, log_manager: LogManager, confidence_threshold: float = 0.7,
-                 custom_random_targets: Optional[List[str]] = None):
+                 custom_random_targets: Optional[List[str]] = None,
+                 should_stop: Optional[Callable[[], bool]] = None):
         self.log_manager = log_manager
         self.confidence_threshold = confidence_threshold
+        # L9: checked between attempts and before each iframe click so
+        # a stop request ends the ad-click loop promptly.
+        self._should_stop = should_stop
         # Hrefs of ads clicked recently (cap 50, then cleared): without
         # this the bot clicks the same ad on every repeat visit to a
         # page.
@@ -1865,6 +2063,15 @@ class RandomAdClickEngine:
     # Tag allow-list for clickable ad/promo elements. Anything else
     # (inputs, selects, scripts, ...) is never a safe click target.
     _SAFE_CLICK_TAGS = {'a', 'button', 'div', 'ins', 'span', 'iframe'}
+
+    def _denylisted(self, href: str, text: str) -> bool:
+        """True when a RANDOM_CLICK_DENYLIST entry appears in href or text."""
+        haystack_href = (href or '').lower()
+        haystack_text = (text or '').lower()
+        return any(
+            entry in haystack_href or entry in haystack_text
+            for entry in AutomationWorker.RANDOM_CLICK_DENYLIST
+        )
 
     async def is_safe_element(self, element, page: Page) -> bool:
         """Check if element is safe to click.
@@ -1895,7 +2102,8 @@ class RandomAdClickEngine:
                     tag: (el.tagName || '').toLowerCase(),
                     disabled: !!el.disabled,
                     ariaHidden: el.getAttribute('aria-hidden') === 'true',
-                    type: (el.getAttribute('type') || '').toLowerCase()
+                    type: (el.getAttribute('type') || '').toLowerCase(),
+                    inForm: !!el.closest('form')
                 })"""
             )
             if tag_info.get('tag') not in self._SAFE_CLICK_TAGS:
@@ -1904,6 +2112,10 @@ class RandomAdClickEngine:
                 return False
             # Never click a submit control (could submit a form / pay).
             if tag_info.get('type') == 'submit':
+                return False
+            # M1: a typeless <button> inside a form defaults to submit.
+            if (tag_info.get('tag') == 'button' and tag_info.get('type') == ''
+                    and tag_info.get('inForm')):
                 return False
 
             return True
@@ -1949,10 +2161,42 @@ class RandomAdClickEngine:
             selectors = self._normal_selectors
             self.log_manager.log(f'Random-ad search: checking {len(selectors)} selector(s)')
 
+            seen = set()
             for selector in selectors:
                 try:
                     elements = await page.query_selector_all(selector)
                     for element in elements:
+                        # L8: dedup by handle across selectors.
+                        handle_id = id(element)
+                        if handle_id in seen:
+                            continue
+                        seen.add(handle_id)
+                        # M1: never pool a denylisted element (logout /
+                        # checkout / payment / ...), checked BEFORE the
+                        # confidence score so it can never be clicked.
+                        try:
+                            href = (await element.get_attribute('href') or '').lower()
+                        except Exception:
+                            href = ''
+                        try:
+                            inner = (await element.inner_text() or '').lower()
+                        except Exception:
+                            inner = ''
+                        if self._denylisted(href, inner):
+                            continue
+                        # M2: only leaf controls are click candidates —
+                        # a matched container (div/span/...) is never
+                        # clicked itself. (_SAFE_CLICK_TAGS is left
+                        # alone: is_safe_element is shared with the
+                        # iframe path, whose demo targets may be divs.)
+                        try:
+                            tag = (await element.evaluate(
+                                'el => (el.tagName || "").toLowerCase()'
+                            )) or ''
+                        except Exception:
+                            tag = ''
+                        if tag not in {'a', 'button', 'ins'}:
+                            continue
                         is_safe = await self.is_safe_element(element, page)
                         if not is_safe:
                             continue
@@ -1969,6 +2213,15 @@ class RandomAdClickEngine:
                 except Exception as e:
                     self.log_manager.log(f'Error finding elements for selector "{selector}": {e}', 'WARNING')
                     continue
+
+            # L8: cap the pool so a selector-heavy page cannot return
+            # hundreds of candidates.
+            if len(safe_elements) > 50:
+                self.log_manager.log(
+                    f'Random-ad candidate list capped at 50 '
+                    f'(found {len(safe_elements)})'
+                )
+                safe_elements = safe_elements[:50]
 
             self.log_manager.log(f'Found {len(safe_elements)} random ad element(s)')
             return safe_elements
@@ -2037,6 +2290,25 @@ class RandomAdClickEngine:
                             if not box:
                                 continue
 
+                            # M3: vet the candidate like a normal ad
+                            # element (submit / denylisted targets are
+                            # never clicked inside a frame either).
+                            if not await self.is_safe_element(element, page):
+                                continue
+                            try:
+                                _href = (await element.get_attribute('href') or '').lower()
+                            except Exception:
+                                _href = ''
+                            try:
+                                _inner = (await element.inner_text() or '').lower()
+                            except Exception:
+                                _inner = ''
+                            if self._denylisted(_href, _inner):
+                                continue
+                            # L9: stop promptly when asked.
+                            if self._should_stop is not None and self._should_stop():
+                                return False
+
                             # Human-like mouse movement to element centre, then click
                             x = box['x'] + box['width'] / 2
                             y = box['y'] + box['height'] / 2
@@ -2047,6 +2319,7 @@ class RandomAdClickEngine:
                             # the 30 s default hangs the visit.
                             try:
                                 frame_url_before = frame.url
+                                pages_before = len(page.context.pages)
                                 await element.click(timeout=10000)
                             except PlaywrightTimeoutError as click_error:
                                 self.log_manager.log(
@@ -2057,15 +2330,23 @@ class RandomAdClickEngine:
                                 continue
                             await asyncio.sleep(random.uniform(0.3, 0.8))
 
-                            # Effect check (logged, not a success
-                            # condition): an ad click should normally
-                            # navigate the frame or open a tab.
+                            # M3: success ONLY when the frame navigated
+                            # or a new tab opened; a dispatched click
+                            # that did nothing is not a success.
                             navigated = frame.url != frame_url_before
+                            opened_tab = len(page.context.pages) > pages_before
+                            if navigated or opened_tab:
+                                self.log_manager.log(
+                                    f'✓ iFrame click success – target selector: "{target_selector}"'
+                                    f' (frame navigated: {navigated}, new tab: {opened_tab})'
+                                )
+                                return True  # Return immediately on first successful click
                             self.log_manager.log(
-                                f'✓ iFrame click success – target selector: "{target_selector}"'
-                                f' (frame navigated: {navigated})'
+                                f'iFrame click dispatched for "{target_selector}" '
+                                'but nothing navigated — trying next candidate',
+                                'WARNING',
                             )
-                            return True  # Return immediately on first successful click
+                            continue
                         except Exception as click_error:
                             self.log_manager.log(
                                 f'iFrame click failed for "{target_selector}": '
@@ -2098,6 +2379,10 @@ class RandomAdClickEngine:
                 return False
 
             for attempt in range(1, MAX_RETRIES + 1):
+                # L9: stop promptly when asked.
+                if self._should_stop is not None and self._should_stop():
+                    self.log_manager.log('Random ad click stopped (should_stop set)')
+                    return False
                 if attempt > 1:
                     self.log_manager.log(f'Random ad click retry attempt {attempt}/{MAX_RETRIES}')
 
@@ -3038,7 +3323,6 @@ class ProxyManager:
     def __init__(self):
         self.proxy_enabled = False
         self.proxy_list = []
-        self.rotate_proxy = True
         self.current_proxy_index = 0
         self.failed_proxies = set()
         self.proxy_queue = []  # Queue for thread-safe proxy distribution
@@ -3069,61 +3353,66 @@ class ProxyManager:
         without ':', unknown scheme, unclosed IPv6 bracket, extra fields).
         Malformed lines are rejected, never silently repaired.
         """
-        original = line
         scheme = None
         if '://' in line:
             scheme, line = line.split('://', 1)
             scheme = scheme.lower()
             if scheme not in ('http', 'https', 'socks5'):
-                raise ValueError(f"unsupported proxy scheme {scheme!r} in {original!r}")
+                raise ValueError("unsupported proxy scheme")
 
         username = password = None
         if '@' in line:
             auth_part, line = line.rsplit('@', 1)
             if ':' not in auth_part:
-                raise ValueError(f"proxy auth without ':' in {original!r}")
+                raise ValueError("proxy auth without ':'")
             username, password = auth_part.split(':', 1)
             if not username or not password:
-                raise ValueError(f"empty proxy username/password in {original!r}")
+                raise ValueError("empty proxy username/password")
 
         host = port = None
         if line.startswith('['):
             # IPv6: [ipv6]:port or [ipv6]:port:user:pass
             bracket_end = line.find(']')
             if bracket_end == -1:
-                raise ValueError(f"unclosed IPv6 bracket in {original!r}")
+                raise ValueError("unclosed IPv6 bracket")
             host = line[:bracket_end + 1]
             rest = line[bracket_end + 1:]
             if not rest.startswith(':'):
-                raise ValueError(f"missing port after IPv6 host in {original!r}")
-            parts = rest[1:].split(':')
+                raise ValueError("missing port after IPv6 host")
+            # L7: split with maxsplit=2 so a password may itself
+            # contain ':' — [port] or [port, user, pass]; 2 parts
+            # (port+user, no password) is malformed.
+            parts = rest[1:].split(':', 2)
             if len(parts) == 1:
                 port = parts[0]
             elif len(parts) == 3:
                 port, username, password = parts
             else:
-                raise ValueError(f"malformed IPv6 proxy in {original!r}")
+                raise ValueError("malformed IPv6 proxy")
         else:
-            parts = line.split(':')
+            # L7: split into at most 3 parts so a password may
+            # itself contain ':' — [host, port] or [host, port, user:pass].
+            parts = line.split(':', 2)
             if len(parts) == 2:
                 host, port = parts
-            elif len(parts) == 4:
-                host, port, username, password = parts
+            elif len(parts) == 3:
+                host, port, rest = parts
+                if ':' not in rest:
+                    raise ValueError("malformed proxy (expected host:port)")
+                username, password = rest.split(':', 1)
             else:
-                raise ValueError(f"malformed proxy (expected host:port) in {original!r}")
+                raise ValueError("malformed proxy (expected host:port)")
 
         if not host:
-            raise ValueError(f"missing proxy host in {original!r}")
+            raise ValueError("missing proxy host")
         try:
             port_num = int(port)
         except (TypeError, ValueError):
-            raise ValueError(f"non-numeric proxy port {port!r} in {original!r}") from None
+            raise ValueError("non-numeric proxy port") from None
         if not 1 <= port_num <= 65535:
-            raise ValueError(
-                f"proxy port out of range (1-65535): {port_num} in {original!r}"
-            )
+            raise ValueError("proxy port out of range (1-65535)")
         if username is not None and (not username or not password):
-            raise ValueError(f"incomplete proxy auth in {original!r}")
+            raise ValueError("incomplete proxy auth")
 
         if scheme is None:
             # No scheme on the line: type unknown until validation
@@ -3159,6 +3448,7 @@ class ProxyManager:
             List of parsed proxy configurations
         """
         proxies = []
+        seen_keys = set()
         lines = proxy_text.strip().split('\n')
 
         for line_num, line in enumerate(lines, 1):
@@ -3171,13 +3461,25 @@ class ProxyManager:
             except ValueError as e:
                 # Reject malformed lines with a warning; never silently
                 # repair them or drop credentials.
+                # H1: never log the raw line — it may contain a
+                # password (update_proxy_count re-parses on every
+                # keystroke, so half-typed passwords hit logs/).
                 logging.warning(
-                    "Skipping malformed proxy on line %d: %r - %s",
-                    line_num, line, e,
+                    "Skipping malformed proxy on line %d: %s",
+                    line_num, e,
                 )
                 continue
 
-            proxies.append(proxy_config)
+            # L10: dedup by server+auth (keep first) so the counter
+            # cannot count the same proxy twice.
+            dedup_key = (
+                proxy_config.get('server', ''),
+                proxy_config.get('username', ''),
+                proxy_config.get('password', ''),
+            )
+            if dedup_key not in seen_keys:
+                seen_keys.add(dedup_key)
+                proxies.append(proxy_config)
             logging.info("Proxy parsed successfully: %s", proxy_config['server'])
 
         return proxies
@@ -3210,11 +3512,19 @@ class ProxyManager:
             if self.proxy_queue_index >= len(self.proxy_queue):
                 return None  # All proxies consumed
 
-            # Get next proxy from queue
-            proxy = self.proxy_queue[self.proxy_queue_index]
-            self.proxy_queue_index += 1
-
-            return proxy
+            # L12: skip proxies previously marked failed (the set
+            # was write-only before — marking a proxy failed now
+            # keeps it out of later slots).
+            while self.proxy_queue_index < len(self.proxy_queue):
+                proxy = self.proxy_queue[self.proxy_queue_index]
+                self.proxy_queue_index += 1
+                try:
+                    queue_idx = self.proxy_list.index(proxy)
+                except ValueError:
+                    queue_idx = -1
+                if queue_idx not in self.failed_proxies:
+                    return proxy
+            return None
 
     def get_remaining_proxies(self) -> int:
         """Get number of remaining proxies in queue."""
@@ -3237,6 +3547,20 @@ class ProxyManager:
         """Get total number of loaded proxies."""
         return len(self.proxy_list)
     
+    @staticmethod
+    def _mask_ipv6_host(host: str) -> str:
+        """Mask an IPv6 literal: first + last hextet only.
+
+        E.g. [2001:db8:0:0:0:0:0:1] -> [2001:*:*:*:*:*:*:1].
+        """
+        inner = host[1:-1] if host.startswith('[') and host.endswith(']') else host
+        hextets = [h for h in inner.split(':') if h]
+        if len(hextets) >= 2:
+            return '[' + ':'.join(
+                [hextets[0]] + ['*'] * (len(hextets) - 2) + [hextets[-1]]
+            ) + ']'
+        return '[*:*]'
+
     def mask_proxy_for_logging(self, proxy_config: Dict[str, str]) -> str:
         """
         Mask sensitive proxy information for logging.
@@ -3257,6 +3581,13 @@ class ProxyManager:
         if len(parts) == 2:
             protocol, address = parts
             if ':' in address:
+                # L5: an IPv6 address splits into != 2 parts — handle
+                # [ipv6]:port with rpartition before the plain split.
+                if address.startswith('['):
+                    host, _, port = address.rpartition(':')
+                    masked_host = self._mask_ipv6_host(host)
+                    auth_indicator = " [AUTH]" if 'username' in proxy_config else ""
+                    return f"{protocol}://{masked_host}:{port}{auth_indicator}"
                 host_port = address.split(':')
                 if len(host_port) == 2:
                     host, port = host_port
@@ -3283,7 +3614,7 @@ class ProxyManager:
         if ':' in server:
             host, _, port = server.rpartition(':')
             if host.startswith('['):
-                masked_host = host
+                masked_host = self._mask_ipv6_host(host)
             elif '.' in host:
                 octets = host.split('.')
                 if len(octets) == 4:
@@ -3469,10 +3800,15 @@ class ProxyGeolocation:
                 self._fetch_location_with_retry(ip, cache_key)
             )
             ProxyGeolocation._inflight[cache_key] = task
-            try:
-                return await task
-            finally:
-                ProxyGeolocation._inflight.pop(cache_key, None)
+            # M8: pop the in-flight entry only when THIS task
+            # completes (done-callback, identity-checked). The old
+            # finally-pop also removed it on cancellation, so a
+            # concurrent caller could no longer join the running task.
+            def _pop_inflight(done_task, _key=cache_key, _task=task):
+                if ProxyGeolocation._inflight.get(_key) is done_task:
+                    ProxyGeolocation._inflight.pop(_key, None)
+            task.add_done_callback(_pop_inflight)
+            return await task
 
         except Exception as e:
             logging.error(f'Proxy geolocation error: {e}')
@@ -3559,7 +3895,9 @@ class ProxyGeolocation:
                                     # Cache the successful result
                                     self._cache_put(cache_key, location_info)
                                     return location_info
-                            last_error = f'HTTP {response.status}'
+                                last_error = data.get('message') or 'API status fail'
+                            else:
+                                last_error = f'HTTP {response.status}'
                 except Exception as api_error:
                     last_error = str(api_error)
                     logging.warning(f'Failed to fetch real geolocation (attempt {attempt}/2): {api_error}')
@@ -3589,127 +3927,6 @@ class ProxyGeolocation:
 # ============================================================================
 # AD DETECTION MANAGER
 # ============================================================================
-
-class AdDetectionManager:
-    """Detects and interacts with ads on web pages (for demo/test purposes only)."""
-    
-    def __init__(self, log_manager: LogManager):
-        self.log_manager = log_manager
-    
-    async def detect_ads(self, page: Page) -> List[Any]:
-        """
-        Detect ad elements on the page using multiple selectors.
-        Returns list of detected ad elements.
-        """
-        try:
-            all_ads = []
-            
-            # Try each selector
-            for selector in AD_DETECTION_SELECTORS:
-                try:
-                    elements = await page.query_selector_all(selector)
-                    if elements:
-                        all_ads.extend(elements)
-                except Exception:
-                    continue
-            
-            # Remove duplicates and filter visible elements
-            visible_ads = []
-            for ad in all_ads:
-                try:
-                    is_visible = await ad.is_visible()
-                    if is_visible:
-                        visible_ads.append(ad)
-                except Exception:
-                    continue
-            
-            return visible_ads
-            
-        except Exception as e:
-            self.log_manager.log(f'Ad detection error: {e}', 'WARNING')
-            return []
-    
-    async def scroll_to_ad(self, page: Page, ad_element: Any):
-        """Scroll to ad element with human-like behavior."""
-        try:
-            # Get ad position
-            box = await ad_element.bounding_box()
-            if not box:
-                return False
-            
-            # Calculate scroll position (center the ad in viewport)
-            viewport = page.viewport_size
-            if not viewport:
-                return False
-            
-            scroll_y = max(0, int(box['y'] - viewport['height'] / 2))
-
-            # Smooth scroll to ad (value passed as an evaluate argument,
-            # never interpolated into the JS string).
-            await page.evaluate(
-                '(top) => window.scrollTo({top: top, behavior: "smooth"})',
-                scroll_y,
-            )
-            
-            # Wait for scroll animation
-            await asyncio.sleep(random.uniform(0.5, 1.5))
-            
-            return True
-            
-        except Exception as e:
-            self.log_manager.log(f'Scroll to ad error: {e}', 'WARNING')
-            return False
-    
-    async def wait_for_ad_load(self, page: Page, ad_element: Any, max_wait: int = 5):
-        """Wait for ad to fully load with timeout."""
-        try:
-            # Wait for element to be stable
-            await asyncio.sleep(random.uniform(1.0, 2.0))
-            
-            # Additional wait for ad content (images, iframes)
-            start_time = time.time()
-            while time.time() - start_time < max_wait:
-                try:
-                    # Check if ad is still visible
-                    is_visible = await ad_element.is_visible()
-                    if is_visible:
-                        await asyncio.sleep(0.5)
-                        return True
-                except Exception:
-                    break
-            
-            return True
-            
-        except Exception as e:
-            self.log_manager.log(f'Wait for ad load error: {e}', 'WARNING')
-            return False
-    
-    async def view_ad_naturally(self, page: Page, ad_element: Any):
-        """View ad with human-like behavior - pause, slight movements."""
-        try:
-            # Get ad bounding box
-            box = await ad_element.bounding_box()
-            if not box:
-                return
-            
-            # Move mouse over ad area with slight randomness
-            center_x = box['x'] + box['width'] / 2
-            center_y = box['y'] + box['height'] / 2
-            
-            # Random movements within ad area
-            for _ in range(random.randint(2, 4)):
-                x = center_x + random.randint(-30, 30)
-                y = center_y + random.randint(-20, 20)
-                await page.mouse.move(x, y)
-                await asyncio.sleep(random.uniform(0.3, 0.8))
-            
-            # Pause to "view" the ad
-            view_time = random.uniform(2.0, 5.0)
-            await asyncio.sleep(view_time)
-            
-        except Exception as e:
-            self.log_manager.log(f'View ad naturally error: {e}', 'WARNING')
-
 
 # ============================================================================
 # BROWSER MANAGER
@@ -4305,13 +4522,14 @@ class BrowserManager:
                     # Fetch proxy geolocation FIRST
                     geo_manager = ProxyGeolocation()
                     # H2: a hung geolocation lookup must not block the worker
-                    # slot forever — 10s timeout, treated as proxy failure.
+                    # slot forever — 15s timeout (2 attempts x 5s + 1s
+                    # sleep = max 11s), treated as proxy failure.
                     try:
                         proxy_location = await asyncio.wait_for(
-                            geo_manager.fetch_location(proxy_config), timeout=10
+                            geo_manager.fetch_location(proxy_config), timeout=15
                         )
                     except asyncio.TimeoutError:
-                        self.log_manager.log('✗ Proxy geolocation timed out after 10s — treating as proxy failure; profile aborted', 'ERROR')
+                        self.log_manager.log('✗ Proxy geolocation timed out after 15s — treating as proxy failure; profile aborted', 'ERROR')
                         self.geo_failed_servers.add(proxy_config.get('server', ''))
                         return None
                     
@@ -5431,9 +5649,17 @@ class AutomationWorker(QObject):
         # HTTPS, then SOCKS5) — every pasted line runs without a manual
         # type choice. Explicit-scheme proxies are used as written and
         # never probed here (their mislabel fallback is in _check below).
+        # M7: bound the probe gathers — a 500-line proxy list used
+        # to fire 500 parallel sockets. One semaphore, both gathers.
+        probe_sem = asyncio.Semaphore(15)
+
+        async def _bounded(coro):
+            async with probe_sem:
+                return await coro
+
         unknown = [p for p in proxies if p.get('detected_scheme') == 'unknown']
         if unknown:
-            await asyncio.gather(*[self._detect_proxy_scheme(p) for p in unknown])
+            await asyncio.gather(*[_bounded(self._detect_proxy_scheme(p)) for p in unknown])
         # A proxy whose type could not be detected (none of HTTP, HTTPS
         # or SOCKS5 answered) is dead — drop it here with a clear log.
         # The regular check below needs a scheme to test with, so it
@@ -5484,7 +5710,7 @@ class AutomationWorker(QObject):
                     return proxy_config, True, ''
             return proxy_config, ok, detail
 
-        results = await asyncio.gather(*[_check(item) for item in proxies])
+        results = await asyncio.gather(*[_bounded(_check(item)) for item in proxies])
         working = []
         dead = []
         for proxy_config, ok, detail in results:
@@ -8667,6 +8893,7 @@ class AutomationWorker(QObject):
                 ad_engine = RandomAdClickEngine(
                     log_manager=self.log_manager,
                     custom_random_targets=custom_random_targets or [],
+                    should_stop=lambda: not self.running,
                 )
                 await ad_engine.perform_random_ad_click(page, random_click_ratio)
             
@@ -12286,6 +12513,19 @@ class AppGUI(QMainWindow):
                     raise ValueError('Proxy file is larger than 5 MB.')
                 with open(file_path, 'r', encoding='utf-8-sig') as f:
                     proxies = f.read()
+                    # L10: dedup lines on import (keep first, preserve
+                    # order, skip blanks/comments) so the same proxy
+                    # cannot be counted twice.
+                    _seen_import = set()
+                    _deduped = []
+                    for _line in proxies.splitlines():
+                        _stripped = _line.strip()
+                        if not _stripped or _stripped.startswith('#'):
+                            continue
+                        if _stripped not in _seen_import:
+                            _seen_import.add(_stripped)
+                            _deduped.append(_stripped)
+                    proxies = '\n'.join(_deduped)
                     current_text = self.proxy_list_input.toPlainText()
                     if current_text.strip():
                         self.proxy_list_input.setPlainText(current_text + '\n' + proxies)
@@ -14676,14 +14916,6 @@ class AppGUI(QMainWindow):
             })
         return result
 
-    def get_active_ad_selectors(self) -> List[str]:
-        """Return only the checked (enabled) selectors from the Ad Selectors panel."""
-        return [
-            entry['selector']
-            for entry in self._get_ad_selector_data_from_widget()
-            if entry['enabled']
-        ]
-
     # ── Button slots for Ad Selectors ──────────────────────────────────────
 
     def _ad_selector_add(self):
@@ -14696,6 +14928,16 @@ class AppGUI(QMainWindow):
             return
         selector = text.strip()
         if not selector:
+            return
+        # L7: validate the selector before accepting it — an invalid
+        # selector would raise on every later scan. No browser page
+        # exists at Add time, so this is a structural check only.
+        if not _is_valid_css_selector(selector):
+            QMessageBox.warning(
+                self, 'Invalid selector',
+                'That CSS selector looks invalid (unbalanced brackets, '
+                'parens or quotes).\n\nIt was not added — fix it and try again.'
+            )
             return
         # Check for duplicates
         for i in range(self.ad_selectors_list.count()):
