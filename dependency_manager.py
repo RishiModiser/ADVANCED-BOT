@@ -88,22 +88,79 @@ def _download_url(url: str, target: Path, reporthook=None,
 
     Raises HTTPError / URLError / OSError / TimeoutError like urlretrieve
     did, so existing callers' except clauses keep working.
+
+    GoLogin restructure: a connection that drops cleanly used to look
+    like a success (read() returns b"" on a truncated file), and the
+    failure only surfaced later as a confusing verification error —
+    after the user waited through a full download. Two fixes: (1) if
+    the server reports a Content-Length, the received byte count must
+    match it exactly, or IOError is raised; (2) a partial file left by
+    a failed attempt is resumed with a Range request instead of
+    re-downloaded from scratch (Orbita is a ~400 MB zip — re-fetching
+    it on every Retry is painful on a flaky connection). A server that
+    ignores Range (HTTP 200 instead of 206) restarts the download; a
+    416 restarts it too. Any size mismatch after the transfer raises,
+    so a resumed file can never silently pass as complete. Callers
+    must NOT delete the target on a network error (the partial is
+    what the next Retry resumes); they still delete it when the bytes
+    fail verification (wrong content, not just incomplete).
     """
-    request = urllib.request.Request(url, headers={"User-Agent": "HumanexBot"})
-    with urllib.request.urlopen(request, timeout=timeout) as response:
-        total = response.headers.get("Content-Length")
-        total_size = int(total) if total and total.isdigit() else -1
-        downloaded = 0
-        block_size = 1024 * 1024
-        with open(target, "wb") as out:
-            while True:
-                chunk = response.read(block_size)
-                if not chunk:
-                    break
-                out.write(chunk)
-                downloaded += len(chunk)
-                if reporthook is not None:
-                    reporthook(max(1, downloaded // block_size), block_size, total_size)
+    existing = target.stat().st_size if target.is_file() else 0
+    for _attempt in range(2):
+        request = urllib.request.Request(url, headers={"User-Agent": "HumanexBot"})
+        resume_from = existing if _attempt == 0 else 0
+        if resume_from > 0:
+            request.add_header("Range", f"bytes={resume_from}-")
+        try:
+            response = urllib.request.urlopen(request, timeout=timeout)
+        except urllib.error.HTTPError as exc:
+            if exc.code == 416 and resume_from > 0:
+                # Range unsatisfiable (server file changed/shorter) —
+                # drop the partial file and restart from scratch.
+                target.unlink(missing_ok=True)
+                existing = 0
+                continue
+            raise
+        with response:
+            total_header = response.headers.get("Content-Length")
+            total_size = (
+                int(total_header)
+                if total_header and total_header.isdigit() else -1
+            )
+            status = getattr(response, "status", 200)
+            if status == 206 and resume_from > 0:
+                downloaded = resume_from
+                mode = "ab"
+                content_range = response.headers.get("Content-Range", "")
+                # "bytes 100-199/1000" — the total is after the slash.
+                if "/" in content_range:
+                    _total = content_range.rsplit("/", 1)[-1]
+                    if _total.isdigit():
+                        total_size = int(_total)
+                elif total_size >= 0:
+                    total_size = total_size + resume_from
+            else:
+                # Fresh download (or the server ignored Range and sent
+                # the whole file) — never append a full response to a
+                # stale partial.
+                downloaded = 0
+                mode = "wb"
+            block_size = 1024 * 1024
+            with open(target, mode) as out:
+                while True:
+                    chunk = response.read(block_size)
+                    if not chunk:
+                        break
+                    out.write(chunk)
+                    downloaded += len(chunk)
+                    if reporthook is not None:
+                        reporthook(max(1, downloaded // block_size), block_size, total_size)
+            if total_size >= 0 and downloaded != total_size:
+                raise IOError(
+                    f"Download incomplete: received {downloaded} of "
+                    f"{total_size} bytes — check your connection and Retry.")
+            return
+    raise IOError("Download incomplete — check your connection and Retry.")
 
 
 # Quick fix (c): two Downloads rows can run pip at the same time
@@ -166,8 +223,15 @@ def package_status() -> list[RequirementStatus]:
         module_name = {"python-dateutil": "dateutil"}.get(requirement, requirement)
         try:
             version = importlib.metadata.version(requirement)
+        except importlib.metadata.PackageNotFoundError:
+            # GoLogin restructure: in the frozen app a library can be
+            # bundled (importable) while its dist-info metadata is not
+            # collected — that is Installed, not Missing. Only a failed
+            # import is Missing/Broken.
+            version = None
+        try:
             importlib.import_module(module_name)
-        except (ImportError, importlib.metadata.PackageNotFoundError):
+        except ImportError:
             result.append(RequirementStatus(requirement, "Missing"))
             continue
         except Exception as exc:
@@ -176,6 +240,10 @@ def package_status() -> list[RequirementStatus]:
             # Downloads worker thread and strand the row.
             result.append(RequirementStatus(
                 requirement, "Broken", f"import failed: {exc}"))
+            continue
+        if version is None:
+            result.append(RequirementStatus(
+                requirement, "Installed", "bundled (version unknown)"))
             continue
         # Semantic comparison (Round 12): a NEWER-than-pinned version
         # is Installed — it works, and Repair would only downgrade it.
@@ -202,6 +270,17 @@ def package_status() -> list[RequirementStatus]:
 def runtime_status() -> RequirementStatus:
     if getattr(sys, "frozen", False):
         return RequirementStatus("Python Runtime", "Bundled", sys.version.split()[0])
+    # GoLogin restructure: the Downloads section promises the
+    # *compatible* version — a source install on an unsupported
+    # Python (older than 3.8, or 3.14+ which build.bat rejects) is
+    # Broken, not Installed, so the row says so instead of looking
+    # healthy while the app cannot run properly on it.
+    version_info = sys.version_info[:2]
+    if version_info < (3, 8) or version_info > (3, 13):
+        return RequirementStatus(
+            "Python Runtime", "Broken",
+            f"Python {sys.version.split()[0]} is not supported — use 3.8–3.13",
+        )
     return RequirementStatus("Python Runtime", "Installed", sys.version.split()[0])
 
 
@@ -386,6 +465,42 @@ def _safe_extract_zip(zip_ref: zipfile.ZipFile, target_dir: Path) -> None:
     zip_ref.extractall(target_dir)
 
 
+def _row_needs_download(row: "_DownloadRow") -> bool:
+    """True when the row still needs downloading (GoLogin model).
+
+    Installed / Bundled / Available rows — and rows that are Not
+    applicable on this machine — are built in or already there, so
+    they leave the Downloads section entirely. Anything else
+    (Missing, Broken, Partial, "N Missing", "Check failed", or a
+    status not yet probed) still needs downloading and stays visible.
+    """
+    status = getattr(row, "_current_status", None)
+    return status not in _INSTALLED_LIKE and status != "Not applicable"
+
+
+def _orbita_majors_to_try() -> list[int]:
+    """Orbita majors to try when downloading, newest first.
+
+    GoLogin restructure: the hard-coded candidate list rots (158 was
+    already a 404 on 3 Dec 2026 while 157/156 answer HTTP 200). Try
+    the listed candidates, plus a couple of majors above (in case
+    GoLogin published a newer one) and a bounded window below (in
+    case the list went stale) — the first major that answers HTTP 200
+    wins, so this always finds the newest published major. 404s carry
+    no body, so the extra probes are cheap.
+    """
+    candidates = list(ORBITA_MAJOR_CANDIDATES)
+    majors = [m for m in (max(candidates) + 2, max(candidates) + 1) if m > 0]
+    majors += candidates
+    lowest = min(candidates)
+    majors += [m for m in range(lowest - 1, lowest - 7, -1) if m > 0]
+    ordered: list[int] = []
+    for major in majors:
+        if major not in ordered:
+            ordered.append(major)
+    return ordered
+
+
 def download_orbita_browser(progress_cb: Callable[[int, str], None]) -> tuple[bool, str]:
     """Download Orbita into the bot's own folder and extract it.
 
@@ -417,7 +532,7 @@ def download_orbita_browser(progress_cb: Callable[[int, str], None]) -> tuple[bo
             progress_cb(-1, "Downloading\u2026")
 
     last_error = ""
-    for major in ORBITA_MAJOR_CANDIDATES:
+    for major in _orbita_majors_to_try():
         url = ORBITA_WINDOWS_DOWNLOAD_URL.format(major=major)
         target = root / f"orbita-browser-temp-{major}.zip"
         extracted_dir = root / f"orbita-browser-{major}"
@@ -425,18 +540,20 @@ def download_orbita_browser(progress_cb: Callable[[int, str], None]) -> tuple[bo
         try:
             _download_url(url, target, reporthook=_report)
         except TimeoutError as exc:
-            target.unlink(missing_ok=True)
+            # GoLogin restructure: keep the partial file — the next
+            # Retry resumes it (see _download_url) instead of
+            # re-fetching a ~400 MB zip from scratch.
             return False, f"Orbita download timed out: {exc}"
         except urllib.error.HTTPError as exc:
             # 404 = this major is not published yet — try the next one.
             # Any other HTTP error is a real failure, not a missing major.
             last_error = f"Orbita {major}: HTTP {exc.code}"
-            target.unlink(missing_ok=True)
             if exc.code == 404:
+                target.unlink(missing_ok=True)
                 continue
             return False, last_error
         except (OSError, urllib.error.URLError) as exc:
-            target.unlink(missing_ok=True)
+            # GoLogin restructure: keep the partial file for resume.
             return False, f"Orbita download failed: {exc}"
         # Sweep B19: read only the first 4 bytes (not the whole ~100 MB
         # archive into RAM) and delete the failed ZIP instead of leaving
@@ -571,8 +688,14 @@ class _DownloadRow(QWidget):
         # path) must wrap instead of forcing the panel wider than the
         # viewport and producing a horizontal scrollbar.
         self._state.setWordWrap(True)
+        # GoLogin restructure: the button starts disabled until the
+        # first refresh() sets the row's real status. Before the fix,
+        # a Missing/Installed row was clickable in the window between
+        # construction and the first probe — and "Download all missing"
+        # could start every row, including installed ones, because
+        # _current_status was still unknown.
         self._button = QPushButton("Download")
-        self._button.setEnabled(action is not None)
+        self._button.setEnabled(False)
         row.addWidget(self._label)
         row.addStretch()
         row.addWidget(self._state)
@@ -841,7 +964,21 @@ class SystemRequirementsPanel(QGroupBox):
         # download concurrently with per-row live progress.
         self.download_all_btn = QPushButton('Download all missing')
         self.download_all_btn.clicked.connect(self._download_all_missing)
+        # GoLogin restructure: disabled until the first refresh() has
+        # probed every row — before that, _current_status is unknown
+        # and "Download all missing" would start installed rows too.
+        # refresh() enables it (and hides it when nothing is missing).
+        self.download_all_btn.setEnabled(False)
         layout.addWidget(self.download_all_btn)
+        # GoLogin model: when every component is installed or built
+        # in, the section shows this instead of an empty list of rows.
+        self._empty_label = QLabel(
+            '\u2713 Everything is installed \u2014 nothing to download.')
+        self._empty_label.setAlignment(Qt.AlignCenter)
+        self._empty_label.setStyleSheet(
+            'color: #15803d; font-weight: bold; font-size: 12px;')
+        self._empty_label.setVisible(False)
+        layout.addWidget(self._empty_label)
         self._add_row(layout, "Chromium Browser",
                       lambda cb, b="chromium": self._install_browser(b, cb),
                       lambda: self._browser_status("Chromium Browser", "chromium"))
@@ -940,6 +1077,15 @@ class SystemRequirementsPanel(QGroupBox):
                    if item.status in ("Missing", "Broken")]
         if not missing:
             return True, "All required libraries are installed."
+        if getattr(sys, "frozen", False):
+            # GoLogin restructure: in the frozen app libraries are
+            # bundled into the exe — `sys.executable -m pip` would just
+            # re-launch the app, and installing into a system Python
+            # would not repair the bundle. Reinstalling the app from
+            # the setup is the repair.
+            return False, (
+                "Libraries are bundled with the app — reinstall "
+                "HumanexBot from the setup to repair them.")
         pinned = _pinned_requirements()
         specs = [pinned.get(name.lower(), name) for name in missing]
         result = _run_pip_install(["install", *specs], progress_cb)
@@ -951,6 +1097,13 @@ class SystemRequirementsPanel(QGroupBox):
         return False, (detail[-1][:120] if detail else "Library installation failed.")
 
     def _install_package(self, package: str, progress_cb: Callable[[int, str], None]) -> tuple[bool, str]:
+        if getattr(sys, "frozen", False):
+            # GoLogin restructure: libraries are bundled into the exe
+            # in the frozen app — pip cannot repair the bundle (see
+            # _install_libraries).
+            return False, (
+                "Libraries are bundled with the app — reinstall "
+                "HumanexBot from the setup to repair them.")
         # Install the version pinned in requirements.txt, not latest.
         # (No --upgrade: upgrading past the pinned version can break the app.)
         spec = _pinned_requirements().get(package.lower(), package)
@@ -1003,10 +1156,11 @@ class SystemRequirementsPanel(QGroupBox):
                 "https://aka.ms/vs/17/release/vc_redist.x64.exe", target, reporthook=_report
             )
         except TimeoutError:
-            target.unlink(missing_ok=True)
+            # GoLogin restructure: keep the partial file — the next
+            # Retry resumes it (see _download_url).
             return False, "Visual C++ download timed out — Retry to try again."
         except (OSError, urllib.error.URLError) as exc:
-            target.unlink(missing_ok=True)
+            # GoLogin restructure: keep the partial file for resume.
             return False, f"Visual C++ download failed: {exc}"
         with open(target, "rb") as _fh:
             _magic = _fh.read(2)
@@ -1072,6 +1226,11 @@ class SystemRequirementsPanel(QGroupBox):
         # _action_finished) and is never restarted by this button.
         for row in self._rows.values():
             if row.action is None:
+                continue
+            if getattr(row, '_current_status', None) is None:
+                # GoLogin restructure: status not probed yet (first
+                # refresh has not run) — do not start a row whose
+                # state is unknown; it may already be installed.
                 continue
             if getattr(row, '_current_status', None) in _INSTALLED_LIKE:
                 continue
@@ -1208,8 +1367,16 @@ class SystemRequirementsPanel(QGroupBox):
         # and probes both executables; the old code ran it once per
         # browser row plus browser_health() on top (3 Playwright
         # starts per refresh, on the GUI thread).
-        details = browser_health_details()
+        try:
+            details = browser_health_details()
+        except Exception:
+            # GoLogin restructure: a probe failure must not blank the
+            # whole section — treat both browsers as missing for this
+            # refresh and let the per-row guard below report it.
+            details = {name: ("missing", "")
+                       for name in SUPPORTED_BROWSERS}
         busy_rows = {r for r, _t in self._jobs.values()}
+        visible_count = 0
         for name, row in self._rows.items():
             if row in busy_rows:
                 # A row that just finished successfully flips to
@@ -1218,17 +1385,44 @@ class SystemRequirementsPanel(QGroupBox):
                 # busy row is still downloading: leave it alone.
                 if row is finished_row and finished_ok:
                     row.set_status(RequirementStatus(name, "Installed"))
+                    # GoLogin model: an installed row leaves the
+                    # section — the flip is recorded in the "N of M
+                    # ready" pill and the row disappears.
+                    row.setVisible(False)
+                else:
+                    visible_count += 1
                 continue
-            if name in self._browser_row_names:
-                row.set_status(self._browser_status(
-                    name, self._browser_row_names[name], details))
+            try:
+                if name in self._browser_row_names:
+                    row.set_status(self._browser_status(
+                        name, self._browser_row_names[name], details))
+                else:
+                    row.set_status(self._refreshers[name]())
+            except Exception as exc:
+                # GoLogin restructure: one row's probe failing must not
+                # blank the whole section — show the failure on that
+                # row (with a working Download button for Retry) and
+                # keep the other rows.
+                row.set_status(RequirementStatus(
+                    name, "Check failed", f"{exc}"[:80]))
+            if _row_needs_download(row):
+                row.setVisible(True)
+                visible_count += 1
             else:
-                row.set_status(self._refreshers[name]())
+                # GoLogin model: installed / built-in rows do not show
+                # in this section at all.
+                row.setVisible(False)
         health = {name: state for name, (state, _reason) in details.items()}
         self.all_installed_changed.emit(
             all(state == "installed" for state in health.values())
         )
         self._update_summary()
+        # GoLogin restructure: the first refresh has now probed every
+        # row, so "Download all missing" is safe to enable — and it is
+        # only shown while something still needs downloading.
+        self.download_all_btn.setEnabled(True)
+        self.download_all_btn.setVisible(visible_count > 0)
+        self._empty_label.setVisible(visible_count == 0)
 
 
 class BrowserComponentsPanel(QGroupBox):
@@ -1326,6 +1520,9 @@ class BrowserComponentsPanel(QGroupBox):
                 if row is finished_row and finished_ok:
                     row.set_status(RequirementStatus(
                         f"{browser.title()} Browser", "Installed"))
+                    # GoLogin model: an installed row leaves the
+                    # section (see SystemRequirementsPanel.refresh).
+                    row.setVisible(False)
                 continue
             state = health.get(browser, "missing")
             row.set_status(
@@ -1335,14 +1532,18 @@ class BrowserComponentsPanel(QGroupBox):
                     else "Broken" if state == "broken" else "Missing",
                 )
             )
+            # GoLogin model: installed rows do not show in this section.
+            row.setVisible(_row_needs_download(row))
         if "orbita" in self._rows:
             row = self._rows["orbita"]
             if row in busy_rows:
                 if row is finished_row and finished_ok:
                     row.set_status(RequirementStatus(
                         "Orbita Browser", "Installed"))
+                    row.setVisible(False)
             else:
                 row.set_status(orbita_status())
+                row.setVisible(_row_needs_download(row))
         self.all_installed_changed.emit(not self.missing_browsers())
 
     def _start_download(self, row: _DownloadRow) -> None:

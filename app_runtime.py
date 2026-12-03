@@ -28,9 +28,12 @@ ORBITA_WINDOWS_DOWNLOAD_URL = (
     "https://orbita-browser-windows.gologin.com/orbita-browser-latest-{major}.zip"
 )
 # Majors to try, in order, when downloading Orbita: the newest first, then
-# the version the user is known to run (157, from their About Orbita
-# screenshot). The first major that answers HTTP 200 wins.
-ORBITA_MAJOR_CANDIDATES = (158, 157)
+# the version the user is known to run. The first major that answers HTTP
+# 200 wins. Verified live 3 Dec 2026: 157 and 156 answer 200, 158 is a 404
+# (it used to be listed first) — download_orbita_browser also probes a
+# small window around these (see _orbita_majors_to_try in
+# dependency_manager.py) so the list going stale cannot break downloads.
+ORBITA_MAJOR_CANDIDATES = (157, 156)
 
 
 def _probe_executable_version(exe: Path, timeout: int = 10) -> tuple[bool, str]:
@@ -101,6 +104,11 @@ def orbita_browser_path() -> Path:
     best: tuple[int, Path] | None = None
     try:
         for folder in root.glob("orbita-browser-*"):
+            # GoLogin restructure: never resolve to a ".old" backup
+            # folder left behind by an interrupted swap — it holds a
+            # stale chrome.exe that must not count as the install.
+            if folder.name.endswith(".old"):
+                continue
             exe = folder / "chrome.exe"
             if not exe.is_file():
                 continue
