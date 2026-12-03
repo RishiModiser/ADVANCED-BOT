@@ -119,6 +119,7 @@ def orbita_browser_path() -> Path:
             if best is None or major > best[0]:
                 best = (major, exe)
     except OSError:
+        # Unreadable install dir — no Orbita found here; the caller reports "not installed".
         pass
     if best is not None:
         return best[1]
@@ -262,6 +263,7 @@ def app_data_path(*parts: str) -> Path:
         try:
             root.mkdir(parents=True, exist_ok=True)
         except OSError:
+            # Both app-data and the tempdir fallback are unwritable — the path is returned anyway and the caller reports the failure.
             pass
     return root.joinpath(*parts)
 
@@ -365,6 +367,7 @@ def run_command_streaming(
                     break
                 out_queue.put(data)
         except Exception:
+            # A broken pipe just ends the stream; the exit code still decides the command's outcome.
             pass
         finally:
             out_queue.put(None)
@@ -481,6 +484,7 @@ class SingleInstance:
         try:
             self.path.unlink()
         except FileNotFoundError:
+            # Already gone — another launch removed it first.
             pass
         except OSError:
             return False
@@ -919,6 +923,7 @@ class BrowserProcessManager:
             try:
                 self._log(message, level)
             except Exception:
+                # Logging must never break the process manager that calls it.
                 pass
 
     # -- launch gate (lifecycle #190, surfaced for the pool) --------
@@ -1116,6 +1121,7 @@ class BrowserProcessManager:
                         if _process_is_running(pid):
                             live += 1
                     except Exception:
+                        # A pid whose liveness cannot be checked is simply not counted live.
                         pass
             out.append({
                 "slot": record.get("slot"),

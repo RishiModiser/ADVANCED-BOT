@@ -15,6 +15,7 @@ import ctypes
 import os
 import sys
 import json
+import logging
 import hashlib
 import base64
 import time
@@ -253,6 +254,7 @@ class SecurityManager:
                         identifiers.append(uuid_val)
                         break
         except Exception:
+            # No hardware identifier available — the caller falls back to a random id.
             pass
         
         # Fallback: Use platform info
@@ -272,6 +274,7 @@ class SecurityManager:
             with open(self.hwid_file, 'w') as f:
                 f.write(hwid)
         except Exception:
+            # Cache write failed — the id is recomputed from hardware on the next launch.
             pass
         
         return hwid
@@ -283,6 +286,7 @@ class SecurityManager:
                 with open(self.hwid_file, 'r') as f:
                     return f.read().strip()
             except Exception:
+                # No cached id — generate_hardware_id() below computes one.
                 pass
         
         return self.generate_hardware_id()
@@ -300,12 +304,20 @@ class SecurityManager:
                 if len(salt) >= 16:
                     return salt
         except Exception:
+            # No usable stored salt — a fresh one is generated below.
             pass
         salt = secrets.token_bytes(32)
         try:
             self.salt_file.write_bytes(base64.b64encode(salt))
-        except Exception:
-            pass
+        except Exception as exc:
+            # The salt is used for this session but lost on exit: the next
+            # launch mints a new one and previously encrypted data (e.g. the
+            # cookie cache) can no longer be decrypted.
+            logging.warning(
+                'could not persist per-install salt (%s) — encrypted data '
+                'may be unreadable after restart',
+                type(exc).__name__,
+            )
         return salt
 
     def _stored_salt(self) -> Optional[bytes]:
@@ -316,6 +328,7 @@ class SecurityManager:
                 if len(salt) >= 16:
                     return salt
         except Exception:
+            # No stored salt — the caller treats this as "never created".
             pass
         return None
 
@@ -421,6 +434,7 @@ class SecurityManager:
                         self._master_key = stored
                         return self._master_key
         except Exception:
+            # No stored master key — the caller treats this as "never created" (never mints one here).
             pass
         return None
 
@@ -454,14 +468,17 @@ class SecurityManager:
         try:
             self.get_hardware_id()
         except Exception:
+            # get_hardware_id() falls back internally; the guard keeps startup alive if it ever raises.
             pass
         try:
             self._get_or_create_salt()
         except Exception:
+            # _get_or_create_salt() falls back internally; the guard keeps startup alive if it ever raises.
             pass
         try:
             self._get_or_create_master_key()
         except Exception:
+            # _get_or_create_master_key() falls back internally; the guard keeps startup alive if it ever raises.
             pass
 
     def _try_decrypt_token(self, token: bytes, key_source: str,
@@ -730,8 +747,14 @@ class SecurityManager:
             try:
                 with open(self.integrity_file, 'w') as f:
                     json.dump(current_checksums, f, indent=2)
-            except Exception:
-                pass
+            except Exception as exc:
+                # No baseline is ever established: tamper detection silently
+                # never arms. Say so instead of hiding it.
+                logging.warning(
+                    'could not write integrity baseline (%s) — file tampering '
+                    'will not be detected',
+                    type(exc).__name__,
+                )
         
         if modified_files:
             self._log_security_event("integrity_check_failed", {
