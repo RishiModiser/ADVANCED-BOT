@@ -78,6 +78,7 @@ class SecureActivationStore:
         try:
             self.path.unlink()
         except FileNotFoundError:
+            # Already gone — nothing left to clear.
             pass
 
     @staticmethod
@@ -144,6 +145,7 @@ class DeviceIdentity:
             if value:
                 return value
         except (FileNotFoundError, OSError, UnicodeDecodeError):
+            # No stored id (or unreadable) — a deterministic one is generated below.
             pass
         value = hashlib.sha256(
             f"{PRODUCT_NAME}|{self.hardware_id}|{socket.gethostname()}".encode("utf-8")

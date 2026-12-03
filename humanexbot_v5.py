@@ -219,8 +219,12 @@ class _ProfileSessionWorker(QObject):
             # ends with no browser to manage.
             try:
                 await browser_manager.close()
-            except Exception:
-                pass
+            except Exception as exc:
+                self.log_manager.log(
+                    f'Profile session cleanup failed after failed launch '
+                    f'({type(exc).__name__}) — the Playwright driver may linger',
+                    'WARNING',
+                )
             self.finished.emit(False, f'Could not open profile {name!r}: {exc}')
             return
         if context is None:
@@ -228,8 +232,12 @@ class _ProfileSessionWorker(QObject):
             detail = f' ({reason})' if reason else ''
             try:
                 await browser_manager.close()
-            except Exception:
-                pass
+            except Exception as exc:
+                self.log_manager.log(
+                    f'Profile session cleanup failed after refused launch '
+                    f'({type(exc).__name__}) — the Playwright driver may linger',
+                    'WARNING',
+                )
             self.finished.emit(
                 False,
                 f"Could not open profile '{name}'{detail}. See the log for details.",
@@ -242,8 +250,12 @@ class _ProfileSessionWorker(QObject):
         finally:
             try:
                 await browser_manager.close()
-            except Exception:
-                pass
+            except Exception as exc:
+                self.log_manager.log(
+                    f'Profile session cleanup failed on close '
+                    f'({type(exc).__name__}) — the Playwright driver may linger',
+                    'WARNING',
+                )
             self.finished.emit(True, f"Profile '{name}' closed.")
 
 
@@ -735,6 +747,7 @@ class LogManager:
                         root_logger.removeHandler(_handler)
                         _handler.close()
                 except Exception:
+                    # Logger teardown must never raise.
                     pass
         # Quick fix: the FIRST logging.info() call in the process (e.g.
         # "startup_lock_acquired=..." in main(), before any LogManager
@@ -757,6 +770,7 @@ class LogManager:
                 try:
                     _handler.close()
                 except Exception:
+                    # Logger teardown must never raise.
                     pass
         file_handler = None
         if log_file is not None:
@@ -798,6 +812,7 @@ class LogManager:
                     root_logger.removeHandler(handler)
                     handler.close()
                 except Exception:
+                    # Logger teardown must never raise.
                     pass
         if self._file_handler is not None and _LOG_FILE_HANDLER is self._file_handler:
             _LOG_FILE_HANDLER = None
@@ -1345,6 +1360,7 @@ class FingerprintManager:
             if lang:
                 return lang.replace('_', '-')
         except Exception:
+            # No locale available — the caller falls back to the default language.
             pass
         return 'en-US'
 
@@ -1449,6 +1465,7 @@ def _configure_utf8_output() -> None:
         try:
             stream.reconfigure(encoding='utf-8', errors='replace')
         except (AttributeError, ValueError, OSError):
+            # Stream cannot be reconfigured (e.g. redirected output) — the default encoding stands.
             pass
 
 
@@ -1607,6 +1624,7 @@ class HumanBehavior:
                         y = random.randint(0, max(0, viewport_height - 1))
                         await page.mouse.move(x, y)
                     except Exception:
+                        # Cosmetic mouse move only — a failed move must not break the scroll.
                         pass
                 
                 # Use scroll behavior based on scroll_type
@@ -1900,6 +1918,7 @@ class HumanBehavior:
                         try:
                             await page.mouse.up()
                         except Exception:
+                            # Cosmetic highlight only — a stuck mouse button is harmless here.
                             pass
                     
                     # Pause to simulate reading the highlighted text
@@ -3687,8 +3706,12 @@ class ScriptExecutor:
                                 if self.proxy_error_handler is not None and self.context is not None:
                                     try:
                                         self.proxy_error_handler(self.context)
-                                    except Exception:
-                                        pass
+                                    except Exception as exc:
+                                        self.log_manager.log(
+                                            f'Proxy error handler failed ({type(exc).__name__}) — '
+                                            'the dead proxy was not marked failed for this visit',
+                                            'WARNING',
+                                        )
                                 self._step_error(idx, f'Navigation failed: proxy error reaching {url} ({nav_error})')
                             else:
                                 self._step_error(idx, f'Navigation failed: {nav_error}')
@@ -3701,8 +3724,12 @@ class ScriptExecutor:
                                 if self.proxy_error_handler is not None and self.context is not None:
                                     try:
                                         self.proxy_error_handler(self.context)
-                                    except Exception:
-                                        pass
+                                    except Exception as exc:
+                                        self.log_manager.log(
+                                            f'Proxy error handler failed ({type(exc).__name__}) — '
+                                            'the dead proxy was not marked failed for this visit',
+                                            'WARNING',
+                                        )
                                 self._step_error(idx, f'Navigation failed: browser error page for {url}')
                             else:
                                 self.log_manager.log(f'✓ Step {idx + 1}: Navigated to {url}')
@@ -4825,6 +4852,7 @@ class ProxyManager:
             self._failed_profile_proxy_identities.add(
                 self.proxy_identity(proxy_config))
         except Exception:
+            # ProxyManager has no logger; the pool-index marking above already recorded the failure.
             pass
     
     def get_proxy_count(self) -> int:
@@ -6137,9 +6165,12 @@ class BrowserManager:
         """Release the in-use lock held by a persistent-profile context.
 
         Never raises (a missing attribute or a lock file that is already
-        gone is already-released). Called from remove_context() (slot
-        shutdown), close() (run shutdown) and the create_context failure
-        path — every place a context stops existing.
+        gone is already-released). A release failure is logged at WARNING
+        instead: the marker file then stays, and it carries this process's
+        own (live) pid, so the profile reports "already in use" until the
+        bot restarts. Called from remove_context() (slot shutdown), close()
+        (run shutdown) and the create_context failure path — every place
+        a context stops existing.
         """
         profile_id = getattr(context, '_profile_id', None)
         if not profile_id:
@@ -6150,8 +6181,12 @@ class BrowserManager:
             self._profile_registry.release(
                 profile_id, Path(user_data_dir) if user_data_dir else None
             )
-        except Exception:
-            pass
+        except Exception as exc:
+            self.log_manager.log(
+                f'Profile lock release failed ({type(exc).__name__}) — '
+                'the profile may report "already in use" until the bot restarts',
+                'WARNING',
+            )
 
     def _resolve_profile_record(self, profile) -> Optional[Dict[str, Any]]:
         """Re-fetch a profile record from the store for a launch.
@@ -6261,6 +6296,7 @@ class BrowserManager:
                 try:
                     await request_context.dispose()
                 except Exception:
+                    # Best-effort probe cleanup — the request context is discarded either way.
                     pass
 
     @staticmethod
@@ -6419,8 +6455,12 @@ class BrowserManager:
         if self.playwright is not None:
             try:
                 await asyncio.wait_for(asyncio.shield(self.playwright.stop()), timeout=3.0)
-            except Exception:
-                pass
+            except Exception as exc:
+                self.log_manager.log(
+                    f'Playwright driver stop failed during restart ({type(exc).__name__}) — '
+                    'proceeding with a fresh driver',
+                    'WARNING',
+                )
             self.playwright = None
         # The dead driver's browsers are orphaned windows now —
         # close them so they do not pile up next to the relaunched
@@ -7263,6 +7303,7 @@ class BrowserManager:
                     try:
                         self.profile_store.touch_last_used(profile_record['id'])
                     except Exception:
+                        # last_used is metadata only — a failed update must not fail the launch.
                         pass
                 else:
                     # Store the temp directory path for cleanup
@@ -7558,8 +7599,12 @@ class BrowserManager:
                     self._profile_registry.release(
                         profile_record['id'], persistent_dir
                     )
-                except Exception:
-                    pass
+                except Exception as exc:
+                    self.log_manager.log(
+                        f'Profile lock release failed after failed launch ({type(exc).__name__}) — '
+                        'the profile may report "already in use" until the bot restarts',
+                        'WARNING',
+                    )
             # Remember the real reason: execute_single_profile only
             # logs "Failed to create browser context" — without this
             # the slot loop (and the user) never sees WHY.
@@ -7786,6 +7831,7 @@ class BrowserManager:
                 try:
                     shutil.rmtree(temp_dir, ignore_errors=True)
                 except Exception:
+                    # rmtree already ignores errors; a leftover temp dir is harmless.
                     pass
             
             self.active_contexts.clear()
@@ -7860,12 +7906,34 @@ class BrowserManager:
         )
 
     @staticmethod
+    def _posix_matching_process_count(pattern: str) -> int:
+        """Count processes whose full command line contains ``pattern``.
+
+        POSIX only: ``pgrep -f`` with the same match the orphan killer
+        uses, so a before/after difference is the kill count. pgrep
+        exits 1 (no match) with empty output — that is 0, not an
+        error. Raises OSError/SubprocessError when pgrep itself
+        cannot run (missing binary, timeout).
+        """
+        result = subprocess.run(
+            ["pgrep", "-f", pattern],
+            capture_output=True, text=True, timeout=10,
+        )
+        return len(
+            [line for line in (result.stdout or "").splitlines() if line.strip()]
+        )
+
+    @staticmethod
     def close_orphaned_browsers_detailed() -> Dict[str, object]:
         """Close bot-profile browsers left behind by a previous run.
 
         Same targets as close_orphaned_browsers(), but returns the full
         result so the caller can log it honestly instead of guessing:
         {"killed": int, "uninspectable": int, "error": str}.
+        On POSIX "killed" is the pgrep before/after difference (an estimate
+        — a process that exits on its own between the two counts is
+        included); when pgrep is unavailable "killed" is 0 and "error"
+        says the count is unknown.
         "uninspectable" counts chrome.exe/firefox.exe processes whose
         command line AND executable path could both not be read — they
         are left alone (never kill a process that cannot be identified
@@ -7918,14 +7986,41 @@ class BrowserManager:
                 "uninspectable": int(uninspectable_match.group(1)),
                 "error": "",
             }
+        # POSIX: pkill reports no kill count, so count the matches
+        # ourselves with pgrep (the same -f pattern
+        # wait_for_orphans_gone already uses) before and after the
+        # kill. The difference is how many matching processes
+        # disappeared — a process that exits on its own between the
+        # two counts is included, so this is an estimate, not an
+        # exact kill count. When pgrep itself is unavailable the
+        # count is honestly unknown: killed stays 0 and the error
+        # field says so instead of reporting a silent 0.
+        try:
+            before = BrowserManager._posix_matching_process_count(profiles_root)
+        except (OSError, subprocess.SubprocessError):
+            before = None
         try:
             subprocess.run(
                 ["pkill", "-f", profiles_root],
                 capture_output=True, text=True, timeout=20,
             )
-            return {"killed": 0, "uninspectable": 0, "error": ""}
         except (OSError, subprocess.SubprocessError) as exc:
             return {"killed": 0, "uninspectable": 0, "error": f"pkill failed: {exc}"}
+        if before is None:
+            return {
+                "killed": 0,
+                "uninspectable": 0,
+                "error": "pkill ran but the kill count is unknown (pgrep unavailable)",
+            }
+        try:
+            after = BrowserManager._posix_matching_process_count(profiles_root)
+        except (OSError, subprocess.SubprocessError):
+            return {
+                "killed": 0,
+                "uninspectable": 0,
+                "error": "pkill ran but the kill count is unknown (pgrep failed after pkill)",
+            }
+        return {"killed": max(0, before - after), "uninspectable": 0, "error": ""}
 
     @staticmethod
     def close_orphaned_browsers() -> int:
@@ -7935,8 +8030,10 @@ class BrowserManager:
         app's own temp-profile directory (profiles/profile_*) or whose
         executable lives under the bot's own app-data folder, so the
         user's own Chrome/Firefox is never touched. Best effort — never
-        raises; returns how many processes were stopped (0 when the
-        count is unknown, e.g. on POSIX where pkill reports none).
+        raises; returns how many processes were stopped (on POSIX the
+        count is measured with pgrep before/after the kill; 0 only when
+        pgrep itself is unavailable, and then detailed() reports the
+        unknown count in "error").
         Called at startup (before the GUI appears) and at run start
         (leftovers from a crash or a terminated thread) and after a
         forced thread terminate. See close_orphaned_browsers_detailed()
@@ -8285,6 +8382,7 @@ class AutomationWorker(QObject):
         try:
             self.progress_signal.emit(int(done), total)
         except Exception:
+            # A failed progress signal must not break the run (the GUI may be gone).
             pass
         # Orbita W5: the same progress drives the current task record
         # (Dashboard + task table) — best-effort, never breaks the run.
@@ -8294,6 +8392,7 @@ class AutomationWorker(QObject):
             if task_id and queue is not None:
                 queue.update_progress(task_id, int(done), total)
         except Exception:
+            # Task progress is a display update — a failed update must not break the run.
             pass
 
     # Pre-flight probe tuning (proxy section): a rotating residential
@@ -8377,6 +8476,7 @@ class AutomationWorker(QObject):
                             if request_context is not None:
                                 await request_context.dispose()
                         except Exception:
+                            # Best-effort probe cleanup — the request context is discarded either way.
                             pass
                         request_context = await self.browser_manager.playwright.request.new_context(proxy=proxy_config)
                         continue
@@ -8396,6 +8496,7 @@ class AutomationWorker(QObject):
                 try:
                     await request_context.dispose()
                 except Exception:
+                    # Best-effort probe cleanup — the request context is discarded either way.
                     pass
 
     async def _detect_proxy_scheme(self, proxy_config: Dict[str, str]) -> Tuple[Optional[str], Dict[str, str]]:
@@ -9171,6 +9272,7 @@ class AutomationWorker(QObject):
             with self._slot_state_lock:
                 self._slot_states[int(slot_num)] = state
         except (TypeError, ValueError):
+            # A non-integer slot number is never a real slot — the state update is skipped.
             pass
 
     def _mark_all_slots_stopping(self) -> None:
@@ -9181,6 +9283,7 @@ class AutomationWorker(QObject):
             for slot_num in slot_nums:
                 self._set_slot_state(slot_num, 'stopping')
         except Exception:
+            # Slot states are advisory — Stop proceeds via task cancellation regardless.
             pass
 
     def _slot_counts(self, requested: int) -> Dict[str, int]:
@@ -10007,6 +10110,7 @@ class AutomationWorker(QObject):
                 try:
                     await cdp_session.detach()
                 except Exception:
+                    # Best-effort detach — the session is discarded either way.
                     pass
         except Exception as position_error:
             self.emit_log(f'Grid window position skipped: {position_error}', 'DEBUG')
@@ -10140,6 +10244,7 @@ class AutomationWorker(QObject):
                     try:
                         await cdp_session.detach()
                     except Exception:
+                        # Best-effort detach — the session is discarded either way.
                         pass
                 self.emit_log(
                     f'[{zoom_label}] Browser zoom set to {zoom_percent}%.',
@@ -10947,6 +11052,7 @@ class AutomationWorker(QObject):
             try:
                 await new_page.close()
             except Exception:
+                # Best-effort cleanup of a failed tab open.
                 pass
             return None
         return new_page
@@ -15675,6 +15781,7 @@ def _looks_like_netscape_cookies(text: str) -> bool:
                 float(parts[4])
                 return True
             except (TypeError, ValueError):
+                # Not a number — not a Netscape cookie line.
                 pass
     return False
 
@@ -16156,8 +16263,12 @@ class ProxyHealthCheckThread(QThread):
         finally:
             try:
                 await worker.browser_manager.close()
-            except Exception:
-                pass
+            except Exception as exc:
+                self._log_manager.log(
+                    f'Proxy health-check browser close failed ({type(exc).__name__}) — '
+                    'the Playwright driver may linger',
+                    'WARNING',
+                )
 
 
 class AppGUI(QMainWindow):
@@ -16295,6 +16406,7 @@ class AppGUI(QMainWindow):
             try:
                 watchdog.stop()
             except RuntimeError:
+                # Already-deleted C++ object — nothing to stop.
                 pass
         self._browser_setup_timed_out = False
         self._browser_thread = None
@@ -16346,6 +16458,7 @@ class AppGUI(QMainWindow):
                         existing_thread.terminate()
                         existing_thread.wait(2000)
                     except RuntimeError:
+                        # Already-deleted C++ object — nothing to stop.
                         pass
                     self._browser_thread = None
                     self._browser_worker = None
@@ -16392,6 +16505,7 @@ class AppGUI(QMainWindow):
             try:
                 old.stop()
             except RuntimeError:
+                # Already-deleted C++ object — nothing to stop.
                 pass
         self._browser_setup_timed_out = False
         timer = QTimer(self)
@@ -17115,6 +17229,7 @@ class AppGUI(QMainWindow):
             try:
                 self._refresh_dashboard()
             except Exception:
+                # Dashboard refresh is display-only — a failed refresh must not break navigation.
                 pass
     
     def create_content_panel(self) -> QWidget:
@@ -18916,6 +19031,7 @@ class AppGUI(QMainWindow):
                     text += f'\n…and {len(pool) - 5} more'
             self.proxy_health_label.setText(text)
         except Exception:
+            # Health label is display-only — a failed update must not break the panel.
             pass
 
     def _on_check_proxy_health(self) -> None:
@@ -18971,6 +19087,7 @@ class AppGUI(QMainWindow):
             self.proxy_health_label.setText(text)
             self.log_manager.log(f'Proxy health check finished: {summary}')
         except Exception:
+            # Health label is display-only — a failed update must not break the panel.
             pass
 
     def _on_proxy_health_failed(self, message: str) -> None:
@@ -20122,10 +20239,12 @@ class AppGUI(QMainWindow):
         try:
             self.lifecycle.request_stop()
         except Exception:
+            # request_stop() never raises (it returns a status tuple); the guard is dead defense.
             pass
         try:
             self.lifecycle.confirm_stopped()
         except Exception:
+            # confirm_stopped() never raises (it returns a bool); the guard is dead defense.
             pass
         if not ok:
             QMessageBox.warning(self, 'Profile session', message)
@@ -20655,12 +20774,14 @@ class AppGUI(QMainWindow):
             try:
                 panel.shutdown_workers()
             except RuntimeError:
+                # Already-deleted C++ object — nothing to stop.
                 pass
         dialog_panel = getattr(self, '_missing_browsers_panel', None)
         if dialog_panel is not None:
             try:
                 dialog_panel.shutdown_workers()
             except RuntimeError:
+                # Already-deleted C++ object — nothing to stop.
                 pass
 
     def _is_run_active(self) -> bool:
@@ -21201,6 +21322,7 @@ class AppGUI(QMainWindow):
         try:
             self._refresh_dashboard()
         except Exception:
+            # Dashboard refresh is display-only — a failed refresh must not break the finish handler.
             pass
 
     def _start_run_stats_timer(self) -> None:
@@ -21255,6 +21377,7 @@ class AppGUI(QMainWindow):
         try:
             self._refresh_dashboard()
         except Exception:
+            # Dashboard refresh is display-only — a failed refresh must not break the stats update.
             pass
         current_labels = getattr(self, '_task_current_labels', None)
         if current_labels is not None:
@@ -21323,6 +21446,7 @@ class AppGUI(QMainWindow):
             if task_id:
                 self.task_queue.append_log(task_id, log_entry)
         except Exception:
+            # Task log append is best-effort — a lost entry must not break logging.
             pass
         # Keep the entry for the Logs-tab level filter (D7): a filter
         # toggle re-renders from this list instead of re-reading the UI.
@@ -22267,6 +22391,7 @@ class AppGUI(QMainWindow):
                 try:
                     os.chmod(_COOKIES_CACHE_FILE, 0o600)
                 except (OSError, NotImplementedError):
+                    # Permission hardening is best-effort — the cache file is encrypted regardless.
                     pass
                 return True
             elif _COOKIES_CACHE_FILE.exists():
@@ -22406,6 +22531,7 @@ class AppGUI(QMainWindow):
                         try:
                             os.chmod(_COOKIES_CACHE_FILE, 0o600)
                         except (OSError, NotImplementedError):
+                            # Permission hardening is best-effort — the cache file is encrypted regardless.
                             pass
                         self.log_manager.log(
                             'Migrated cookie cache to the device-bound (DPAPI) encryption scheme'
@@ -22746,6 +22872,7 @@ class AppGUI(QMainWindow):
                     try:
                         worker.finished.disconnect(self._on_profile_session_finished)
                     except (RuntimeError, TypeError):
+                        # Already disconnected, or the C++ object is gone — nothing to disconnect.
                         pass
                 session['stop_event'].set()
                 thread = session.get('thread')
@@ -22756,16 +22883,23 @@ class AppGUI(QMainWindow):
                                 thread.terminate()
                                 thread.wait(5000)
                     except RuntimeError:
+                        # Already-deleted C++ object — nothing to wait on.
                         pass
-            except Exception:
-                pass
+            except Exception as exc:
+                self.log_manager.log(
+                    f'Profile session stop failed during close ({type(exc).__name__}) — '
+                    'the session thread may still be running',
+                    'WARNING',
+                )
             try:
                 self.lifecycle.request_stop()
             except Exception:
+                # request_stop() never raises (it returns a status tuple); the guard is dead defense.
                 pass
             try:
                 self.lifecycle.confirm_stopped()
             except Exception:
+                # confirm_stopped() never raises (it returns a bool); the guard is dead defense.
                 pass
             self._profile_session = None
         # Full sweep B12: never destroy a running QThread — quit + wait
@@ -22787,6 +22921,7 @@ class AppGUI(QMainWindow):
                         browser_thread.terminate()
                         browser_thread.wait(5000)
             except RuntimeError:
+                # Already-deleted C++ object — nothing to stop.
                 pass
         if self.automation_worker and self.automation_worker.running:
             reply = QMessageBox.question(
@@ -22822,8 +22957,12 @@ class AppGUI(QMainWindow):
             # is never matched. Best-effort, never raises.
             try:
                 BrowserManager.close_orphaned_browsers()
-            except Exception:
-                pass
+            except Exception as exc:
+                self.log_manager.log(
+                    f'Orphan browser sweep failed during close ({type(exc).__name__}) — '
+                    'leftover browsers may remain after exit',
+                    'WARNING',
+                )
             self._shutdown_download_workers()
             event.accept()
 
@@ -23061,5 +23200,6 @@ if __name__ == '__main__':
                         0x10,  # MB_ICONERROR
                     )
             except Exception:
+                # Last-resort error dialog — if it cannot be shown, the process is already exiting.
                 pass
         sys.exit(1)
