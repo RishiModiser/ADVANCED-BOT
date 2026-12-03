@@ -3874,6 +3874,28 @@ class ProxyManager:
         # handed out, so reading _loop_passes_done + 1 after the
         # fetch would mislabel that proxy as the next pass.
         self._last_handed_pass = 1
+        # Orbita W3 — per-profile proxy assignment + health:
+        # - _failed_profile_proxy_identities: identities (see
+        #   proxy_identity) of ASSIGNED proxies that failed, so a
+        #   failed assignment is never handed out again this run.
+        #   Pool proxies are NOT tracked here — duplicates are
+        #   independent queue entries and failing one must never
+        #   fail its identical twin (PR #170/#189).
+        # - _assigned_handed: fetches served per assigned identity,
+        #   enforcing the fetch budget (Sticky 1, Rotating
+        #   proxy_loop_count) for a single assigned proxy exactly
+        #   like a single-entry pool.
+        # - proxy_health: identity -> {'status', 'checked_at',
+        #   'reason'}; the last known health of a proxy, keyed by
+        #   the same identity (credentials included — in-memory
+        #   only, same as proxy_list; never logged).
+        # - last_profile_proxy_error: reason the last profile
+        #   assignment was rejected (invalid config/credentials) —
+        #   surfaced to the log, never swallowed silently.
+        self._failed_profile_proxy_identities = set()
+        self._assigned_handed: Dict[Tuple, int] = {}
+        self.proxy_health: Dict[Tuple, Dict[str, Any]] = {}
+        self.last_profile_proxy_error: Optional[str] = None
     
     def set_proxy_mode(self, mode: str) -> None:
         """Set the proxy distribution mode ('rotating' or 'sticky').
@@ -3900,6 +3922,13 @@ class ProxyManager:
     # and an explicit scheme on the line always wins over the selector.
     PROXY_FORMATS = ('auto', 'host:port', 'host:port:user:pass',
                      'http', 'https', 'socks5', 'socks4')
+
+    # Orbita W3 — the ONLY proxy health states (COORDINATION.md).
+    # Every status display in the app uses exactly these strings.
+    PROXY_HEALTH_STATUSES = (
+        'Connected', 'Authentication Failed', 'Invalid Proxy',
+        'Connection Timeout', 'Unreachable', 'Unknown',
+    )
 
     @staticmethod
     def _validate_proxy_host(host: str) -> None:
@@ -4182,9 +4211,19 @@ class ProxyManager:
             # proxies and the run skipped them (or stopped at once
             # with 'No more proxies').
             self.failed_proxies.clear()
+            # Orbita W3: a fresh run is a fresh assignment state too
+            # — a failed assignment or a spent fetch budget from the
+            # previous run must not carry over.
+            self._failed_profile_proxy_identities.clear()
+            self._assigned_handed.clear()
+            self.last_profile_proxy_error = None
 
-    def get_proxy_config(self) -> Optional[Dict[str, str]]:
+    def get_proxy_config(self, profile: Optional[Dict[str, Any]] = None) -> Optional[Dict[str, str]]:
         """Get a proxy according to the configured mode (thread-safe).
+
+        profile: an Orbita profile dict (W2 shape) whose 'proxy' is
+        a parsed entry dict, or None for the shared pool. See the
+        assignment block at the top of the body.
 
         Modes (ProxyManager.proxy_mode, set at Start from the proxy
         section; the loop count is proxy_loop_count, default 1):
@@ -4206,6 +4245,40 @@ class ProxyManager:
         with self._queue_lock:
             if not self.proxy_enabled:
                 return None
+
+            # Orbita W3 — per-profile assignment: a profile whose
+            # 'proxy' is a parsed entry dict (the agreed W2 shape)
+            # runs on THAT proxy, never on the pool. The assignment
+            # is pinned: rotation only moves within the pool, never
+            # away from an assigned proxy. A single assigned proxy
+            # behaves like a single-entry pool — Sticky serves it
+            # once, Rotating serves it proxy_loop_count times (the
+            # provider rotates the exit IP per use). An invalid
+            # assignment is NEVER silently replaced by a pool proxy:
+            # the error is recorded in last_profile_proxy_error and
+            # None is returned, so the caller logs it and the slot
+            # stops instead of running on a proxy the user did not
+            # assign. profile=None (or proxy None) = no assignment,
+            # the pool path below runs exactly as before.
+            if profile is not None:
+                assigned, error = self.resolve_profile_proxy(profile)
+                if error is not None:
+                    self.last_profile_proxy_error = error
+                    logging.error(
+                        "Profile proxy assignment rejected: %s", error)
+                    return None
+                if assigned is not None:
+                    identity = self.proxy_identity(assigned)
+                    if identity in self._failed_profile_proxy_identities:
+                        return None
+                    handed = self._assigned_handed.get(identity, 0)
+                    budget = (1 if self.proxy_mode == 'sticky'
+                              else self.proxy_loop_count)
+                    if handed >= budget:
+                        return None
+                    self._assigned_handed[identity] = handed + 1
+                    self._last_handed_pass = 1
+                    return dict(assigned)
 
             # Auto-initialize when proxies were loaded into proxy_list but
             # initialize_queue() was never called: without this, proxies
@@ -4267,20 +4340,39 @@ class ProxyManager:
                 self.proxy_queue_index = 0
             return None
 
-    def get_remaining_proxies(self) -> int:
+    def get_remaining_proxies(self, profile: Optional[Dict[str, Any]] = None) -> int:
         """Get number of proxies still usable by the run.
 
-        Sticky: the usable proxies from the current index onward
-        (one pass, no wrap) — the run stops when this hits 0.
-        Rotating: the usable proxies in the whole list while a loop
-        pass remains (the queue cycles, so any usable proxy can be
-        handed out again) — 0 once the loops are done or every proxy
-        is failed. The run keeps looping while this is > 0.
-        Uses the queue index directly for the failed check, so
-        duplicate entries are counted independently.
+        profile: an Orbita profile dict (W2 shape); with an
+        assigned proxy this is the assignment's remaining fetch
+        budget (Sticky 1, Rotating proxy_loop_count), 0 once the
+        assignment failed or its budget is spent — never the pool
+        size, so a slot with an assignment stops on ITS proxy, not
+        on the pool's exhaustion.
+
+        Pool path (no profile): Sticky counts the usable proxies
+        from the current index onward (one pass, no wrap) — the run
+        stops when this hits 0. Rotating counts the usable proxies
+        in the whole list while a loop pass remains — 0 once the
+        loops are done or every proxy is failed. Uses the queue index
+        directly for the failed check, so duplicate entries are
+        counted independently.
         """
         if not self.proxy_enabled:
             return 0
+        # Orbita W3 — assignment path (mirrors get_proxy_config):
+        # an invalid assignment has no remaining uses and is never
+        # silently topped up from the pool.
+        if profile is not None:
+            assigned, error = self.resolve_profile_proxy(profile)
+            if error is not None or assigned is None:
+                return 0
+            identity = self.proxy_identity(assigned)
+            if identity in self._failed_profile_proxy_identities:
+                return 0
+            budget = (1 if self.proxy_mode == 'sticky'
+                      else self.proxy_loop_count)
+            return max(0, budget - self._assigned_handed.get(identity, 0))
         with self._queue_lock:
             if not self.proxy_queue and self.proxy_list:
                 return len(self.proxy_list)
@@ -4349,6 +4441,20 @@ class ProxyManager:
                 idx = self.proxy_list.index(proxy_config)
             self.failed_proxies.add(idx)
         except ValueError:
+            # Not a pool entry — an ASSIGNED proxy (W2 profile["proxy"])
+            # lives outside proxy_list, so index() raises; the identity
+            # is recorded below instead.
+            pass
+        # Orbita W3: record the identity as failed too, so an
+        # ASSIGNMENT of this proxy stops as well (a profile assigned
+        # a pool proxy that died in pre-flight must not keep running
+        # on it). The pool path never consults this set — it uses the
+        # index-based failed_proxies above — so duplicate pool entries
+        # stay independent: failing one twin never fails the other.
+        try:
+            self._failed_profile_proxy_identities.add(
+                self.proxy_identity(proxy_config))
+        except Exception:
             pass
     
     def get_proxy_count(self) -> int:
@@ -4484,7 +4590,200 @@ class ProxyManager:
             seen.add(identity)
             kept_lines.append(raw_line)
         return '\n'.join(kept_lines)
-    
+
+    # ==================================================================
+    # ORBITA W3 — per-profile assignment, health, bulk import
+    # ==================================================================
+
+    @staticmethod
+    def validate_proxy_config(proxy_config: Dict[str, str]) -> Tuple[bool, str]:
+        """Validate ONE parsed proxy config (pure, no logging).
+
+        Checks the shape parse_proxy_list returns: a server with a
+        valid host + port 1-65535, an explicit scheme that is one of
+        http/https/socks5/socks4 when present, and complete auth
+        (username AND password together — never one without the
+        other). A scheme-less entry ('detected_scheme': 'unknown')
+        is VALID here: its type is resolved by _detect_proxy_scheme
+        at Start, never guessed. Returns (True, '') or
+        (False, reason). The reason names the fault only — it never
+        contains credentials.
+        """
+        if not isinstance(proxy_config, dict):
+            return False, 'assigned proxy is not a proxy entry dict'
+        server = proxy_config.get('server', '')
+        if not server or not isinstance(server, str):
+            return False, 'assigned proxy has no server (host:port)'
+        if '://' in server:
+            scheme, address = server.split('://', 1)
+            if scheme.lower() not in ('http', 'https', 'socks5', 'socks4'):
+                return False, f"unsupported proxy scheme '{scheme}'"
+        else:
+            address = server
+        host, _, port = address.rpartition(':')
+        if not host or not port:
+            return False, 'assigned proxy is missing host or port'
+        try:
+            ProxyManager._validate_proxy_host(host)
+        except ValueError as e:
+            return False, f'invalid proxy host: {e}'
+        try:
+            port_num = int(port)
+        except (TypeError, ValueError):
+            return False, 'assigned proxy port is not a number'
+        if not 1 <= port_num <= 65535:
+            return False, 'assigned proxy port out of range (1-65535)'
+        has_user = 'username' in proxy_config
+        has_pass = 'password' in proxy_config
+        if has_user != has_pass:
+            return False, 'incomplete proxy auth (username without password, or the reverse)'
+        if has_user and (not proxy_config.get('username')
+                         or not proxy_config.get('password')):
+            return False, 'incomplete proxy auth (empty username/password)'
+        return True, ''
+
+    @staticmethod
+    def resolve_profile_proxy(profile) -> Tuple[Optional[Dict[str, str]], Optional[str]]:
+        """Resolve a profile's assigned proxy (pure, no logging).
+
+        profile is an Orbita profile dict (W2 shape): profile["proxy"]
+        is a ProxyManager entry dict exactly as parse_proxy_list
+        returns, or None. Returns (proxy_copy_or_None, error_or_None):
+        - profile None / not a dict / proxy None -> (None, None):
+          no assignment — the caller falls back to the pool.
+        - proxy not a dict, or failing validate_proxy_config ->
+          (None, reason): the assignment is rejected. The caller
+          must surface the reason (log ERROR / show it) — never
+          silently fall back to the pool, or a bad credential would
+          run as a different proxy without anyone noticing.
+        - valid -> (a COPY of the entry, None). The copy keeps the
+          profile's stored dict out of the queue's hands (the queue
+          mutates entries: scheme detection rewrites 'server').
+        """
+        if profile is None:
+            return None, None
+        if not isinstance(profile, dict):
+            return None, 'profile is not a profile dict'
+        assigned = profile.get('proxy')
+        if assigned is None:
+            return None, None
+        valid, reason = ProxyManager.validate_proxy_config(assigned)
+        if not valid:
+            return None, reason
+        return dict(assigned), None
+
+    @staticmethod
+    def classify_proxy_status(ok: bool, detail: str = '') -> str:
+        """Map ONE probe outcome to a PROXY_HEALTH_STATUSES value.
+
+        The probe is _probe_proxy (GET the existing neutral test
+        endpoint — no new endpoints are invented here). Mapping, in
+        the same order as AutomationWorker._proxy_failure_reason so
+        the two can never disagree about a failure kind:
+        - ok -> 'Connected'.
+        - auth rejected (407 / unauthorized / proxy auth) ->
+          'Authentication Failed'.
+        - config-level fault (unsupported scheme, malformed,
+          invalid) -> 'Invalid Proxy'.
+        - timeout -> 'Connection Timeout'.
+        - refused / reset / DNS / TLS / SOCKS / generic proxy
+          failure -> 'Unreachable'.
+        - anything else, including no detail at all and a probe the
+          Playwright driver died inside of (the proxy was never
+          tested) -> 'Unknown'. The raw detail is never stored or
+          logged — it may contain a proxy URL with credentials.
+        """
+        if ok:
+            return 'Connected'
+        text = (detail or '').lower().replace('_', ' ')
+        if not text:
+            return 'Unknown'
+        if 'connection closed while reading from the driver' in text:
+            return 'Unknown'
+        if ('407' in text or 'unauthorized' in text
+                or 'proxy auth' in text
+                or 'authentication required' in text):
+            return 'Authentication Failed'
+        if ('unsupported proxy scheme' in text or 'invalid proxy' in text
+                or 'malformed proxy' in text or 'non-numeric proxy port' in text
+                or 'proxy port out of range' in text or 'missing proxy host' in text):
+            return 'Invalid Proxy'
+        if 'etimedout' in text or 'timeout' in text or 'timed out' in text:
+            return 'Connection Timeout'
+        if ('econnrefused' in text or 'connection refused' in text
+                or 'econnreset' in text or 'connection reset' in text
+                or 'socket hang up' in text or 'econnaborted' in text
+                or 'enotfound' in text or 'getaddrinfo' in text
+                or 'name resolution' in text or 'name not resolved' in text
+                or 'dns' in text or 'ssl' in text or 'tls' in text
+                or 'certificate' in text or 'socks' in text
+                or 'proxy' in text or 'err proxy' in text):
+            return 'Unreachable'
+        return 'Unknown'
+
+    def record_proxy_health(self, proxy_config: Dict[str, str],
+                            status: str, reason: str = '') -> None:
+        """Store the last known health of one proxy.
+
+        status must be one of PROXY_HEALTH_STATUSES (anything else
+        is stored as 'Unknown' — the display only ever shows the
+        six agreed states). reason is a classified, credential-free
+        phrase (e.g. _proxy_failure_reason output), never raw probe
+        detail. checked_at is a monotonic epoch float.
+        """
+        try:
+            identity = self.proxy_identity(proxy_config)
+        except Exception:
+            return
+        if status not in self.PROXY_HEALTH_STATUSES:
+            status = 'Unknown'
+        self.proxy_health[identity] = {
+            'status': status,
+            'checked_at': time.time(),
+            'reason': reason or '',
+        }
+
+    def get_proxy_health(self, proxy_config: Dict[str, str]) -> Dict[str, Any]:
+        """Last known health of one proxy, or 'Unknown' if never checked."""
+        try:
+            identity = self.proxy_identity(proxy_config)
+        except Exception:
+            return {'status': 'Unknown', 'checked_at': 0, 'reason': ''}
+        return dict(self.proxy_health.get(
+            identity, {'status': 'Unknown', 'checked_at': 0, 'reason': ''}))
+
+    def import_proxy_text(self, existing_text: str, new_text: str,
+                          forced_format: str = 'auto') -> Tuple[str, Dict[str, Any]]:
+        """Bulk-import proxy lines into existing proxy text (pure).
+
+        Appends new_text's lines to existing_text (blank lines and
+        '#' comments in the import are skipped, exactly as the
+        file-import button has always done) and returns
+        (merged_text, stats) where stats is analyze_proxy_text on
+        the MERGED text under forced_format — so the counts the
+        caller shows are the counts Start will load. Duplicates are
+        KEPT (never deduped: rotating proxies need every pasted
+        line, PR #170/#189); malformed lines are KEPT in the text
+        and reported in stats['invalid'] (line number + reason,
+        never the raw line) so the user can fix them instead of
+        losing a half-typed credential. No logging, no file I/O.
+        """
+        existing_text = existing_text or ''
+        kept = []
+        for raw_line in (new_text or '').splitlines():
+            stripped = raw_line.strip()
+            if not stripped or stripped.startswith('#'):
+                continue
+            kept.append(stripped)
+        if not kept:
+            merged = existing_text
+        elif existing_text.strip():
+            merged = existing_text.rstrip('\n') + '\n' + '\n'.join(kept)
+        else:
+            merged = '\n'.join(kept)
+        stats = self.analyze_proxy_text(merged, forced_format=forced_format)
+        return merged, stats
+
     @staticmethod
     def _mask_ipv6_host(host: str) -> str:
         """Mask an IPv6 literal: first + last hextet only.
@@ -7305,6 +7604,34 @@ class AutomationWorker(QObject):
         # twice in a row on the SAME proxy means the proxy itself is
         # triggering it — rotate instead of retrying forever.
         self._driver_dead_streak_by_slot: Dict[int, int] = {}
+        # Orbita W3 — per-slot Orbita profile (W2 shape) for the
+        # per-profile proxy assignment. Slot numbers are 1-based and
+        # stable across respawns (same keying as the other per-slot
+        # dicts). Empty until W2/W5 register profiles: with no entry
+        # a slot runs on the shared pool exactly as before. Set by
+        # the GUI/task layer before Start; read by
+        # run_browser_instance via run_normal_mode.
+        self._slot_profiles: Dict[int, Optional[Dict[str, Any]]] = {}
+
+    def set_slot_profile(self, slot_num: int, profile: Optional[Dict[str, Any]]) -> None:
+        """Register the Orbita profile a slot runs as (W3/W2).
+
+        profile is a W2 profile dict (or None to clear the slot back
+        to the shared pool). Only the profile's 'proxy' is read by
+        the proxy path; the dict is stored as given.
+        """
+        try:
+            slot = int(slot_num)
+        except (TypeError, ValueError):
+            return
+        if profile is None:
+            self._slot_profiles.pop(slot, None)
+        else:
+            self._slot_profiles[slot] = profile
+
+    def clear_slot_profiles(self) -> None:
+        """Drop every slot->profile registration (fresh run)."""
+        self._slot_profiles.clear()
     
     def emit_log(self, message: str, level: str = 'INFO'):
         """Emit log to GUI."""
@@ -7699,6 +8026,15 @@ class AutomationWorker(QObject):
             )
             for proxy_config in entries:
                 proxy_manager.mark_proxy_failed(proxy_config)
+                # Orbita W3: a proxy whose type could not be detected
+                # was still TESTED (four schemes, two targets) — its
+                # health is recorded, not left 'Unknown'. The combined
+                # failure reasons are classified phrases only.
+                proxy_manager.record_proxy_health(
+                    proxy_config,
+                    ProxyManager.classify_proxy_status(
+                        False, '; '.join(failures.values())),
+                    reasons)
                 detected_dead.append(proxy_config)
         proxies = [p for p in proxies if p.get('detected_scheme') != 'unknown']
         if not proxies:
@@ -7799,13 +8135,20 @@ class AutomationWorker(QObject):
         dead_groups: Dict[Tuple[str, str], int] = {}
         for proxy_config, ok, detail in results:
             masked = proxy_manager.mask_proxy_for_logging(proxy_config)
+            # Orbita W3: every probed proxy gets its health recorded
+            # (status + classified reason only — never raw detail),
+            # so the GUI health display and the re-check show the
+            # pre-flight outcome instead of 'Unknown'.
+            reason = '' if ok else self._proxy_failure_reason(detail)
+            proxy_manager.record_proxy_health(
+                proxy_config,
+                ProxyManager.classify_proxy_status(ok, detail), reason)
             if ok:
                 working.append(proxy_config)
                 scheme = proxy_config['server'].split('://', 1)[0].upper()
                 ok_groups[(masked, scheme)] = ok_groups.get((masked, scheme), 0) + 1
             else:
                 dead.append(proxy_config)
-                reason = self._proxy_failure_reason(detail)
                 dead_groups[(masked, reason)] = dead_groups.get((masked, reason), 0) + 1
                 if not self.browser_manager._is_driver_dead_error(detail):
                     # A driver-dead entry was never tested — the proxy
@@ -7841,6 +8184,307 @@ class AutomationWorker(QObject):
         if dead or detected_dead:
             self.emit_log(f'⚠ Starting with {len(working)} working prox(y/ies); {len(dead) + len(detected_dead)} dead prox(y/ies) removed from the queue.', 'WARNING')
         return True
+
+    async def _resolve_assigned_proxy_schemes(self) -> None:
+        """Orbita W3 (W6 M1): resolve scheme-less ASSIGNED proxies after pool pre-flight.
+
+        A profile's assigned proxy is NOT in the pool, so
+        _validate_proxies never probes it — a scheme-less assignment
+        (``host:port`` with ``detected_scheme == 'unknown'``) would
+        reach Playwright unresolved and fail at launch instead of
+        auto-detecting like a pool proxy. This step runs right after
+        _validate_proxies() succeeds (both run paths) and resolves
+        every registered slot profile's scheme-less assignment with
+        the same _detect_proxy_scheme the pool uses — once per unique
+        endpoint, same grouping as pre-flight (slots sharing one
+        endpoint share one detection; the representative entry
+        carries that endpoint's auth, same limitation as pre-flight).
+
+        On success the REGISTERED copies are rewritten in place
+        (``server`` gains the detected scheme, ``detected_scheme``
+        is dropped) and their health is recorded 'Connected' — keyed
+        by the POST-detection identity (proxy_identity keys a
+        scheme-less entry as 'unknown', so a record written before
+        detection would split from the one the GUI looks up after
+        it). The registered profiles are deep copies of the store
+        records (ProfileStore returns deep copies), so this never
+        touches the stored profile.
+
+        On failure the assignment is recorded failed
+        (last_profile_proxy_error + the scheme-less identity in
+        _failed_profile_proxy_identities) so get_proxy_config
+        returns None for it and the slot stops with a clear log —
+        never silently replaced by a pool proxy. This step never
+        aborts the run itself: a failed assignment stops only its
+        own slot; pool slots continue.
+
+        No-op when proxies are off, when no slot profiles are
+        registered (the normal case until W5 wires run-profile
+        selection), or when Playwright is not initialised.
+        """
+        proxy_manager = self.browser_manager.proxy_manager
+        if not proxy_manager.proxy_enabled:
+            return
+        if not self._slot_profiles:
+            return
+        if not self.browser_manager.playwright:
+            return
+        # Registered entries that still need a type, grouped by
+        # scheme-less server (same grouping as _validate_proxies).
+        unknown_by_server: Dict[str, List[Dict[str, str]]] = {}
+        for profile in self._slot_profiles.values():
+            if not isinstance(profile, dict):
+                continue
+            assigned = profile.get('proxy')
+            if not isinstance(assigned, dict):
+                continue
+            if assigned.get('detected_scheme') != 'unknown':
+                continue
+            unknown_by_server.setdefault(
+                assigned.get('server', ''), []).append(assigned)
+        if not unknown_by_server:
+            return
+        # M7: bound the probe gathers — same semaphore as pre-flight.
+        probe_sem = asyncio.Semaphore(15)
+
+        async def _bounded(coro):
+            async with probe_sem:
+                return await coro
+
+        detected_scheme_by_server: Dict[str, Optional[str]] = {}
+        detect_failures_by_server: Dict[str, Dict[str, str]] = {}
+
+        async def _detect_one(server: str, representative: Dict[str, str]):
+            scheme, failures = await self._detect_proxy_scheme(representative)
+            detected_scheme_by_server[server] = scheme
+            detect_failures_by_server[server] = failures
+            return scheme
+
+        timed_out = False
+        try:
+            await asyncio.wait_for(
+                asyncio.gather(*[_bounded(_detect_one(server, entries[0]))
+                                 for server, entries in unknown_by_server.items()]),
+                timeout=300,
+            )
+        except asyncio.TimeoutError:
+            timed_out = True
+            self.emit_log('✗ Assigned-proxy pre-flight timed out during proxy-type detection (300 s) — unresolved assignments will stop their slots.', 'ERROR')
+        # Apply the per-endpoint result to every registered entry
+        # sharing it (a server whose detection never completed has
+        # no entry in detected_scheme_by_server and fails below).
+        for server, entries in unknown_by_server.items():
+            scheme = detected_scheme_by_server.get(server)
+            if scheme is not None:
+                for assigned in entries:
+                    # _detect_proxy_scheme already rewrote the
+                    # representative in place; apply the same rewrite
+                    # to the rest of the group.
+                    assigned['server'] = f"{scheme}://{server}"
+                    assigned.pop('detected_scheme', None)
+                    # Health keyed by the POST-detection identity.
+                    proxy_manager.record_proxy_health(
+                        assigned,
+                        ProxyManager.classify_proxy_status(True, ''), '')
+                masked = proxy_manager.mask_proxy_for_logging(entries[0])
+                entry_note = f' (×{len(entries)} entries)' if len(entries) > 1 else ''
+                self.emit_log(
+                    f'✓ Assigned proxy type detected: {masked} ({scheme.upper()}){entry_note}')
+                continue
+            failures = detect_failures_by_server.get(server, {})
+            reasons = '; '.join(
+                f'{s}: {r}' for s, r in failures.items())
+            if not reasons:
+                reasons = ('proxy-type detection timed out (300 s)'
+                           if timed_out else 'no probe detail returned')
+            masked = proxy_manager.mask_proxy_for_logging(entries[0])
+            entry_note = f' (×{len(entries)} entries)' if len(entries) > 1 else ''
+            error = (f'assigned proxy {masked}{entry_note} — could not detect proxy type '
+                     f'(none of HTTP, HTTPS, SOCKS5 or SOCKS4 answered: {reasons})')
+            self.emit_log(f'✗ {error}', 'ERROR')
+            for assigned in entries:
+                proxy_manager.last_profile_proxy_error = error
+                proxy_manager._failed_profile_proxy_identities.add(
+                    proxy_manager.proxy_identity(assigned))
+                # Health IS recorded for the failed assignment
+                # (mirrors the pool's detected-dead branch): keyed
+                # by the unresolved identity — there is no
+                # post-detection identity to key it by, and
+                # get_profile_proxy_status looks it up with the
+                # same unresolved copy.
+                proxy_manager.record_proxy_health(
+                    assigned,
+                    ProxyManager.classify_proxy_status(False, reasons),
+                    reasons)
+
+    # ==================================================================
+    # ORBITA W3 — proxy health re-check (periodic / on-demand)
+    # ==================================================================
+
+    async def recheck_proxies(self, proxy_configs: List[Dict[str, str]]) -> List[Tuple[str, str]]:
+        """Re-check a list of proxies WITHOUT changing the pool.
+
+        Unlike _validate_proxies this is NON-destructive: dead
+        proxies are reported, never dropped from proxy_list and
+        never marked failed — a re-check must not end a run's pool
+        because one probe was slow. Each entry is probed with the
+        same _probe_proxy (GET the existing neutral test endpoint)
+        after scheme detection for scheme-less entries (once per
+        endpoint, like pre-flight); the explicit-scheme mislabel
+        fallback is NOT applied here — a re-check reports health,
+        it does not rewrite configs. Results are recorded in
+        ProxyManager.proxy_health and logged once per entry as
+        masked-proxy + status (never raw detail). Entries sharing
+        one endpoint are probed sequentially (same rotating-provider
+        reason as pre-flight); different endpoints run up to 3 at a
+        time. Returns [(masked_proxy, status), ...] in input order.
+        Callers: the GUI "Check proxy health" button (pool) and
+        recheck_assigned_proxies (per-profile), plus W5's task loop
+        for the periodic re-check.
+        """
+        proxy_manager = self.browser_manager.proxy_manager
+        if not self.browser_manager.playwright:
+            self.emit_log('✗ Cannot re-check proxies: Playwright is not initialised.', 'ERROR')
+            return []
+        configs = [p for p in (proxy_configs or []) if isinstance(p, dict)]
+        if not configs:
+            return []
+
+        # Scheme detection once per unique scheme-less server.
+        unknown_by_server: Dict[str, List[Dict[str, str]]] = {}
+        for proxy_config in configs:
+            if proxy_config.get('detected_scheme') == 'unknown':
+                unknown_by_server.setdefault(
+                    proxy_config.get('server', ''), []).append(proxy_config)
+        if unknown_by_server:
+            async def _detect_one(entries):
+                scheme, _failures = await self._detect_proxy_scheme(entries[0])
+                if scheme is not None:
+                    for proxy_config in entries:
+                        proxy_config['server'] = (
+                            f"{scheme}://{proxy_config.get('server', '')}")
+                        proxy_config.pop('detected_scheme', None)
+            try:
+                await asyncio.wait_for(
+                    asyncio.gather(*[_detect_one(entries)
+                                     for entries in unknown_by_server.values()]),
+                    timeout=300,
+                )
+            except asyncio.TimeoutError:
+                self.emit_log('✗ Proxy health re-check timed out during proxy-type detection (300 s).', 'ERROR')
+                return []
+
+        check_by_endpoint: Dict[str, List[Dict[str, str]]] = {}
+        for proxy_config in configs:
+            server = proxy_config.get('server', '')
+            endpoint = server.split('://', 1)[-1] if '://' in server else server
+            check_by_endpoint.setdefault(endpoint, []).append(proxy_config)
+
+        async def _probe_one(proxy_config):
+            ok, detail = await self._probe_proxy(proxy_config)
+            reason = '' if ok else self._proxy_failure_reason(detail)
+            status = ProxyManager.classify_proxy_status(ok, detail)
+            proxy_manager.record_proxy_health(proxy_config, status, reason)
+            masked = proxy_manager.mask_proxy_for_logging(proxy_config)
+            return proxy_manager.proxy_identity(proxy_config), masked, status, reason
+
+        async def _probe_group(entries):
+            group = []
+            for proxy_config in entries:
+                group.append(await _probe_one(proxy_config))
+            return group
+
+        check_sem = asyncio.Semaphore(3)
+
+        async def _bounded_group(entries):
+            async with check_sem:
+                return await _probe_group(entries)
+
+        try:
+            grouped = await asyncio.wait_for(
+                asyncio.gather(*[_bounded_group(entries)
+                                 for entries in check_by_endpoint.values()]),
+                timeout=300,
+            )
+        except asyncio.TimeoutError:
+            self.emit_log('✗ Proxy health re-check timed out while testing proxies (300 s).', 'ERROR')
+            return []
+        results = [item for group in grouped for item in group]
+        for _identity, masked, status, reason in results:
+            if status == 'Connected':
+                self.emit_log(f'✓ Proxy health: {masked} — Connected')
+            else:
+                self.emit_log(
+                    f'✗ Proxy health: {masked} — {status}'
+                    + (f' ({reason})' if reason else ''), 'ERROR')
+        # Preserve input order (grouping above reorders by endpoint).
+        # Keyed by identity, not by masked label: two entries can
+        # share a masked label (same endpoint, different session
+        # credentials) but never an identity.
+        by_identity = {identity: (masked, status)
+                       for identity, masked, status, _r in results}
+        ordered = []
+        for proxy_config in configs:
+            identity = proxy_manager.proxy_identity(proxy_config)
+            masked, status = by_identity.get(
+                identity,
+                (proxy_manager.mask_proxy_for_logging(proxy_config),
+                 'Unknown'))
+            ordered.append((masked, status))
+        return ordered
+
+    async def recheck_pool_proxies(self) -> List[Tuple[str, str]]:
+        """Re-check every proxy currently in the pool (non-destructive)."""
+        proxy_manager = self.browser_manager.proxy_manager
+        return await self.recheck_proxies(list(proxy_manager.proxy_list))
+
+    async def recheck_assigned_proxies(self, profiles) -> List[Tuple[str, str]]:
+        """Re-check the assigned proxy of each given profile.
+
+        profiles is a list of W2 profile dicts. A profile with no
+        assignment is skipped; an INVALID assignment is reported as
+        ('<profile name>', 'Invalid Proxy') and logged as an ERROR
+        with the reason — never silently skipped, never probed (an
+        invalid config has nothing to probe). Returns
+        [(profile_name_or_masked_proxy, status), ...].
+        """
+        proxy_manager = self.browser_manager.proxy_manager
+        profiles = profiles or []
+        assigned: List[Dict[str, str]] = []
+        outcome: List[Tuple[str, str]] = []
+        for profile in profiles:
+            if not isinstance(profile, dict):
+                continue
+            name = str(profile.get('name') or 'unnamed profile')
+            assigned_proxy, error = ProxyManager.resolve_profile_proxy(profile)
+            if error is not None:
+                proxy_manager.last_profile_proxy_error = error
+                self.emit_log(
+                    f'✗ Proxy health: profile {name} — Invalid Proxy '
+                    f'({error})', 'ERROR')
+                outcome.append((name, 'Invalid Proxy'))
+            elif assigned_proxy is not None:
+                assigned.append(assigned_proxy)
+        if assigned:
+            probed = await self.recheck_proxies(assigned)
+            outcome.extend(probed)
+        return outcome
+
+    def get_profile_proxy_status(self, profile) -> str:
+        """Current health status of a profile's assigned proxy.
+
+        'Invalid Proxy' when the assignment itself is invalid
+        (never silently treated as healthy), 'Unknown' when the
+        assignment is valid but was never probed, else the last
+        recorded status. Pure — no probing, no logging.
+        """
+        assigned, error = ProxyManager.resolve_profile_proxy(profile)
+        if error is not None:
+            return 'Invalid Proxy'
+        if assigned is None:
+            return 'Unknown'
+        return self.browser_manager.proxy_manager.get_proxy_health(
+            assigned).get('status', 'Unknown')
 
     # D1 (spec §6/§7): the replacement cap below now applies in ALL
     # modes, not only with proxies disabled (the old R18 rule respawned
@@ -12230,7 +12874,7 @@ class AutomationWorker(QObject):
                 raise
             return False
     
-    async def run_browser_instance(self, browser_index: int, browser_engine: str, shared_state: dict):
+    async def run_browser_instance(self, browser_index: int, browser_engine: str, shared_state: dict, profile: Optional[Dict[str, Any]] = None):
         """Run a single browser instance with full traffic workflow.
 
         Launches one browser window, executes the configured traffic workflow,
@@ -12247,6 +12891,12 @@ class AutomationWorker(QObject):
                 - 'active_count'     : list([int]) – mutable active-browser counter
                 - 'completed_count'  : list([int]) – mutable completed-profile counter
                 - 'num_concurrent'   : total number of concurrent browser slots
+            profile: Orbita profile dict (W2 shape) this slot runs as,
+                or None for the shared pool. When set, the slot's proxy
+                comes from profile["proxy"] (W3 assignment) via
+                get_proxy_config(profile=...) — never from the pool —
+                and an invalid assignment stops the slot with an ERROR
+                log instead of silently running on a pool proxy.
         """
         proxy_manager     = shared_state['proxy_manager']
         consent_manager   = shared_state.get('consent_manager')
@@ -12371,7 +13021,10 @@ class AutomationWorker(QObject):
                         proxy_retries = 0
                         self._reset_same_proxy_failure(browser_index)
                         self._driver_dead_streak_by_slot[browser_index] = 0
-                        remaining = proxy_manager.get_remaining_proxies()
+                        # Orbita W3: the slot's profile (if any) is
+                        # passed through — an assigned proxy is
+                        # resolved here, never from the pool.
+                        remaining = proxy_manager.get_remaining_proxies(profile=profile)
                         if remaining <= 0:
                             self._slot_exit_reason[browser_index] = 'proxies'
                             self.emit_log(
@@ -12379,21 +13032,38 @@ class AutomationWorker(QObject):
                                 'INFO'
                             )
                             break
-                        current_proxy = proxy_manager.get_proxy_config()
+                        current_proxy = proxy_manager.get_proxy_config(profile=profile)
                         if current_proxy is None:
                             self._slot_exit_reason[browser_index] = 'proxies'
-                            self.emit_log(
-                                f'[Browser {browser_index}] ⛔ No more proxies, stopping slot',
-                                'INFO'
-                            )
+                            # Orbita W3: an invalid assignment must be
+                            # named, not hidden behind "no more
+                            # proxies" — the slot stops either way.
+                            _assign_error = proxy_manager.last_profile_proxy_error
+                            if profile is not None and _assign_error:
+                                _pname = profile.get('name') or f'slot {browser_index}'
+                                self.emit_log(
+                                    f'[Browser {browser_index}] ✗ Profile '
+                                    f'{_pname} has an invalid assigned proxy '
+                                    f'({_assign_error}) — stopping slot; fix '
+                                    f'the assignment, do not run it on a pool proxy.',
+                                    'ERROR',
+                                )
+                            else:
+                                self.emit_log(
+                                    f'[Browser {browser_index}] ⛔ No more proxies, stopping slot',
+                                    'INFO'
+                                )
                             break
                         masked = proxy_manager.mask_proxy_for_logging(current_proxy)
-                        remaining_after = proxy_manager.get_remaining_proxies()
+                        remaining_after = proxy_manager.get_remaining_proxies(profile=profile)
                         pass_no, pass_total = proxy_manager.current_loop_pass()
                         pass_note = f' | 🔁 Pass {pass_no} of {pass_total}' if proxy_manager.proxy_mode == 'rotating' else ''
+                        _profile_note = ''
+                        if profile is not None and profile.get('proxy') is not None:
+                            _profile_note = f" | 👤 Profile: {profile.get('name') or browser_index} (assigned proxy)"
                         self.emit_log(
                             f'[Browser {browser_index}] 🟢 Launching browser | '
-                            f'🔷 Proxy: {masked} | 📊 Remaining proxies: {remaining_after}{pass_note}'
+                            f'🔷 Proxy: {masked} | 📊 Remaining proxies: {remaining_after}{pass_note}{_profile_note}'
                         )
                 else:
                     self.emit_log(f'[Browser {browser_index}] 🟢 Launching browser (no proxy)')
@@ -12835,6 +13505,11 @@ class AutomationWorker(QObject):
             # the visit loop (it would only show ERR_PROXY_CONNECTION_FAILED).
             if not await self._validate_proxies():
                 return
+            # Orbita W3 (W6 M1): resolve scheme-less ASSIGNED proxies
+            # for the registered slot profiles — they are not in the
+            # pool, so _validate_proxies never probed them. Runs in
+            # both paths (RPA + normal); no-op with no registrations.
+            await self._resolve_assigned_proxy_schemes()
             # §9: only when proxies are actually enabled — with
             # proxies off _validate_proxies returns True without
             # testing anything, so the line would be a lie there.
@@ -13402,6 +14077,11 @@ class AutomationWorker(QObject):
             # the visit loop (it would only show ERR_PROXY_CONNECTION_FAILED).
             if not await self._validate_proxies():
                 return
+            # Orbita W3 (W6 M1): resolve scheme-less ASSIGNED proxies
+            # for the registered slot profiles — they are not in the
+            # pool, so _validate_proxies never probed them. Runs in
+            # both paths (RPA + normal); no-op with no registrations.
+            await self._resolve_assigned_proxy_schemes()
             # §9: only when proxies are actually enabled — with
             # proxies off _validate_proxies returns True without
             # testing anything, so the line would be a lie there.
@@ -13455,6 +14135,10 @@ class AutomationWorker(QObject):
                         slot_num,
                         selected_browser_engines[(slot_num - 1) % len(selected_browser_engines)],
                         shared_state,
+                        # Orbita W3: the slot's registered profile (if
+                        # any) — its assigned proxy is used instead of
+                        # the pool. No registration = pool, as before.
+                        profile=self._slot_profiles.get(slot_num),
                     ),
                     num_concurrent,
                 )
@@ -14400,6 +15084,173 @@ class ProfileEditDialog(QDialog):
     def get_values(self):
         """Store kwargs from an accepted dialog, else None."""
         return self._values
+# ============================================================================
+# ORBITA W3 — per-profile proxy picker + proxy health check thread
+# ============================================================================
+
+class ProfileProxyPickerWidget(QWidget):
+    """Picker for ONE profile's assigned proxy (Orbita W3).
+
+    A QComboBox listing "Use the shared pool (no assignment)" plus one
+    entry per parsed pool proxy, shown masked (host:port [AUTH] — never
+    a password). Selecting an entry assigns THAT proxy dict to the
+    profile (profile["proxy"], the agreed W2 shape); selecting the pool
+    entry clears the assignment (profile["proxy"] = None).
+
+    W2's profile editor embeds this widget per profile: call
+    set_pool_proxies(parsed_pool) when the pool text changes and
+    set_profile(profile) when the edited profile changes; listen to
+    assignment_changed (emits the new proxy dict, or None) and write
+    it back to profile["proxy"]. The widget never writes the profile
+    itself — the editor owns the record. Pure mapping logic lives in
+    ProxyManager (resolve_profile_proxy / proxy_identity), so the
+    selection always agrees with what the worker will run.
+    """
+
+    assignment_changed = Signal(object)
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self._pool_proxies: List[Dict[str, str]] = []
+        self._profile: Optional[Dict[str, Any]] = None
+        self._masker = ProxyManager()
+        layout = QVBoxLayout(self)
+        layout.setSpacing(6)
+        layout.setContentsMargins(0, 0, 0, 0)
+        picker_row = QHBoxLayout()
+        picker_row.addWidget(QLabel('Assigned proxy:'))
+        self.combo = QComboBox()
+        self.combo.addItem('Use the shared pool (no assignment)', None)
+        self.combo.currentIndexChanged.connect(self._on_selection_changed)
+        self.combo.setToolTip(
+            'Assign one proxy to this profile. The profile always runs '
+            'on its assigned proxy — rotation only moves within the '
+            'shared pool, never away from an assignment.')
+        picker_row.addWidget(self.combo, 1)
+        layout.addLayout(picker_row)
+        self.status_label = QLabel('')
+        self.status_label.setObjectName('hintLabel')
+        self.status_label.setWordWrap(True)
+        layout.addWidget(self.status_label)
+
+    def set_pool_proxies(self, proxies: List[Dict[str, str]]) -> None:
+        """Rebuild the picker entries from the parsed pool."""
+        self._pool_proxies = [dict(p) for p in (proxies or [])]
+        current = self.selected_proxy()
+        self.combo.blockSignals(True)
+        self.combo.clear()
+        self.combo.addItem('Use the shared pool (no assignment)', None)
+        for proxy_config in self._pool_proxies:
+            label = self._masker.mask_proxy_for_logging(proxy_config)
+            self.combo.addItem(label, dict(proxy_config))
+        self.combo.blockSignals(False)
+        # Restore the selection (same identity, if it still exists).
+        if current is not None:
+            self.select_proxy(current)
+        else:
+            self.combo.setCurrentIndex(0)
+        self._refresh_status()
+
+    def set_profile(self, profile: Optional[Dict[str, Any]]) -> None:
+        """Show the profile's current assignment (None = pool)."""
+        self._profile = profile
+        assigned, _error = ProxyManager.resolve_profile_proxy(profile)
+        self.select_proxy(assigned)
+        self._refresh_status()
+
+    def select_proxy(self, proxy_config: Optional[Dict[str, str]]) -> None:
+        """Select the picker entry matching a proxy dict (or the pool)."""
+        if proxy_config is None:
+            self.combo.setCurrentIndex(0)
+            return
+        identity = ProxyManager.proxy_identity(proxy_config)
+        for index in range(1, self.combo.count()):
+            data = self.combo.itemData(index)
+            if isinstance(data, dict):
+                try:
+                    if ProxyManager.proxy_identity(data) == identity:
+                        self.combo.setCurrentIndex(index)
+                        return
+                except Exception:
+                    continue
+        self.combo.setCurrentIndex(0)
+
+    def selected_proxy(self) -> Optional[Dict[str, str]]:
+        """The currently picked proxy dict, or None (shared pool)."""
+        data = self.combo.currentData()
+        return dict(data) if isinstance(data, dict) else None
+
+    def _on_selection_changed(self, _index: int = 0) -> None:
+        self._refresh_status()
+        self.assignment_changed.emit(self.selected_proxy())
+
+    def _refresh_status(self) -> None:
+        selected = self.selected_proxy()
+        if selected is None:
+            self.status_label.setText(
+                'No assignment: this profile uses the shared pool.')
+            return
+        health = self._masker.get_proxy_health(selected)
+        masked = self._masker.mask_proxy_for_logging(selected)
+        status = health.get('status', 'Unknown')
+        self.status_label.setText(
+            f'Assigned: {masked} — health: {status}')
+
+
+class ProxyHealthCheckThread(QThread):
+    """One-shot proxy health re-check off the GUI thread (Orbita W3).
+
+    Builds a throwaway AutomationWorker, initialises Playwright,
+    re-checks the given proxy text (non-destructive — nothing is
+    dropped from the pool), shuts Playwright down, and emits
+    health_ready with [(masked_proxy, status), ...]. On any setup
+    failure it emits check_failed with a plain message instead.
+    The GUI disables the button while this runs and re-enables it
+    on either signal. Passwords never appear in any emitted value:
+    labels are masked by ProxyManager.mask_proxy_for_logging.
+    """
+
+    health_ready = Signal(object)
+    check_failed = Signal(str)
+
+    def __init__(self, proxy_text: str, forced_format: str,
+                 log_manager, parent=None):
+        super().__init__(parent)
+        self._proxy_text = proxy_text
+        self._forced_format = forced_format
+        self._log_manager = log_manager
+
+    def run(self):
+        try:
+            asyncio.run(self._run_check())
+        except Exception as exc:  # noqa: BLE001 — surfaced via signal
+            self.check_failed.emit(f'Proxy health check failed: {exc}')
+
+    async def _run_check(self):
+        worker = AutomationWorker(
+            {'proxy_enabled': True, 'proxy_list': self._proxy_text},
+            self._log_manager)
+        proxy_manager = worker.browser_manager.proxy_manager
+        proxy_manager.proxy_enabled = True
+        proxy_manager.proxy_list = proxy_manager.parse_proxy_list(
+            self._proxy_text, forced_format=self._forced_format)
+        if not proxy_manager.proxy_list:
+            self.check_failed.emit(
+                'No valid proxies to check — fix the invalid lines first.')
+            return
+        proxy_manager.initialize_queue()
+        try:
+            if not await worker.browser_manager.initialize():
+                self.check_failed.emit(
+                    'Could not initialise Playwright for the health check.')
+                return
+            results = await worker.recheck_pool_proxies()
+            self.health_ready.emit(results)
+        finally:
+            try:
+                await worker.browser_manager.close()
+            except Exception:
+                pass
 
 
 class AppGUI(QMainWindow):
@@ -16471,6 +17322,29 @@ class AppGUI(QMainWindow):
         self.proxy_invalid_label.hide()
         proxy_list_layout.addWidget(self.proxy_invalid_label)
 
+        # Orbita W3 — proxy health: the last known status of each
+        # loaded proxy (Connected / Authentication Failed / Invalid
+        # Proxy / Connection Timeout / Unreachable / Unknown).
+        # Recorded by the pre-flight check at Start and by the
+        # "Check proxy health" button below; 'not checked yet' until
+        # either runs. Only masked labels are shown — never a
+        # password. refresh_proxy_health_display() rebuilds this
+        # label from ProxyManager.proxy_health (called after a
+        # health check finishes).
+        self.proxy_health_label = QLabel('🩺 Proxy health: not checked yet — checked automatically at Start (pre-flight).')
+        self.proxy_health_label.setObjectName('hintLabel')
+        self.proxy_health_label.setWordWrap(True)
+        proxy_list_layout.addWidget(self.proxy_health_label)
+        self.proxy_health_btn = QPushButton('🔍 Check proxy health')
+        self.proxy_health_btn.setToolTip(
+            'Re-check every loaded proxy now (non-destructive: dead '
+            'proxies are reported, not removed from the list). '
+            'Runs in the background; the result appears above.')
+        self.proxy_health_btn.clicked.connect(self._on_check_proxy_health)
+        self.proxy_health_btn.setEnabled(False)
+        self._proxy_health_thread = None
+        proxy_list_layout.addWidget(self.proxy_health_btn)
+
         # Remove duplicates: OFF by default and never automatic.
         # Duplicates are KEPT by design (rotating proxies need every
         # pasted line — the same endpoint with different session
@@ -16522,6 +17396,7 @@ class AppGUI(QMainWindow):
         enabled = state in (Qt.Checked, Qt.Checked.value)
         self.proxy_list_input.setEnabled(enabled)
         self.proxy_import_btn.setEnabled(enabled)
+        self.proxy_health_btn.setEnabled(enabled)
         self.proxy_mode_combo.setEnabled(enabled)
         self.proxy_format_combo.setEnabled(enabled)
         self.proxy_loop_count_spin.setEnabled(enabled)
@@ -16711,27 +17586,153 @@ class AppGUI(QMainWindow):
                 if os.path.getsize(file_path) > 5 * 1024 * 1024:
                     raise ValueError('Proxy file is larger than 5 MB.')
                 with open(file_path, 'r', encoding='utf-8-sig') as f:
-                    proxies = f.read()
-                    # Keep every line (skip blanks/comments only) — no
-                    # dedup: each line is a separate pool entry, even
-                    # an exact repeat (rotating proxies need them all).
-                    _kept = []
-                    for _line in proxies.splitlines():
-                        _stripped = _line.strip()
-                        if not _stripped or _stripped.startswith('#'):
-                            continue
-                        _kept.append(_stripped)
-                    proxies = '\n'.join(_kept)
-                    current_text = self.proxy_list_input.toPlainText()
-                    if current_text.strip():
-                        self.proxy_list_input.setPlainText(current_text + '\n' + proxies)
-                    else:
-                        self.proxy_list_input.setPlainText(proxies)
+                    file_text = f.read()
+                # Orbita W3: the merge lives in
+                # ProxyManager.import_proxy_text (blank lines and '#'
+                # comments skipped, duplicates KEPT — each line is a
+                # separate pool entry, even an exact repeat) and its
+                # stats are the counts Start will load, so the button
+                # and the helper can never disagree.
+                merged, stats = self._proxy_count_manager.import_proxy_text(
+                    self.proxy_list_input.toPlainText(), file_text,
+                    forced_format=self._current_proxy_format())
+                self.proxy_list_input.setPlainText(merged)
                 self.update_proxy_count()
-                self.log_manager.log(f'Imported proxies from {file_path}')
+                self.log_manager.log(
+                    f'Imported proxies from {file_path} '
+                    f"({stats['valid']} valid, {len(stats['invalid'])} invalid)")
             except Exception as e:
                 QMessageBox.warning(self, 'Error', f'Failed to import proxies: {str(e)}\n\nCheck the file format (one proxy per line) and try again.')
     
+    # ── Orbita W3: proxy health display + on-demand re-check ──
+    def refresh_proxy_health_display(self, proxy_manager=None) -> None:
+        """Rebuild the proxy-health label from recorded health.
+
+        proxy_manager defaults to the live run's manager when a run
+        is active, else the counter manager (which only knows
+        'Unknown' until a check runs). Shows at most 5 masked
+        proxy -> status lines, then a roll-up; a counts summary
+        when there are many. Never shows a password.
+        """
+        try:
+            manager = proxy_manager
+            if manager is None:
+                worker = getattr(self, 'automation_worker', None)
+                if worker is not None and getattr(worker, 'running', False):
+                    manager = worker.browser_manager.proxy_manager
+                else:
+                    manager = self._proxy_count_manager
+            health = getattr(manager, 'proxy_health', {}) or {}
+            if not health:
+                self.proxy_health_label.setText(
+                    '🩺 Proxy health: not checked yet — checked automatically at Start (pre-flight).')
+                return
+            counts: Dict[str, int] = {}
+            lines = []
+            for _identity, entry in health.items():
+                status = entry.get('status', 'Unknown')
+                counts[status] = counts.get(status, 0) + 1
+            # Masked labels need the config, which the health store
+            # does not keep — show the counts summary, plus per-entry
+            # lines only when the pool itself is available to label.
+            pool = getattr(manager, 'proxy_list', []) or []
+            for proxy_config in pool[:5]:
+                entry = manager.get_proxy_health(proxy_config)
+                masked = manager.mask_proxy_for_logging(proxy_config)
+                lines.append(f"{masked}: {entry.get('status', 'Unknown')}")
+            summary = ' · '.join(f'{status}: {n}' for status, n in sorted(counts.items()))
+            text = f'🩺 Proxy health — {summary}'
+            if lines:
+                text += '\n' + '\n'.join(lines)
+                if len(pool) > 5:
+                    text += f'\n…and {len(pool) - 5} more'
+            self.proxy_health_label.setText(text)
+        except Exception:
+            pass
+
+    def _on_check_proxy_health(self) -> None:
+        """'Check proxy health' clicked: re-check the pool in a thread.
+
+        Refused while a run is active (the run's pre-flight already
+        checks, and a second Playwright driver must not be started
+        under it) or while a check is already running. Otherwise
+        starts ProxyHealthCheckThread on the current proxy text.
+        """
+        if getattr(self, 'automation_worker', None) is not None and getattr(
+                self.automation_worker, 'running', False):
+            QMessageBox.information(
+                self, 'Proxy health',
+                'A run is active — proxy health is checked by the '
+                'pre-flight at Start and shown in the log. Use this '
+                'button when no run is active.')
+            return
+        if self._proxy_health_thread is not None and self._proxy_health_thread.isRunning():
+            return
+        proxy_text = self.proxy_list_input.toPlainText()
+        if not proxy_text.strip():
+            QMessageBox.information(
+                self, 'Proxy health',
+                'No proxies to check — add proxies to the Proxy List first.')
+            return
+        self.proxy_health_btn.setEnabled(False)
+        self.proxy_health_label.setText('🩺 Proxy health: checking…')
+        self._proxy_health_thread = ProxyHealthCheckThread(
+            proxy_text, self._current_proxy_format(), self.log_manager, self)
+        self._proxy_health_thread.health_ready.connect(self._on_proxy_health_ready)
+        self._proxy_health_thread.check_failed.connect(self._on_proxy_health_failed)
+        self._proxy_health_thread.finished.connect(
+            lambda: self.proxy_health_btn.setEnabled(True))
+        self._proxy_health_thread.start()
+
+    def _on_proxy_health_ready(self, results) -> None:
+        """Health re-check finished: show the per-proxy statuses."""
+        try:
+            results = list(results or [])
+            if not results:
+                self.proxy_health_label.setText(
+                    '🩺 Proxy health: no proxies checked.')
+                return
+            counts: Dict[str, int] = {}
+            for _masked, status in results:
+                counts[status] = counts.get(status, 0) + 1
+            summary = ' · '.join(f'{status}: {n}' for status, n in sorted(counts.items()))
+            lines = [f'{masked}: {status}' for masked, status in results[:5]]
+            text = f'🩺 Proxy health — {summary}\n' + '\n'.join(lines)
+            if len(results) > 5:
+                text += f'\n…and {len(results) - 5} more'
+            self.proxy_health_label.setText(text)
+            self.log_manager.log(f'Proxy health check finished: {summary}')
+        except Exception:
+            pass
+
+    def _on_proxy_health_failed(self, message: str) -> None:
+        """Health re-check failed: show the reason, keep old display."""
+        self.proxy_health_label.setText(f'🩺 Proxy health: check failed — {message}')
+        self.log_manager.log(f'Proxy health check failed: {message}', 'ERROR')
+
+    def create_profile_proxy_picker(self, profile: Optional[Dict[str, Any]] = None) -> ProfileProxyPickerWidget:
+        """Build a per-profile proxy picker (Orbita W3, for W2).
+
+        W2's profile editor calls this for the profile being edited:
+        the picker is seeded with the current pool (parsed from the
+        Proxy List under the format selector) and the profile's
+        current assignment. The editor listens to
+        picker.assignment_changed and writes the emitted dict (or
+        None) back to profile["proxy"]. Call
+        picker.set_pool_proxies(...) again when the pool text
+        changes. The picker itself never writes the profile.
+        """
+        picker = ProfileProxyPickerWidget(self)
+        try:
+            pool = self._proxy_count_manager.parse_proxy_list(
+                self.proxy_list_input.toPlainText(),
+                forced_format=self._current_proxy_format())
+        except Exception:
+            pool = []
+        picker.set_pool_proxies(pool)
+        picker.set_profile(profile)
+        return picker
+
     def create_downloads_tab(self) -> QWidget:
         """Create the Downloads section — the single home for downloads.
 
