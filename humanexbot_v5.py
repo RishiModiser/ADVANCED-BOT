@@ -12596,15 +12596,22 @@ class AppGUI(QMainWindow):
         # Start is disabled because browsers are missing — a tooltip
         # alone is too easy to miss. Visibility is driven by
         # handle_browser_setup / _on_browser_components_changed.
+        # Premium notification: teal-on-slate with a ⚠️ alert icon,
+        # like a real notification — not a plain amber strip. Same
+        # wording, same show/hide conditions; only the presentation.
         self.missing_components_banner = QFrame()
         self.missing_components_banner.setStyleSheet(
-            'QFrame { background-color: #fffbeb; border: 1px solid #f59e0b; '
-            'border-radius: 8px; }'
+            'QFrame { background-color: #f0fdfa; border: 1px solid #0f766e; '
+            'border-left: 4px solid #0f766e; border-radius: 10px; }'
         )
         banner_layout = QHBoxLayout(self.missing_components_banner)
         banner_layout.setContentsMargins(12, 10, 12, 10)
+        banner_layout.setSpacing(10)
+        banner_icon = QLabel('⚠️')
+        banner_icon.setStyleSheet('font-size: 18px;')
+        banner_layout.addWidget(banner_icon)
         banner_label = QLabel('Some browsers are missing — download them to enable Start.')
-        banner_label.setStyleSheet('color: #92400e; font-size: 12px;')
+        banner_label.setStyleSheet('color: #134e4a; font-size: 12px; font-weight: 600;')
         banner_label.setWordWrap(True)
         banner_layout.addWidget(banner_label, 1)
         banner_btn = QPushButton('Go to Downloads')

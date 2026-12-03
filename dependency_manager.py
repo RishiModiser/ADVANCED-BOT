@@ -608,7 +608,10 @@ class _InstallWorker(QObject):
         try:
             success, message = self.action(self._emit_progress)
             self.finished.emit(success, message)
-        except (OSError, RuntimeError, subprocess.SubprocessError) as exc:
+        except Exception as exc:
+            # Catch-all (same as _BrowserSetupWorker in humanexbot_v5.py):
+            # any other error must still emit finished, otherwise the row
+            # stays stuck on "Downloading…" with no error and no Retry.
             self.finished.emit(False, str(exc))
 
     def _emit_progress(self, percent: int, text: str) -> None:
@@ -647,6 +650,9 @@ class SystemRequirementsPanel(QGroupBox):
         super().__init__("System Requirements & Downloads", parent)
         self._threads: list[QThread] = []
         self._workers: list[_InstallWorker] = []
+        # Live download jobs: worker -> (row, thread). The finished
+        # slot looks the job up via self.sender() (see _start_action).
+        self._jobs: dict[_InstallWorker, tuple[_DownloadRow, QThread]] = {}
         self._rows: dict[str, _DownloadRow] = {}
         self._refreshers: dict[str, Callable[[], RequirementStatus]] = {}
         layout = QVBoxLayout(self)
@@ -845,23 +851,52 @@ class SystemRequirementsPanel(QGroupBox):
         thread = QThread(self)
         worker = _InstallWorker(row.action)
         worker.moveToThread(thread)
+        # Download fix: worker.finished used to connect to a plain
+        # lambda, which Qt runs on the EMITTING (worker) thread — so
+        # _action_finished touched widgets off the GUI thread and the
+        # main window closed/crashed at download completion. Bound
+        # panel slots are queued to the GUI thread instead (the same
+        # pattern main() uses for _BrowserSetupWorker); thread/worker
+        # teardown follows that pattern too.
+        self._jobs[worker] = (row, thread)
         worker.progress.connect(row.set_progress)
-        worker.finished.connect(lambda ok, message: self._action_finished(ok, message, row, thread, worker))
+        worker.finished.connect(self._action_finished)
+        worker.finished.connect(thread.quit)
+        worker.finished.connect(worker.deleteLater)
+        thread.finished.connect(thread.deleteLater)
+        thread.finished.connect(self._cleanup_job)
         thread.started.connect(worker.run)
         self._threads.append(thread)
         self._workers.append(worker)
         thread.start()
 
-    def _action_finished(self, ok: bool, message: str, row: _DownloadRow,
-                         thread: QThread, worker: _InstallWorker) -> None:
+    @Slot(bool, str)
+    def _action_finished(self, ok: bool, message: str) -> None:
+        # Bound panel slot: runs on the GUI thread (queued from the
+        # worker thread), so touching widgets here is safe.
+        worker = self.sender()
+        job = self._jobs.get(worker)
+        if job is None:
+            return
+        row, _thread = job
         row.finish(ok, message)
-        thread.quit()
-        thread.deleteLater()
+        self.refresh()
+
+    @Slot()
+    def _cleanup_job(self) -> None:
+        # Runs on the GUI thread after the worker thread has fully
+        # finished — the worker's deleteLater has already run by then,
+        # so dropping the last Python reference cannot delete a
+        # QObject off its own thread.
+        thread = self.sender()
+        for worker, (_row, job_thread) in list(self._jobs.items()):
+            if job_thread is thread:
+                del self._jobs[worker]
+                if worker in self._workers:
+                    self._workers.remove(worker)
+                break
         if thread in self._threads:
             self._threads.remove(thread)
-        if worker in self._workers:
-            self._workers.remove(worker)
-        self.refresh()
 
     def _update_summary(self) -> None:
         """Update the "N of M ready" pill (D8, P2).
@@ -911,6 +946,9 @@ class BrowserComponentsPanel(QGroupBox):
         self._include_orbita = include_orbita
         self._threads: list[QThread] = []
         self._workers: list[_InstallWorker] = []
+        # Live download jobs: worker -> (row, thread). Same pattern as
+        # SystemRequirementsPanel._start_action (see there).
+        self._jobs: dict[_InstallWorker, tuple[_DownloadRow, QThread]] = {}
         self._rows: dict[str, _DownloadRow] = {}
         layout = QVBoxLayout(self)
         layout.setSpacing(8)
@@ -984,10 +1022,18 @@ class BrowserComponentsPanel(QGroupBox):
         thread = QThread(self)
         worker = _InstallWorker(row.action)
         worker.moveToThread(thread)
+        # Download fix: same worker-thread lambda hazard as
+        # SystemRequirementsPanel._start_action — a plain lambda runs
+        # on the worker thread and touched widgets there, closing the
+        # GUI at download completion. Bound panel slots (queued to the
+        # GUI thread) instead; teardown follows main()'s pattern.
+        self._jobs[worker] = (row, thread)
         worker.progress.connect(row.set_progress)
-        worker.finished.connect(
-            lambda ok, message: self._download_finished(ok, message, row, thread, worker)
-        )
+        worker.finished.connect(self._download_finished)
+        worker.finished.connect(thread.quit)
+        worker.finished.connect(worker.deleteLater)
+        thread.finished.connect(thread.deleteLater)
+        thread.finished.connect(self._cleanup_job)
         thread.started.connect(worker.run)
         self._threads.append(thread)
         self._workers.append(worker)
@@ -1006,13 +1052,28 @@ class BrowserComponentsPanel(QGroupBox):
         detail = (result.stdout or "").strip().splitlines()
         return False, detail[-1][:120] if detail else f"{browser.title()} installation failed."
 
-    def _download_finished(self, ok: bool, message: str, row: _DownloadRow,
-                           thread: QThread, worker: _InstallWorker) -> None:
+    @Slot(bool, str)
+    def _download_finished(self, ok: bool, message: str) -> None:
+        # Bound panel slot: runs on the GUI thread (queued from the
+        # worker thread), so touching widgets here is safe.
+        worker = self.sender()
+        job = self._jobs.get(worker)
+        if job is None:
+            return
+        row, _thread = job
         row.finish(ok, message)
-        thread.quit()
-        thread.deleteLater()
+        self.refresh()
+
+    @Slot()
+    def _cleanup_job(self) -> None:
+        # Runs on the GUI thread after the worker thread has fully
+        # finished — see SystemRequirementsPanel._cleanup_job.
+        thread = self.sender()
+        for worker, (_row, job_thread) in list(self._jobs.items()):
+            if job_thread is thread:
+                del self._jobs[worker]
+                if worker in self._workers:
+                    self._workers.remove(worker)
+                break
         if thread in self._threads:
             self._threads.remove(thread)
-        if worker in self._workers:
-            self._workers.remove(worker)
-        self.refresh()
