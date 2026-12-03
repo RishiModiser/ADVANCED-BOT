@@ -5032,6 +5032,16 @@ class BrowserManager:
         self.imported_useragents = []  # Store imported useragents
         self.imported_cookies = []  # Store imported cookies
         self.geo_failed_servers = set()  # Proxy servers whose geolocation aborted (R8: rotate, don't retry)
+        # Driver-crash recovery: the Node Playwright driver process
+        # can die (e.g. the proxy provider resets a TLS handshake
+        # and the driver's socket error is unhandled), after which
+        # EVERY Playwright call fails with "Connection closed while
+        # reading from the driver". _last_context_error is the real
+        # reason the last context creation failed (so the caller can
+        # log it); _last_driver_restart bounds restarts so concurrent
+        # slots hitting the same dead driver do not restart twice.
+        self._last_context_error: Optional[Exception] = None
+        self._last_driver_restart: float = 0.0
 
     def remove_context(self, context) -> None:
         """Drop one context from the live-window list (Round 20, S5).
@@ -5073,7 +5083,68 @@ class BrowserManager:
             error_msg = str(e)
             self.log_manager.log(f'Playwright initialization error: {error_msg}', 'ERROR')
             return False
-    
+
+    @staticmethod
+    def _is_driver_dead_error(error) -> bool:
+        """True when an exception means the Playwright driver process
+        itself died (not a proxy/site failure).
+
+        The Node driver dies on an unhandled socket error — e.g. a
+        proxy provider resetting a TLS handshake to the proxy port —
+        and every later Playwright call fails with exactly this
+        message. Retrying the same call on the dead driver can never
+        succeed; the only recovery is restarting the driver process.
+        """
+        return 'connection closed while reading from the driver' in str(error or '').lower()
+
+    async def restart_playwright(self) -> bool:
+        """Restart the Playwright driver process after it died.
+
+        Stops the dead driver (best-effort, short timeout), drops
+        the stale object, and starts a fresh driver via
+        initialize(). The browsers the dead driver managed are
+        uncontrollable after its death, so their leftover windows
+        are closed too (the slots relaunch fresh ones) — otherwise
+        every driver crash would leave its windows on screen next
+        to the relaunched ones. Guarded by a 2 s cooldown:
+        concurrent slots hitting the same dead driver must not
+        restart twice — the second caller just takes the fresh
+        driver the first caller started. Returns True when a live
+        driver is in place.
+        """
+        now = time.monotonic()
+        if now - self._last_driver_restart < 2.0 and self.playwright is not None:
+            return True
+        self._last_driver_restart = now
+        self.log_manager.log(
+            '⚠ Playwright driver died — restarting it (all browser windows will relaunch)…',
+            'WARNING',
+        )
+        if self.playwright is not None:
+            try:
+                await asyncio.wait_for(asyncio.shield(self.playwright.stop()), timeout=3.0)
+            except Exception:
+                pass
+            self.playwright = None
+        # The dead driver's browsers are orphaned windows now —
+        # close them so they do not pile up next to the relaunched
+        # ones. (run_automation does the same at run start.)
+        try:
+            orphaned = await asyncio.to_thread(BrowserManager.close_orphaned_browsers)
+        except Exception:
+            orphaned = 0
+        if orphaned:
+            self.log_manager.log(f'✓ Closed {orphaned} leftover browser window(s) from the dead driver', 'INFO')
+        try:
+            ok = await self.initialize()
+        except Exception:
+            ok = False
+        if ok and self.playwright is not None:
+            self.log_manager.log('✓ Playwright driver restarted', 'INFO')
+            return True
+        self.log_manager.log('✗ Playwright driver restart failed — restart the bot and try again', 'ERROR')
+        return False
+
     async def _inject_cookies(self, context, cookies):
         """Inject cookies into a browser context.
 
@@ -5867,6 +5938,19 @@ class BrowserManager:
                 self.remove_context(context)
             if temp_dir:
                 shutil.rmtree(temp_dir, ignore_errors=True)
+            # Remember the real reason: execute_single_profile only
+            # logs "Failed to create browser context" — without this
+            # the slot loop (and the user) never sees WHY.
+            self._last_context_error = e
+            if self._is_driver_dead_error(e):
+                # The Node driver process died under this launch
+                # (e.g. the provider reset a TLS handshake and the
+                # driver's socket error is unhandled). Retrying the
+                # launch on the dead driver can never succeed — the
+                # slot loop would just burn its same-proxy retries
+                # with backoff 2s/4s/8s. Restart the driver now so
+                # the slot's retry runs on a live driver.
+                await self.restart_playwright()
             self.log_manager.log(f'Context creation error: {e}', 'ERROR')
             self.log_manager.log('This may be due to:', 'ERROR')
             self.log_manager.log('  - Invalid proxy configuration', 'ERROR')
@@ -6349,6 +6433,16 @@ class AutomationWorker(QObject):
         # profile and stores the exception it swallows; per-slot keys
         # avoid cross-slot races between concurrent slots.
         self._last_profile_error_by_slot: Dict[int, Optional[Exception]] = {}
+        # Driver-crash recovery (per-run): endpoints whose HTTPS-proxy
+        # trial killed the Playwright driver (the provider resets TLS
+        # handshakes to the proxy port) — never try HTTPS against them
+        # again this run; retrying would kill the fresh driver the
+        # same way. Keyed by host:port.
+        self._https_crash_endpoints: set = set()
+        # Consecutive driver-death streak per slot: a driver that dies
+        # twice in a row on the SAME proxy means the proxy itself is
+        # triggering it — rotate instead of retrying forever.
+        self._driver_dead_streak_by_slot: Dict[int, int] = {}
     
     def emit_log(self, message: str, level: str = 'INFO'):
         """Emit log to GUI."""
@@ -6377,6 +6471,10 @@ class AutomationWorker(QObject):
         text = (detail or '').lower().replace('_', ' ')
         if not text:
             return 'no error detail returned by the probe'
+        if 'connection closed while reading from the driver' in text:
+            # The Playwright driver process died mid-check — the proxy
+            # was never actually tested, so do not blame it.
+            return 'not tested — the Playwright driver died during the check'
         if '407' in text or 'unauthorized' in text or 'proxy auth' in text or 'authentication required' in text:
             return 'proxy authentication failed — check username/password'
         if 'econnrefused' in text or 'connection refused' in text:
@@ -6490,6 +6588,7 @@ class AutomationWorker(QObject):
             max_attempts = attempts if attempts is not None else self._PROBE_TIMEOUT_ATTEMPTS
             last_error = ''
             closed_retried = False
+            driver_restarted = False
             for attempt in range(1, max_attempts + 2):
                 try:
                     response = await request_context.get(url, timeout=self._PROBE_TIMEOUT_MS)
@@ -6497,6 +6596,46 @@ class AutomationWorker(QObject):
                 except Exception as exc:
                     last_error = str(exc)
                     _msg = last_error.lower()
+                    if self.browser_manager._is_driver_dead_error(exc):
+                        # The Node driver process died under this probe
+                        # (e.g. the provider reset a TLS handshake and
+                        # the driver's socket error is unhandled).
+                        # Every later Playwright call fails until the
+                        # driver is restarted — retrying on the dead
+                        # driver is what produced the ~20x
+                        # "socket.send() raised exception" spam and
+                        # the all-proxies-failed pre-flight. Restart
+                        # once and retry the probe on the fresh driver.
+                        if driver_restarted:
+                            return False, last_error
+                        driver_restarted = True
+                        _server = proxy_config.get('server', '')
+                        _scheme = _server.split('://', 1)[0].lower() if '://' in _server else ''
+                        _endpoint = _server.split('://', 1)[-1]
+                        if _scheme == 'https':
+                            # The TLS handshake is TO the proxy itself
+                            # — this provider resets it, which is what
+                            # killed the driver. Retrying HTTPS would
+                            # kill the fresh driver the same way, so
+                            # remember the endpoint and let the caller
+                            # move on to SOCKS5/SOCKS4 instead. The
+                            # driver is restarted anyway: the next
+                            # scheme trial needs a live one.
+                            self._https_crash_endpoints.add(_endpoint)
+                            await self.browser_manager.restart_playwright()
+                            return False, last_error
+                        if not await self.browser_manager.restart_playwright():
+                            return False, last_error
+                        # The old request context belongs to the dead
+                        # driver — rebuild it on the fresh one, then
+                        # retry the probe once.
+                        try:
+                            if request_context is not None:
+                                await request_context.dispose()
+                        except Exception:
+                            pass
+                        request_context = await self.browser_manager.playwright.request.new_context(proxy=proxy_config)
+                        continue
                     if 'timeout' in _msg or 'timed out' in _msg:
                         if attempt < max_attempts:
                             continue
@@ -6573,6 +6712,13 @@ class AutomationWorker(QObject):
             # endpoint: 4 schemes x 3 attempts x 15 s + 4 x 1 x 15 s.
             target_attempts = self._PROBE_TIMEOUT_ATTEMPTS if target_index == 0 else 1
             for scheme in ('http', 'https', 'socks5', 'socks4'):
+                if scheme == 'https' and f"{host}:{port}" in self._https_crash_endpoints:
+                    # An earlier HTTPS trial against this endpoint
+                    # killed the Playwright driver (the provider
+                    # resets TLS handshakes to the proxy port) —
+                    # never try it again this run.
+                    failures[scheme] = 'HTTPS trial crashed the Playwright driver before — skipped'
+                    continue
                 trial = {'server': f"{scheme}://{host}:{port}", **auth}
                 ok, detail = await self._probe_proxy(trial, url=target, attempts=target_attempts)
                 if ok:
@@ -6714,6 +6860,10 @@ class AutomationWorker(QObject):
             for scheme in ('http', 'https', 'socks5', 'socks4'):
                 if scheme == written_scheme:
                     continue
+                if scheme == 'https' and rest in self._https_crash_endpoints:
+                    # This endpoint's HTTPS trial already killed the
+                    # Playwright driver once — never try it again.
+                    continue
                 trial = {'server': f"{scheme}://{rest}", **auth}
                 trial_ok, _trial_detail = await self._probe_proxy(trial)
                 if trial_ok:
@@ -6795,7 +6945,10 @@ class AutomationWorker(QObject):
                 dead.append(proxy_config)
                 reason = self._proxy_failure_reason(detail)
                 dead_groups[(masked, reason)] = dead_groups.get((masked, reason), 0) + 1
-                proxy_manager.mark_proxy_failed(proxy_config)
+                if not self.browser_manager._is_driver_dead_error(detail):
+                    # A driver-dead entry was never tested — the proxy
+                    # did nothing wrong, so do not mark it failed.
+                    proxy_manager.mark_proxy_failed(proxy_config)
         for (masked, scheme), count in ok_groups.items():
             entry_note = f' (×{count} entries)' if count > 1 else ''
             self.emit_log(f'✓ Proxy OK: {masked} ({scheme}){entry_note}')
@@ -6810,7 +6963,18 @@ class AutomationWorker(QObject):
             proxy_manager.proxy_list = working
             proxy_manager.initialize_queue()
         if not working:
-            self.emit_log('✗ Cannot start: every configured proxy failed the pre-flight check. No visits started — fix the proxies or disable Proxy.', 'ERROR')
+            # A dead driver makes every probe fail with the same
+            # "Connection closed" detail — that is a driver problem,
+            # not a proxy problem. Say so plainly instead of blaming
+            # the proxies (the old message did exactly that).
+            _driver_dead = any(
+                self.browser_manager._is_driver_dead_error(detail)
+                for _cfg, _ok, detail in results
+            )
+            if _driver_dead:
+                self.emit_log('✗ Cannot start: the Playwright driver died during the pre-flight check and could not be restarted — the proxies were not tested. Restart the bot and try again.', 'ERROR')
+            else:
+                self.emit_log('✗ Cannot start: every configured proxy failed the pre-flight check. No visits started — fix the proxies or disable Proxy.', 'ERROR')
             return False
         if dead or detected_dead:
             self.emit_log(f'⚠ Starting with {len(working)} working prox(y/ies); {len(dead) + len(detected_dead)} dead prox(y/ies) removed from the queue.', 'WARNING')
@@ -10683,7 +10847,17 @@ class AutomationWorker(QObject):
                 window_bounds=window_bounds,
             )
             if not context:
-                self.emit_log(f'Failed to create browser context for profile {profile_num}', 'ERROR')
+                # create_context stores the real reason on the browser
+                # manager — repeat it here so this failure line is
+                # self-contained, and record it for the slot loop so
+                # a dead driver is not retried as if the proxy were
+                # at fault (the old code left _last_profile_error
+                # as None here, so every context failure looked like
+                # an ordinary failure and burned same-proxy retries).
+                _ctx_err = getattr(self.browser_manager, '_last_context_error', None)
+                _reason = f': {_ctx_err}' if _ctx_err is not None else ''
+                self.emit_log(f'Failed to create browser context for profile {profile_num}{_reason}', 'ERROR')
+                self._last_profile_error_by_slot[profile_num] = _ctx_err
                 return False
             
             self.emit_log(f'[Browser {profile_num}] Browser opened successfully')
@@ -10973,6 +11147,7 @@ class AutomationWorker(QObject):
                         )
                     else:
                         proxy_retries = 0
+                        self._driver_dead_streak_by_slot[browser_index] = 0
                         remaining = proxy_manager.get_remaining_proxies()
                         if remaining <= 0:
                             self._slot_exit_reason[browser_index] = 'proxies'
@@ -11035,6 +11210,7 @@ class AutomationWorker(QObject):
                     consecutive_failures = 0
                     retry_proxy   = None
                     proxy_retries = 0
+                    self._driver_dead_streak_by_slot[browser_index] = 0
                 else:
                     # R19 A: a user-closed browser is NOT a failure.
                     # The profile ended because the window was closed
@@ -11070,7 +11246,38 @@ class AutomationWorker(QObject):
                                 current_proxy.get('server', '')
                             )
                         )
-                        if geo_failed:
+                        # Driver death: the Playwright driver process
+                        # died under this profile (create_context
+                        # already restarted it). The proxy did nothing
+                        # wrong, so retry the SAME proxy without
+                        # consuming a proxy retry and without backoff.
+                        # Two driver deaths in a row on the same proxy
+                        # means the proxy itself is triggering it —
+                        # rotate then.
+                        _driver_dead = (
+                            _last_err is not None
+                            and self.browser_manager._is_driver_dead_error(_last_err)
+                        )
+                        if _driver_dead:
+                            _streak = self._driver_dead_streak_by_slot.get(browser_index, 0) + 1
+                            self._driver_dead_streak_by_slot[browser_index] = _streak
+                            if _streak >= 2:
+                                self.emit_log(
+                                    f'[Browser {browser_index}] ✗ Playwright driver died twice on this proxy — moving to next proxy',
+                                    'WARNING',
+                                )
+                                retry_proxy = None
+                                proxy_retries = 0
+                                self._driver_dead_streak_by_slot[browser_index] = 0
+                                consecutive_failures = 0
+                            else:
+                                self.emit_log(
+                                    f'[Browser {browser_index}] ✗ Playwright driver died — restarted, retrying same proxy',
+                                    'WARNING',
+                                )
+                                retry_proxy = current_proxy
+                                consecutive_failures = 0
+                        elif geo_failed:
                             self.emit_log(
                                 f'[Browser {browser_index}] ✗ Geolocation failed for this proxy — moving to next proxy',
                                 'WARNING'
@@ -11112,7 +11319,20 @@ class AutomationWorker(QObject):
                 # matching — a non-proxy error merely mentioning "proxy"
                 # used to rotate the proxy and hide a real failure.
                 is_proxy_err = self._is_proxy_error(e)
-                if is_proxy_err:
+                if self.browser_manager._is_driver_dead_error(e):
+                    # The driver died mid-profile (create_context only
+                    # restarts on launch failures). Restart it here so
+                    # the retry below runs on a live driver, and retry
+                    # the SAME proxy — a driver death is not a proxy
+                    # failure, so it consumes no proxy retry.
+                    await self.browser_manager.restart_playwright()
+                    self.emit_log(
+                        f'[Browser {browser_index}] ✗ Playwright driver died mid-profile — restarted, retrying same proxy',
+                        'WARNING',
+                    )
+                    retry_proxy = current_proxy
+                    consecutive_failures = 0
+                elif is_proxy_err:
                     self.emit_log(
                         f'[Browser {browser_index}] ⚠ Proxy failure — moving to next proxy',
                         'WARNING'
