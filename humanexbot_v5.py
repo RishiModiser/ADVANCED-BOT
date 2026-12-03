@@ -3701,10 +3701,12 @@ class ProxyManager:
         # Guards proxy_queue / proxy_queue_index: get_proxy_config is called
         # from concurrent workers and the increment is not atomic (H11).
         self._queue_lock = threading.Lock()
-        # Stats from the last parse_proxy_list() call: how many lines
-        # were actually malformed vs merely duplicated. The counter
-        # (update_proxy_count) reads these so a repeated proxy is
-        # never reported as "invalid" — only rejected lines are.
+        # Stats from the last parse_proxy_list() call. Only malformed
+        # lines are counted as invalid. Duplicates are NOT skipped:
+        # every well-formed line is a separate entry in the pool
+        # (rotating proxies need every pasted line, even an exact
+        # repeat, so the pool is not shrunk). last_parse_duplicates
+        # is kept for compatibility and is always 0.
         self.last_parse_malformed = 0
         self.last_parse_duplicates = 0
     
@@ -3825,9 +3827,7 @@ class ProxyManager:
             List of parsed proxy configurations
         """
         proxies = []
-        seen_keys = set()
         malformed = 0
-        duplicates = 0
         lines = proxy_text.strip().split('\n')
 
         for line_num, line in enumerate(lines, 1):
@@ -3850,28 +3850,19 @@ class ProxyManager:
                 malformed += 1
                 continue
 
-            # L10: dedup by server+auth (keep first) so the counter
-            # cannot count the same proxy twice.
-            dedup_key = (
-                proxy_config.get('server', ''),
-                proxy_config.get('username', ''),
-                proxy_config.get('password', ''),
-            )
-            if dedup_key not in seen_keys:
-                seen_keys.add(dedup_key)
-                proxies.append(proxy_config)
-            else:
-                # A repeated line is a valid proxy, just a duplicate —
-                # count it separately so the counter never reports it
-                # as "invalid" (a pasted list with the same proxy
-                # twice used to show "N line(s) invalid").
-                duplicates += 1
+            # No dedup: every well-formed line is a separate entry in
+            # the pool, even an exact repeat. Rotating proxies need
+            # every pasted line — each use of the same endpoint can
+            # rotate to a different exit IP, so deduping would shrink
+            # the pool.
+            proxies.append(proxy_config)
             logging.info("Proxy parsed successfully: %s", proxy_config['server'])
 
         # Remember the split for the counter: only malformed lines are
-        # invalid; duplicates are valid-but-repeated.
+        # invalid. last_parse_duplicates stays 0 (kept for
+        # compatibility) — duplicates are entries now, not skips.
         self.last_parse_malformed = malformed
-        self.last_parse_duplicates = duplicates
+        self.last_parse_duplicates = 0
         return proxies
 
     def initialize_queue(self):
@@ -3883,9 +3874,12 @@ class ProxyManager:
     def get_proxy_config(self) -> Optional[Dict[str, str]]:
         """Get next proxy from queue (thread-safe sequential distribution).
 
-        Each call returns the NEXT proxy in sequence (no repeats).
-        Returns None when all proxies are consumed.
-        This ensures each concurrent browser gets a unique proxy and bot stops when proxies run out.
+        Each call returns the NEXT proxy in sequence (each queue entry
+        is handed out once, in order). Duplicate entries — the same
+        proxy pasted twice — are separate queue entries and are each
+        handed out in turn, so rotating proxies get one use per pasted
+        line. Returns None when all proxies are consumed.
+        This ensures each concurrent browser gets a proxy entry and bot stops when proxies run out.
         """
         with self._queue_lock:
             if not self.proxy_enabled:
@@ -14008,19 +14002,13 @@ class AppGUI(QMainWindow):
             proxies = self._proxy_count_manager.parse_proxy_list(proxy_text)
             count = len(proxies)
             # Only lines the parser actually rejected are invalid.
-            # Duplicates are deduped by parse_proxy_list (keep first) —
-            # they are valid proxies, just repeated, so they must NOT
-            # count as invalid (a pasted list with the same proxy twice
-            # used to show "N line(s) invalid" for the repeats).
+            # Duplicates are NOT skipped: every well-formed line is a
+            # separate entry (rotating proxies need every pasted line,
+            # even an exact repeat), so count includes them all.
             invalid = getattr(self._proxy_count_manager, 'last_parse_malformed', 0)
-            duplicates = getattr(self._proxy_count_manager, 'last_parse_duplicates', 0)
             if invalid > 0:
                 self.proxy_count_label.setText(
                     f'📊 Proxies loaded: {count} ({invalid} line(s) invalid — check format ip:port)'
-                )
-            elif duplicates > 0:
-                self.proxy_count_label.setText(
-                    f'📊 Proxies loaded: {count} ({duplicates} duplicate(s) skipped)'
                 )
             else:
                 self.proxy_count_label.setText(f'📊 Proxies loaded: {count}')
@@ -14049,19 +14037,16 @@ class AppGUI(QMainWindow):
                     raise ValueError('Proxy file is larger than 5 MB.')
                 with open(file_path, 'r', encoding='utf-8-sig') as f:
                     proxies = f.read()
-                    # L10: dedup lines on import (keep first, preserve
-                    # order, skip blanks/comments) so the same proxy
-                    # cannot be counted twice.
-                    _seen_import = set()
-                    _deduped = []
+                    # Keep every line (skip blanks/comments only) — no
+                    # dedup: each line is a separate pool entry, even
+                    # an exact repeat (rotating proxies need them all).
+                    _kept = []
                     for _line in proxies.splitlines():
                         _stripped = _line.strip()
                         if not _stripped or _stripped.startswith('#'):
                             continue
-                        if _stripped not in _seen_import:
-                            _seen_import.add(_stripped)
-                            _deduped.append(_stripped)
-                    proxies = '\n'.join(_deduped)
+                        _kept.append(_stripped)
+                    proxies = '\n'.join(_kept)
                     current_text = self.proxy_list_input.toPlainText()
                     if current_text.strip():
                         self.proxy_list_input.setPlainText(current_text + '\n' + proxies)
