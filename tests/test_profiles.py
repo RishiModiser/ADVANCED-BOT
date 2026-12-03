@@ -328,6 +328,88 @@ check("release never removes another holder's lock file",
       (stale_dir / ".active.lock").exists())
 
 # ---------------------------------------------------------------------------
+# 5b. Windows-safe liveness (master-repair BUG-2): _pid_alive must never
+#     call os.kill — on Windows CPython implements os.kill(pid, 0) with
+#     OpenProcess + TerminateProcess, so a liveness check on a LIVE pid
+#     would TERMINATE that process (the B1 bug already fixed in
+#     app_runtime._process_is_running). Liveness must delegate to
+#     app_runtime._process_is_running instead.
+#
+#     Method: AST checks on the REAL profile_manager.py source plus the
+#     REAL _pid_alive extracted with ast and executed against a fake
+#     _process_is_running — app code is never imported in this section.
+# ---------------------------------------------------------------------------
+_PM_SRC = (REPO_ROOT / "profile_manager.py").read_text(encoding="utf-8")
+_PM_TREE = ast.parse(_PM_SRC)
+
+
+def _os_kill_call_lines(tree):
+    """Line numbers of real os.kill(...) calls (AST: comments and
+    docstrings may mention os.kill freely — only calls count)."""
+    hits = []
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) \
+                and node.func.attr == "kill" \
+                and isinstance(node.func.value, ast.Name) \
+                and node.func.value.id == "os":
+            hits.append(node.lineno)
+    return hits
+
+
+check("profile_manager.py contains no os.kill( call (Windows B1 bug class)",
+      _os_kill_call_lines(_PM_TREE) == [], str(_os_kill_call_lines(_PM_TREE)))
+check("profile_manager.py contains no os.kill( even as text",
+      "os.kill(" not in _PM_SRC)
+check("_pid_alive delegates liveness to app_runtime._process_is_running",
+      "_process_is_running(pid_num)" in _PM_SRC
+      and "from app_runtime import _process_is_running" in _PM_SRC)
+
+
+def _extract_staticmethod(source, class_name, method_name):
+    tree = ast.parse(source)
+    for node in tree.body:
+        if isinstance(node, ast.ClassDef) and node.name == class_name:
+            for item in node.body:
+                if isinstance(item, ast.FunctionDef) and item.name == method_name:
+                    return ast.get_source_segment(source, item)
+    raise AssertionError(f"{class_name}.{method_name} not found")
+
+
+_pid_alive_src = _extract_staticmethod(
+    _PM_SRC, "ActiveProfileRegistry", "_pid_alive")
+_pid_alive_calls = []
+
+
+def _fake_process_is_running(pid):
+    """Fake liveness oracle: only pid 4242 is 'live'."""
+    _pid_alive_calls.append(pid)
+    return pid == 4242
+
+
+# get_source_segment drops the @staticmethod decorator (same as section 7),
+# so the extracted def execs as a plain function — call it directly.
+_pid_alive_ns = {
+    "_process_is_running": _fake_process_is_running,
+    "os": os,
+    # The extracted def carries the `pid: Any` annotation.
+    "Any": __import__("typing").Any,
+}
+exec(compile(_pid_alive_src, "<pid-alive>", "exec"), _pid_alive_ns)
+_pid_alive = _pid_alive_ns["_pid_alive"]
+
+check("_pid_alive (real code, fake oracle) returns False for a non-numeric pid",
+      _pid_alive("not-a-pid") is False and _pid_alive(None) is False)
+check("_pid_alive (real code, fake oracle) returns False for pid <= 0",
+      _pid_alive(0) is False and _pid_alive(-7) is False)
+check("_pid_alive (real code, fake oracle) returns True for a live pid",
+      _pid_alive(4242) is True)
+check("_pid_alive (real code, fake oracle) returns False for a dead pid",
+      _pid_alive(999999) is False)
+check("_pid_alive delegates every numeric pid to _process_is_running",
+      4242 in _pid_alive_calls and 999999 in _pid_alive_calls
+      and 0 in _pid_alive_calls and -7 in _pid_alive_calls)
+
+# ---------------------------------------------------------------------------
 # 6. Proxy conversion + corrupt-store quarantine
 # ---------------------------------------------------------------------------
 check("proxy conversion strips detected_scheme, keeps auth",

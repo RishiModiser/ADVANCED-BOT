@@ -46,7 +46,8 @@ shared. The registry is in-memory (the app is single-instance) plus a
 pid, so a crashed run's stale marker is reclaimed when its pid is dead
 instead of blocking the profile forever.
 
-This module is stdlib-only (plus ``app_runtime.app_data_path``) and has
+This module is stdlib-only (plus ``app_runtime.app_data_path`` and
+``app_runtime._process_is_running``) and has
 no Qt / Playwright dependency, so it can be unit-tested on any machine.
 It never imports or runs app code, never touches the network, and never
 logs proxy credentials — status summaries show the proxy host only.
@@ -65,7 +66,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
-from app_runtime import app_data_path
+from app_runtime import _process_is_running, app_data_path
 
 PROFILE_STORE_FILENAME = "browser_profiles.json"
 PROFILE_SCHEMA_VERSION = 1
@@ -347,19 +348,19 @@ class ActiveProfileRegistry:
             pid_num = int(pid)
         except (TypeError, ValueError):
             return False
-        if pid_num <= 0:
-            return False
-        if pid_num == os.getpid():
-            return True
-        try:
-            os.kill(pid_num, 0)
-        except ProcessLookupError:
-            return False
-        except PermissionError:
-            return True  # Exists, just not ours to signal.
-        except OSError:
-            return False
-        return True
+        # Master-repair BUG-2: never probe liveness with signal 0 here.
+        # On Windows CPython implements os.kill via OpenProcess +
+        # TerminateProcess, so checking a live pid would TERMINATE that
+        # process instead of reporting "in use" — the exact B1 bug
+        # already fixed in app_runtime. Delegate to
+        # app_runtime._process_is_running, which uses OpenProcess /
+        # GetExitCodeProcess vs STILL_ACTIVE on Windows and keeps the
+        # signal-0 probe only on POSIX (where it is correct). Semantics
+        # preserved: dead pid -> False (stale marker reclaimable), live
+        # pid -> True (reported in use), access-denied -> True (running).
+        # _process_is_running also covers pid <= 0 (False) and our own
+        # pid (True), so no special cases are needed here.
+        return _process_is_running(pid_num)
 
     @staticmethod
     def _lock_path(user_data_dir: Optional[Path]) -> Optional[Path]:
