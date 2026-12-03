@@ -113,6 +113,17 @@ from app_runtime import (
 )
 from dependency_manager import BrowserComponentsPanel, SystemRequirementsPanel
 from platform_behavior import device_window_size, get_device_profile, platform_for_user_agent
+# Orbita W2: persistent multi-profile management (store + in-use registry).
+# profile_manager is stdlib-only (no Qt/Playwright) so the store can be
+# unit-tested without the GUI; BrowserManager/GUI use it through here.
+from profile_manager import (
+    ActiveProfileRegistry,
+    ProfileInUseError,
+    ProfileNotFoundError,
+    ProfileStore,
+    ProfileValidationError,
+    profile_proxy_to_playwright,
+)
 
 
 class _BrowserSetupWorker(QObject):
@@ -145,6 +156,91 @@ class _BrowserSetupWorker(QObject):
             # Catch-all: any other error must still emit finished, otherwise
             # the GUI can wait forever for a worker that will never report.
             self.finished.emit(False, f"Browser setup failed: {exc}")
+
+
+class _ProfileSessionWorker(QObject):
+    """Open one persistent profile's browser until Stop is pressed.
+
+    Orbita W2: the Profiles tab's Start button runs a *profile session*
+    — one browser window for one stored profile, outside the automation
+    run. It claims the single lifecycle slot (request_start on the GUI
+    thread, confirm_started here — the same two steps the automation
+    worker takes), so a session and an automation run can never overlap,
+    and the launch guard in BrowserManager.create_context still applies.
+    The worker owns its own BrowserManager + event loop (asyncio.run in
+    this thread); Stop sets ``stop_event`` and the loop closes the
+    browser and the driver, then emits finished — the GUI releases the
+    slot (request_stop + confirm_stopped) in the finished handler.
+
+    Signals are the only cross-thread contact: finished(bool, str) fires
+    exactly once on every path, so the GUI can never wait forever.
+    """
+
+    finished = Signal(bool, str)
+    status = Signal(str)
+
+    def __init__(self, profile_record, log_manager, lifecycle, stop_event):
+        super().__init__()
+        self.profile_record = profile_record
+        self.log_manager = log_manager
+        self.lifecycle = lifecycle
+        self.stop_event = stop_event
+
+    @Slot()
+    def run(self) -> None:
+        try:
+            asyncio.run(self._run_async())
+        except Exception as exc:
+            self.finished.emit(False, f'Profile session failed: {exc}')
+
+    async def _run_async(self) -> None:
+        name = self.profile_record.get('name', 'profile')
+        # The GUI already claimed the slot (request_start: IDLE ->
+        # STARTING); confirm it here, mirroring the automation worker —
+        # without this the launch guard refuses to open the window.
+        if not self.lifecycle.confirm_started():
+            self.finished.emit(
+                False,
+                'Could not start the profile session: another run or '
+                'session is already active.',
+            )
+            return
+        browser_manager = BrowserManager(self.log_manager, lifecycle=self.lifecycle)
+        try:
+            context = await browser_manager.start_profile(self.profile_record['id'])
+        except Exception as exc:
+            # A failed launch may still have started the Playwright
+            # driver (initialize() runs before the launch) — stop it
+            # here, or the driver process lingers after the session
+            # ends with no browser to manage.
+            try:
+                await browser_manager.close()
+            except Exception:
+                pass
+            self.finished.emit(False, f'Could not open profile {name!r}: {exc}')
+            return
+        if context is None:
+            reason = getattr(browser_manager, '_last_context_error', None)
+            detail = f' ({reason})' if reason else ''
+            try:
+                await browser_manager.close()
+            except Exception:
+                pass
+            self.finished.emit(
+                False,
+                f"Could not open profile '{name}'{detail}. See the log for details.",
+            )
+            return
+        self.status.emit(f"Profile '{name}' is open — press Stop to close it.")
+        try:
+            while not self.stop_event.is_set():
+                await asyncio.sleep(0.5)
+        finally:
+            try:
+                await browser_manager.close()
+            except Exception:
+                pass
+            self.finished.emit(True, f"Profile '{name}' closed.")
 
 
 # ============================================================================
@@ -5285,6 +5381,15 @@ class BrowserManager:
         self.imported_useragents = []  # Store imported useragents
         self.imported_cookies = []  # Store imported cookies
         self.geo_failed_servers = set()  # Proxy servers whose geolocation aborted (R8: rotate, don't retry)
+        # Orbita W2: persistent profiles. The store is the JSON record
+        # layer (browser_profiles.json, next to bot_settings.json); the
+        # registry is the in-use lock — a profile is "in use" while its
+        # browser runs, and starting it twice must refuse, never share
+        # its user-data dir. _profile_contexts maps a running profile
+        # id to its live context (stop_profile / lock release).
+        self.profile_store = ProfileStore()
+        self._profile_registry = ActiveProfileRegistry()
+        self._profile_contexts = {}  # profile_id -> live BrowserContext
         # Driver-crash recovery: the Node Playwright driver process
         # can die (e.g. the proxy provider resets a TLS handshake
         # and the driver's socket error is unhandled), after which
@@ -5308,6 +5413,104 @@ class BrowserManager:
             self.active_contexts.remove(context)
         except ValueError:
             pass
+        # Orbita W2: the slot shutdown paths call remove_context() after
+        # closing a context, so this is the lock-release hook for a
+        # persistent profile — a closed browser frees its profile for
+        # the next start. Temp profiles have no _profile_id: no-op.
+        self._release_profile_for_context(context)
+
+    def _release_profile_for_context(self, context) -> None:
+        """Release the in-use lock held by a persistent-profile context.
+
+        Never raises (a missing attribute or a lock file that is already
+        gone is already-released). Called from remove_context() (slot
+        shutdown), close() (run shutdown) and the create_context failure
+        path — every place a context stops existing.
+        """
+        profile_id = getattr(context, '_profile_id', None)
+        if not profile_id:
+            return
+        self._profile_contexts.pop(profile_id, None)
+        user_data_dir = getattr(context, '_persistent_profile_dir', None)
+        try:
+            self._profile_registry.release(
+                profile_id, Path(user_data_dir) if user_data_dir else None
+            )
+        except Exception:
+            pass
+
+    def _resolve_profile_record(self, profile) -> Optional[Dict[str, Any]]:
+        """Re-fetch a profile record from the store for a launch.
+
+        ``profile`` is a record dict as the store returns it (W5/the
+        GUI pass it through). The store is re-read, so an edit made
+        after the record was listed is honoured and a deleted profile
+        cannot launch. Returns None (with a log line) when the argument
+        is not a record or the id no longer exists.
+        """
+        if not isinstance(profile, dict) or not profile.get('id'):
+            self.log_manager.log(
+                'Cannot create context: the profile argument is not a '
+                'stored profile record (missing id)',
+                'ERROR',
+            )
+            return None
+        record = self.profile_store.get_profile(str(profile['id']))
+        if record is None:
+            self.log_manager.log(
+                f"Cannot create context: profile id {profile['id']!r} no "
+                'longer exists in the profile store',
+                'ERROR',
+            )
+            return None
+        return record
+
+    @staticmethod
+    def _profile_proxy_config(profile_record) -> Optional[Dict[str, str]]:
+        """Playwright proxy config for a profile record (or None).
+
+        The stored entry is used verbatim (minus 'detected_scheme');
+        a scheme-less entry raises — see profile_proxy_to_playwright.
+        """
+        return profile_proxy_to_playwright(profile_record.get('proxy'))
+
+    async def start_profile(self, profile_id: str, **kwargs) -> Optional[BrowserContext]:
+        """Launch the browser for one persistent profile.
+
+        Thin wrapper over create_context(profile=...): the lifecycle
+        launch guard, the proxy geo check and the in-use lock all apply
+        exactly as for a normal launch — this only supplies the stored
+        record. Returns the context, or None when the launch was
+        refused/failed (see the log). W5's task runner calls this
+        during a run; the Profiles tab calls it for a preview session.
+        """
+        record = self.profile_store.get_profile(profile_id)
+        if record is None:
+            self.log_manager.log(
+                f'Cannot start profile: unknown profile id {profile_id!r}',
+                'ERROR',
+            )
+            return None
+        return await self.create_context(profile=record, **kwargs)
+
+    async def stop_profile(self, profile_id: str) -> bool:
+        """Close the running browser for one persistent profile.
+
+        Returns True when a live context was closed, False when the
+        profile was not running. The in-use lock is released by
+        remove_context() below.
+        """
+        context = self._profile_contexts.get(profile_id)
+        if context is None:
+            return False
+        try:
+            await context.close()
+        except Exception as close_error:
+            self.log_manager.log(
+                f'⚠ Closing profile browser failed: {close_error}', 'WARNING'
+            )
+        self.remove_context(context)
+        return True
 
     async def initialize(self):
         """Initialize Playwright only (no browser launch with persistent contexts).
@@ -5468,6 +5671,7 @@ class BrowserManager:
         proxy_override: Optional[Dict] = None,
         engine: str = 'Chromium',
         window_bounds: Optional[Dict[str, int]] = None,
+        profile: Optional[Dict[str, Any]] = None,
     ) -> Optional[BrowserContext]:
         """Create a new browser persistent context with unique profile.
         
@@ -5489,6 +5693,19 @@ class BrowserManager:
                     'tablet'). The per-profile pick from the caller —
                     NOT overridden by any single config value — so the
                     launched browser is the device the user selected.
+            profile: Orbita W2 — a persistent profile record (as the
+                    profile store returns it) to launch instead of a
+                    fresh temp profile. When given: the profile's own
+                    user-data dir is reused (cookies/session survive),
+                    its proxy is used instead of the queue (unless
+                    ``proxy_override`` is given), its engine/platform
+                    win over the arguments, and its locale/timezone/
+                    resolution/user_agent override the generated
+                    fingerprint (proxy geo still wins for timezone when
+                    a proxy is in play — the anti-leak rule). Starting
+                    an already-running profile is REFUSED (in-use lock),
+                    never silently shared. ``None`` (default) keeps the
+                    exact temp-profile behaviour as before.
         """
         # Lifecycle §1 — startup / launch guard: this is the single
         # funnel for every visible browser launch (all three call sites
@@ -5504,6 +5721,29 @@ class BrowserManager:
                 'WARNING',
             )
             return None
+        # Orbita W2: resolve the persistent profile AFTER the launch
+        # guard above — a bad record or a deleted profile refuses the
+        # launch without touching the lock. The lock itself
+        # is taken later, at the user-data-dir step, AFTER every
+        # abort-return above it (proxy geo, Orbita missing), so a
+        # refused launch never holds the lock; every failure after the
+        # lock goes through the except path, which releases it.
+        profile_record = None
+        persistent_dir = None
+        profile_locked = False
+        if profile is not None:
+            profile_record = self._resolve_profile_record(profile)
+            if profile_record is None:
+                return None
+            persistent_dir = Path(profile_record['user_data_dir'])
+            # A persistent profile owns its engine/platform: the stored
+            # pick wins over the caller's arguments (a run passes its
+            # own platform only when no profile is given).
+            _profile_settings = profile_record.get('browser_settings') or {}
+            if isinstance(_profile_settings.get('engine'), str) and _profile_settings['engine'].strip():
+                engine = _profile_settings['engine'].strip()
+            if isinstance(_profile_settings.get('platform'), str) and _profile_settings['platform'].strip():
+                platform = _profile_settings['platform'].strip()
         # B6: the cleanup close below catches plain Exception, so no
         # Playwright-specific import is needed here anymore.
         try:
@@ -5525,6 +5765,24 @@ class BrowserManager:
                 if proxy_override is not None:
                     # Use provided proxy directly (retry scenario — don't consume from queue)
                     proxy_config = proxy_override
+                elif profile_record is not None and profile_record.get('proxy'):
+                    # Orbita W2: a persistent profile brings its own
+                    # proxy — it is used instead of the queue (and is
+                    # NOT consumed from it, so the profile keeps its
+                    # proxy across runs). A scheme-less entry is refused
+                    # here, never silently guessed (see
+                    # profile_proxy_to_playwright): the queue path
+                    # resolves the scheme by probing at Start, and a
+                    # standalone profile launch has no such step.
+                    try:
+                        proxy_config = self._profile_proxy_config(profile_record)
+                    except (ProfileValidationError, ValueError) as proxy_error:
+                        self.log_manager.log(
+                            f"✗ Profile '{profile_record['name']}' proxy unusable: "
+                            f'{proxy_error} — profile aborted',
+                            'ERROR',
+                        )
+                        return None
                 else:
                     proxy_config = self.proxy_manager.get_proxy_config()
                 if proxy_config:
@@ -5757,6 +6015,17 @@ class BrowserManager:
                 # on whoer.net as a UA/browser/OS mismatch.
                 user_agent = profile_user_agent
 
+            # Orbita W2: a persistent profile's stored UA wins over
+            # the generated/imported pick — the profile owns its
+            # identity. (An empty stored UA means "auto-pick", as above.)
+            if (
+                profile_record is not None
+                and isinstance(profile_record.get('user_agent'), str)
+                and profile_record['user_agent'].strip()
+            ):
+                user_agent = profile_record['user_agent'].strip()
+                self.log_manager.log('✓ Using profile user agent')
+
             # Generate the fingerprint AFTER the UA is final, so the
             # WebGL GPU is derived from the device the UA actually
             # names (M5) — generating it before the pick meant the
@@ -5769,13 +6038,54 @@ class BrowserManager:
                 proxy_location, user_agent=user_agent
             )
 
-            # Create temporary profile directory that will be cleaned up automatically
-            # Use tempfile.mkdtemp to create a unique temporary directory
-            # The directory will persist during browser use but can be cleaned up after
+            # Orbita W2: apply the profile's stored fingerprint fields.
+            # Locale is the profile's own. Timezone is the profile's
+            # ONLY when no proxy is in play — with a proxy, the proxy
+            # geo timezone already in the fingerprint wins, or the
+            # system zone would leak against the proxy location (the
+            # same anti-leak rule as the geo abort above).
+            if profile_record is not None:
+                if isinstance(profile_record.get('locale'), str) and profile_record['locale'].strip():
+                    fingerprint['locale'] = profile_record['locale'].strip()
+                _profile_tz = profile_record.get('timezone')
+                if (
+                    isinstance(_profile_tz, str)
+                    and _profile_tz.strip()
+                    and not proxy_location
+                ):
+                    fingerprint['timezone'] = _profile_tz.strip()
+
+            # Orbita W2: a persistent profile reuses its OWN user-data
+            # dir (cookies/session survive restarts); the default path
+            # still makes a fresh temp dir per context, exactly as
+            # before. The in-use lock is taken HERE — after every
+            # abort-return above (proxy geo, Orbita missing) — so a
+            # refused launch never holds the lock, and every failure
+            # after it funnels through the except path below, which
+            # releases it. A profile that is already running is
+            # REFUSED, never silently shared: two processes on one
+            # Chromium profile dir corrupt it.
             profile_root = app_data_path("profiles")
             profile_root.mkdir(parents=True, exist_ok=True)
-            temp_dir = tempfile.mkdtemp(prefix="profile_", dir=profile_root)
-            user_data_dir = Path(temp_dir)
+            if profile_record is not None:
+                _lock_ok, _lock_why = self._profile_registry.acquire(
+                    profile_record['id'], persistent_dir, owner='browser'
+                )
+                if not _lock_ok:
+                    self.log_manager.log(
+                        f"✗ Cannot start profile '{profile_record['name']}': "
+                        f'{_lock_why} — refusing to share its user-data dir',
+                        'ERROR',
+                    )
+                    return None
+                profile_locked = True
+                user_data_dir = persistent_dir
+            else:
+                # Create temporary profile directory that will be cleaned up automatically
+                # Use tempfile.mkdtemp to create a unique temporary directory
+                # The directory will persist during browser use but can be cleaned up after
+                temp_dir = tempfile.mkdtemp(prefix="profile_", dir=profile_root)
+                user_data_dir = Path(temp_dir)
             
             self.log_manager.log(f'━━━ Creating Browser Persistent Context ━━━')
             self.log_manager.log(f'Platform: {platform}')
@@ -5844,6 +6154,21 @@ class BrowserManager:
                 if viewport_width and viewport_height
                 else profile.context_options()['viewport']
             )
+
+            # Orbita W2: a persistent profile's stored resolution wins
+            # over the device default — unless grid bounds are in play
+            # (a run's grid cell sizes the window, and the grid wins).
+            # The screen size below is derived from this viewport, so
+            # it follows automatically.
+            if profile_record is not None and not window_bounds:
+                _resolution = profile_record.get('resolution') or {}
+                try:
+                    _res_w = int(_resolution.get('width', 0))
+                    _res_h = int(_resolution.get('height', 0))
+                except (TypeError, ValueError):
+                    _res_w = _res_h = 0
+                if _res_w > 0 and _res_h > 0:
+                    viewport = {'width': _res_w, 'height': _res_h}
 
             # Round 13 (S6): window.screen must report the device size,
             # not the real monitor — a 3440x1440 screen under a 412x915
@@ -5988,8 +6313,22 @@ class BrowserManager:
                     user_data_dir=str(user_data_dir),
                     **context_options
                 )
-                # Store the temp directory path for cleanup
-                context._temp_profile_dir = user_data_dir
+                # Orbita W2: a persistent profile is NEVER a temp dir —
+                # close() must NOT delete its directory (it only removes
+                # _temp_profile_dir), and the in-use lock is released by
+                # remove_context()/close(), not here. last_used is
+                # stamped so the Profiles tab can show real recency.
+                if profile_record is not None:
+                    context._profile_id = profile_record['id']
+                    context._persistent_profile_dir = user_data_dir
+                    self._profile_contexts[profile_record['id']] = context
+                    try:
+                        self.profile_store.touch_last_used(profile_record['id'])
+                    except Exception:
+                        pass
+                else:
+                    # Store the temp directory path for cleanup
+                    context._temp_profile_dir = user_data_dir
                 self.active_contexts.append(context)
                 context._humanex_engine = engine_lower
                 # Log the launched browser's real version so the user can
@@ -6229,6 +6568,20 @@ class BrowserManager:
                 self.remove_context(context)
             if temp_dir:
                 shutil.rmtree(temp_dir, ignore_errors=True)
+            # Orbita W2: a failed persistent-profile launch releases
+            # the in-use lock so the profile can be started again — but
+            # the persistent dir itself is NEVER deleted here (it holds
+            # the user's cookies/session; only temp dirs are removed
+            # above). Guarded so a release failure never masks the
+            # real launch error below.
+            if profile_locked and profile_record is not None:
+                try:
+                    self._profile_contexts.pop(profile_record['id'], None)
+                    self._profile_registry.release(
+                        profile_record['id'], persistent_dir
+                    )
+                except Exception:
+                    pass
             # Remember the real reason: execute_single_profile only
             # logs "Failed to create browser context" — without this
             # the slot loop (and the user) never sees WHY.
@@ -6301,6 +6654,11 @@ class BrowserManager:
                     # Get temp directory before closing
                     temp_dir = getattr(context, '_temp_profile_dir', None)
                     await context.close()
+                    # Orbita W2: a persistent profile's in-use lock is
+                    # freed when its context closes. (Temp dirs are
+                    # removed below; persistent dirs never are — they
+                    # are only removed by an explicit profile Delete.)
+                    self._release_profile_for_context(context)
                     # Clean up temp profile directory after closing
                     if temp_dir and temp_dir.exists():
                         try:
@@ -6391,7 +6749,7 @@ class BrowserManager:
                     # Close each context without waiting
                     task = asyncio.create_task(context.close())
                     close_tasks.append(task)
-                    task_temp_dirs.append((task, temp_dir))
+                    task_temp_dirs.append((task, temp_dir, context))
                 except (PlaywrightError, PlaywrightTimeoutError) as close_error:
                     self.log_manager.log(f'⚠ Force-close task creation failed: {close_error}', 'WARNING')
 
@@ -6429,7 +6787,12 @@ class BrowserManager:
             # running (or was cancelled mid-close) keeps its dir: on
             # Windows a live Chrome holds those files, so deleting
             # them now would silently fail and leak the dir anyway.
-            for task, temp_dir in task_temp_dirs:
+            # Orbita W2: the same finished-task rule frees a persistent
+            # profile's in-use lock — a still-running browser keeps its
+            # lock (and its dir), exactly like a temp dir above.
+            for task, temp_dir, _task_context in task_temp_dirs:
+                if task.done() and not task.cancelled():
+                    self._release_profile_for_context(_task_context)
                 if not temp_dir or not temp_dir.exists():
                     continue
                 if not task.done() or task.cancelled():
@@ -13698,6 +14061,178 @@ def _format_license_expiry(expires_at):
     return match.group(1) if match else None
 
 
+class ProfileEditDialog(QDialog):
+    """Create / edit one persistent browser profile (Orbita W2).
+
+    Plain form, no decorative controls: name, engine, platform, locale,
+    timezone, resolution (0 = unset), user agent (blank = auto-pick) and
+    one proxy line (blank = no proxy). The proxy line is validated with
+    the real ProxyManager parser — the same parser the Proxy tab uses —
+    so a line the proxy list would reject is rejected here too. An
+    explicit scheme is required (``http://host:port``): a scheme-less
+    profile proxy cannot launch (see profile_proxy_to_playwright).
+    ``get_values()`` returns the store kwargs, or None when cancelled.
+    """
+
+    def __init__(self, parent=None, record=None):
+        super().__init__(parent)
+        self.setWindowTitle('Edit Profile' if record else 'New Profile')
+        self.setModal(True)
+        self._values = None
+        layout = QVBoxLayout(self)
+
+        form = QFormLayout()
+        self.name_input = QLineEdit()
+        self.name_input.setPlaceholderText('e.g. Work US')
+        form.addRow('Name:', self.name_input)
+
+        self.engine_combo = QComboBox()
+        self.engine_combo.addItems(['Chromium', 'Firefox', 'Orbita'])
+        form.addRow('Browser:', self.engine_combo)
+
+        self.platform_combo = QComboBox()
+        self.platform_combo.addItems(['desktop', 'android', 'tablet'])
+        form.addRow('Device:', self.platform_combo)
+
+        self.locale_input = QLineEdit()
+        self.locale_input.setPlaceholderText('en-US')
+        form.addRow('Locale:', self.locale_input)
+
+        self.timezone_input = QLineEdit()
+        self.timezone_input.setPlaceholderText('America/New_York (blank = proxy/system)')
+        form.addRow('Timezone:', self.timezone_input)
+
+        res_layout = QHBoxLayout()
+        self.width_spin = QSpinBox()
+        self.width_spin.setRange(0, 7680)
+        self.height_spin = QSpinBox()
+        self.height_spin.setRange(0, 4320)
+        res_layout.addWidget(self.width_spin)
+        res_layout.addWidget(QLabel('x'))
+        res_layout.addWidget(self.height_spin)
+        res_layout.addWidget(QLabel('(0 = device default)'))
+        form.addRow('Resolution:', res_layout)
+
+        self.user_agent_input = QLineEdit()
+        self.user_agent_input.setPlaceholderText('Blank = pick automatically per launch')
+        form.addRow('User agent:', self.user_agent_input)
+
+        self.proxy_input = QLineEdit()
+        self.proxy_input.setPlaceholderText('http://user:pass@host:port (blank = no proxy)')
+        form.addRow('Proxy:', self.proxy_input)
+        layout.addLayout(form)
+
+        hint = QLabel(
+            'The proxy needs an explicit scheme (http/https/socks5/socks4). '
+            'Its cookies, storage and session live in the profile folder and '
+            'survive restarts; Reset wipes them.'
+        )
+        hint.setWordWrap(True)
+        hint.setStyleSheet('color: #64748b; font-size: 12px;')
+        layout.addWidget(hint)
+
+        buttons = QHBoxLayout()
+        buttons.addStretch()
+        ok_btn = QPushButton('Save')
+        ok_btn.clicked.connect(self._on_save)
+        cancel_btn = QPushButton('Cancel')
+        cancel_btn.clicked.connect(self.reject)
+        buttons.addWidget(ok_btn)
+        buttons.addWidget(cancel_btn)
+        layout.addLayout(buttons)
+
+        if record is not None:
+            self.name_input.setText(str(record.get('name', '')))
+            settings = record.get('browser_settings') or {}
+            engine = str(settings.get('engine', 'Chromium'))
+            if engine in ('Chromium', 'Firefox', 'Orbita'):
+                self.engine_combo.setCurrentText(engine)
+            platform = str(settings.get('platform', 'desktop'))
+            if platform in ('desktop', 'android', 'tablet'):
+                self.platform_combo.setCurrentText(platform)
+            self.locale_input.setText(str(record.get('locale', 'en-US')))
+            self.timezone_input.setText(str(record.get('timezone', '')))
+            resolution = record.get('resolution') or {}
+            self.width_spin.setValue(int(resolution.get('width', 0) or 0))
+            self.height_spin.setValue(int(resolution.get('height', 0) or 0))
+            self.user_agent_input.setText(str(record.get('user_agent', '')))
+            proxy = record.get('proxy') or {}
+            if proxy.get('server'):
+                text = str(proxy['server'])
+                if proxy.get('username'):
+                    # Rebuild the entered form (user:pass@host) so the
+                    # user sees — and can edit — the full proxy line.
+                    scheme, _, rest = text.partition('://')
+                    host = rest.rsplit('@', 1)[-1] if '@' in rest else rest
+                    auth = f"{proxy['username']}:{proxy.get('password', '')}@"
+                    text = f'{scheme}://{auth}{host}' if scheme else f'{auth}{host}'
+                self.proxy_input.setText(text)
+
+    def _on_save(self) -> None:
+        name = self.name_input.text().strip()
+        if not name:
+            QMessageBox.warning(self, 'Check input', 'Give the profile a name.')
+            return
+        proxy = None
+        proxy_text = self.proxy_input.text().strip()
+        if proxy_text:
+            parsed = ProxyManager().parse_proxy_list(proxy_text)
+            if not parsed:
+                QMessageBox.warning(
+                    self, 'Check input',
+                    'That proxy line could not be parsed. Use one line like '
+                    'http://user:pass@host:port (see the Proxy tab formats).',
+                )
+                return
+            if len(parsed) > 1:
+                QMessageBox.warning(
+                    self, 'Check input',
+                    'One proxy line per profile, please — the first line would '
+                    'be kept and the rest silently dropped.',
+                )
+                return
+            if '://' not in str(parsed[0].get('server', '')):
+                # Fail fast here: a scheme-less profile proxy is refused
+                # at launch (no probe step resolves the scheme), so
+                # accepting it now would only fail later, silently.
+                QMessageBox.warning(
+                    self, 'Check input',
+                    'Give the proxy an explicit scheme, e.g. '
+                    'http://host:port — a scheme-less proxy cannot launch '
+                    'a profile (its type is never guessed).',
+                )
+                return
+            proxy = parsed[0]
+        width = self.width_spin.value()
+        height = self.height_spin.value()
+        resolution = None
+        if width > 0 and height > 0:
+            resolution = {'width': width, 'height': height}
+        elif width > 0 or height > 0:
+            QMessageBox.warning(
+                self, 'Check input',
+                'Set both resolution width and height, or leave both at 0.',
+            )
+            return
+        self._values = {
+            'name': name,
+            'proxy': proxy,
+            'browser_settings': {
+                'engine': self.engine_combo.currentText(),
+                'platform': self.platform_combo.currentText(),
+            },
+            'locale': self.locale_input.text().strip() or 'en-US',
+            'timezone': self.timezone_input.text().strip(),
+            'resolution': resolution,
+            'user_agent': self.user_agent_input.text().strip(),
+        }
+        self.accept()
+
+    def get_values(self):
+        """Store kwargs from an accepted dialog, else None."""
+        return self._values
+
+
 class AppGUI(QMainWindow):
     """Main application GUI."""
     
@@ -13773,6 +14308,15 @@ class AppGUI(QMainWindow):
         self._run_stats_timer = None
         # Create a reusable proxy manager for counting
         self._proxy_count_manager = ProxyManager()
+        # Orbita W2: persistent browser profiles. The store is the
+        # same JSON file BrowserManager reads (mtime-fresh, so the two
+        # instances never go stale on each other); the registry is the
+        # in-use lock the tab consults for status/start/stop.
+        # _profile_session holds a running preview session, if any:
+        # {'profile_id', 'name', 'thread', 'worker', 'stop_event'}.
+        self.profile_store = ProfileStore()
+        self._profile_registry = ActiveProfileRegistry()
+        self._profile_session = None
         # Initialize storage for imported useragents and cookies
         self.imported_useragents = []
         self.imported_cookies = []
@@ -14555,7 +15099,8 @@ class AppGUI(QMainWindow):
             ('🧩 RPA Script Creator', 3),
             ('🎮 Control', 4),
             ('📋 Logs', 5),
-            ('⬇️ Downloads', 6)
+            ('⬇️ Downloads', 6),
+            ('👤 Browser Profiles', 7)
         ]
         
         section_labels = {0: 'SETUP', 4: 'RUN', 6: 'SYSTEM'}
@@ -14638,6 +15183,7 @@ class AppGUI(QMainWindow):
         self.stacked_widget.addWidget(self.create_control_tab())
         self.stacked_widget.addWidget(self.create_logs_tab())
         self.stacked_widget.addWidget(self.create_downloads_tab())
+        self.stacked_widget.addWidget(self.create_profiles_tab())
         
         # The content fills the available width (Round 12): the old
         # ~1200px cap + centring stretches left up to ~1600px of dead
@@ -16669,6 +17215,427 @@ class AppGUI(QMainWindow):
             if not self._is_run_active():
                 self._set_status_pill(
                     'error', '● Setup needed — download browsers')
+
+    # ========================================================================
+    # ORBITA W2 — BROWSER PROFILES TAB
+    # ========================================================================
+    # Persistent named profiles: each keeps its own user-data dir
+    # (cookies/storage/session survive restarts), proxy, browser
+    # settings, locale, timezone, resolution and user agent. The tab is
+    # the store's GUI: every button does a real store/registry action.
+    # Start opens the selected profile's browser as a preview session —
+    # it claims the single lifecycle slot until Stop, so it can never
+    # overlap an automation run (see _ProfileSessionWorker).
+    # ========================================================================
+
+    def create_profiles_tab(self) -> QWidget:
+        """Create the Browser Profiles tab (Orbita W2)."""
+        scroll_area = QScrollArea()
+        scroll_area.setWidgetResizable(True)
+        content = QWidget()
+        layout = QVBoxLayout(content)
+
+        section_title = QLabel('Browser Profiles')
+        section_title.setStyleSheet('font-size: 18px; font-weight: bold;')
+        layout.addWidget(section_title)
+        section_subtitle = QLabel(
+            'Persistent browser identities. Each profile keeps its own cookies, '
+            'storage and session in its own folder — they survive restarts. '
+            'Start opens the profile browser (it holds the automation slot until Stop).'
+        )
+        section_subtitle.setWordWrap(True)
+        section_subtitle.setStyleSheet('color: #64748b; font-size: 12px;')
+        layout.addWidget(section_subtitle)
+
+        # Search + filter row.
+        filter_layout = QHBoxLayout()
+        self.profile_search_input = QLineEdit()
+        self.profile_search_input.setPlaceholderText('Search profiles (name, locale, timezone, proxy)…')
+        self.profile_search_input.textChanged.connect(self._refresh_profile_list)
+        filter_layout.addWidget(self.profile_search_input)
+        self.profile_filter_combo = QComboBox()
+        self.profile_filter_combo.addItems([
+            'All profiles', 'Idle', 'In use', 'With proxy', 'Without proxy',
+        ])
+        self.profile_filter_combo.currentIndexChanged.connect(self._refresh_profile_list)
+        filter_layout.addWidget(self.profile_filter_combo)
+        layout.addLayout(filter_layout)
+
+        self.profile_list_widget = QListWidget()
+        self.profile_list_widget.setMinimumHeight(220)
+        self.profile_list_widget.currentItemChanged.connect(self._on_profile_selected)
+        self.profile_list_widget.itemDoubleClicked.connect(lambda _item: self._profile_edit())
+        layout.addWidget(self.profile_list_widget)
+
+        self.profile_detail_label = QLabel('Select a profile to see its details.')
+        self.profile_detail_label.setWordWrap(True)
+        self.profile_detail_label.setStyleSheet('color: #475569; font-size: 12px;')
+        layout.addWidget(self.profile_detail_label)
+
+        # Every button below does a real action — no decorative buttons.
+        buttons_layout = QHBoxLayout()
+        self.profile_new_btn = QPushButton('New')
+        self.profile_new_btn.clicked.connect(self._profile_new)
+        buttons_layout.addWidget(self.profile_new_btn)
+        self.profile_edit_btn = QPushButton('Edit')
+        self.profile_edit_btn.clicked.connect(self._profile_edit)
+        buttons_layout.addWidget(self.profile_edit_btn)
+        self.profile_clone_btn = QPushButton('Clone')
+        self.profile_clone_btn.clicked.connect(self._profile_clone)
+        buttons_layout.addWidget(self.profile_clone_btn)
+        self.profile_delete_btn = QPushButton('Delete')
+        self.profile_delete_btn.clicked.connect(self._profile_delete)
+        buttons_layout.addWidget(self.profile_delete_btn)
+        self.profile_import_btn = QPushButton('Import')
+        self.profile_import_btn.clicked.connect(self._profile_import)
+        buttons_layout.addWidget(self.profile_import_btn)
+        self.profile_export_btn = QPushButton('Export')
+        self.profile_export_btn.clicked.connect(self._profile_export)
+        buttons_layout.addWidget(self.profile_export_btn)
+        self.profile_reset_btn = QPushButton('Reset')
+        self.profile_reset_btn.clicked.connect(self._profile_reset)
+        buttons_layout.addWidget(self.profile_reset_btn)
+        self.profile_start_btn = QPushButton('Start')
+        self.profile_start_btn.clicked.connect(self._profile_start)
+        buttons_layout.addWidget(self.profile_start_btn)
+        self.profile_stop_btn = QPushButton('Stop')
+        self.profile_stop_btn.clicked.connect(self._profile_stop)
+        buttons_layout.addWidget(self.profile_stop_btn)
+        buttons_layout.addStretch()
+        layout.addLayout(buttons_layout)
+
+        layout.addStretch()
+        scroll_area.setWidget(content)
+        self._refresh_profile_list()
+        return scroll_area
+
+    def _selected_profile_id(self):
+        """Id of the selected profile, or None."""
+        item = getattr(self, 'profile_list_widget', None)
+        if item is None:
+            return None
+        current = item.currentItem()
+        if current is None:
+            return None
+        return current.data(Qt.UserRole)
+
+    def _selected_profile(self):
+        """Selected profile record, or None."""
+        profile_id = self._selected_profile_id()
+        if not profile_id:
+            return None
+        return self.profile_store.get_profile(profile_id)
+
+    def _refresh_profile_list(self) -> None:
+        """Rebuild the profile list from the store (search + filter applied)."""
+        list_widget = getattr(self, 'profile_list_widget', None)
+        if list_widget is None:
+            return
+        selected_id = self._selected_profile_id()
+        query = self.profile_search_input.text().strip()
+        profiles = self.profile_store.search_profiles(query)
+        filter_text = self.profile_filter_combo.currentText()
+        if filter_text in ('Idle', 'In use'):
+            wanted = 'in_use' if filter_text == 'In use' else 'idle'
+            profiles = [
+                rec for rec in profiles
+                if self.profile_store.profile_status(
+                    rec['id'], registry=self._profile_registry
+                )['in_use'] == (wanted == 'in_use')
+            ]
+        elif filter_text == 'With proxy':
+            profiles = [rec for rec in profiles if rec.get('proxy')]
+        elif filter_text == 'Without proxy':
+            profiles = [rec for rec in profiles if not rec.get('proxy')]
+        list_widget.clear()
+        for record in profiles:
+            status = self.profile_store.profile_status(
+                record['id'], registry=self._profile_registry
+            )
+            state = '● In use' if status['in_use'] else '○ Idle'
+            proxy = record.get('proxy') or {}
+            # Proxy text shows host:port only — never credentials.
+            proxy_text = 'no proxy'
+            if proxy.get('server'):
+                server = str(proxy['server'])
+                if '://' in server:
+                    _scheme, _rest = server.split('://', 1)
+                    server = _rest
+                if '@' in server:
+                    server = server.rsplit('@', 1)[1]
+                proxy_text = f'proxy {server}'
+            settings = record.get('browser_settings') or {}
+            item = QListWidgetItem(
+                f"{record['name']} — {state} · "
+                f"{settings.get('engine', 'Chromium')}/{settings.get('platform', 'desktop')} · "
+                f"{record.get('locale', '')} · {proxy_text}"
+            )
+            item.setData(Qt.UserRole, record['id'])
+            list_widget.addItem(item)
+            if record['id'] == selected_id:
+                list_widget.setCurrentItem(item)
+        self._update_profile_buttons()
+
+    def _update_profile_buttons(self) -> None:
+        """Enable/disable profile buttons for the current selection/session."""
+        has_selection = self._selected_profile_id() is not None
+        session = getattr(self, '_profile_session', None)
+        session_active = session is not None
+        session_profile = session.get('profile_id') if session else None
+        self.profile_edit_btn.setEnabled(has_selection and not session_active)
+        self.profile_clone_btn.setEnabled(has_selection)
+        self.profile_delete_btn.setEnabled(
+            has_selection and self._selected_profile_id() != session_profile
+        )
+        self.profile_export_btn.setEnabled(has_selection)
+        self.profile_reset_btn.setEnabled(
+            has_selection and self._selected_profile_id() != session_profile
+        )
+        self.profile_start_btn.setEnabled(has_selection and not session_active)
+        self.profile_stop_btn.setEnabled(
+            session_active and self._selected_profile_id() == session_profile
+        )
+
+    def _on_profile_selected(self, current, _previous=None) -> None:
+        """Show the selected profile's details (never its proxy password)."""
+        detail = getattr(self, 'profile_detail_label', None)
+        if detail is None:
+            return
+        record = self._selected_profile()
+        if record is None:
+            detail.setText('Select a profile to see its details.')
+            self._update_profile_buttons()
+            return
+        status = self.profile_store.profile_status(
+            record['id'], registry=self._profile_registry
+        )
+        settings = record.get('browser_settings') or {}
+        resolution = record.get('resolution') or {}
+        res_text = (
+            f"{resolution.get('width')}x{resolution.get('height')}"
+            if resolution.get('width') else 'device default'
+        )
+        metadata = record.get('metadata') or {}
+        detail.setText(
+            f"Name: {record['name']}\n"
+            f"Status: {'● In use' if status['in_use'] else '○ Idle'}\n"
+            f"Browser: {settings.get('engine', 'Chromium')} / {settings.get('platform', 'desktop')}\n"
+            f"Locale: {record.get('locale', '')} · Timezone: {record.get('timezone') or 'proxy/system'} · "
+            f"Resolution: {res_text}\n"
+            f"User agent: {record.get('user_agent') or 'auto-pick'}\n"
+            f"Proxy: {status['proxy'] or 'none'}\n"
+            f"Data folder: {record.get('user_data_dir', '')}\n"
+            f"Created: {metadata.get('created', '—')} · Last used: {metadata.get('last_used') or 'never'}"
+        )
+        self._update_profile_buttons()
+
+    def _profile_new(self) -> None:
+        dialog = ProfileEditDialog(self)
+        if dialog.exec() != QDialog.Accepted:
+            return
+        values = dialog.get_values()
+        try:
+            record = self.profile_store.create_profile(**values)
+        except ProfileValidationError as exc:
+            QMessageBox.warning(self, 'Cannot create profile', str(exc))
+            return
+        self._refresh_profile_list()
+        self.statusBar().showMessage(f"Profile '{record['name']}' created.", 5000)
+
+    def _profile_edit(self) -> None:
+        record = self._selected_profile()
+        if record is None:
+            return
+        dialog = ProfileEditDialog(self, record=record)
+        if dialog.exec() != QDialog.Accepted:
+            return
+        values = dialog.get_values()
+        try:
+            updated = self.profile_store.update_profile(record['id'], **values)
+        except (ProfileValidationError, ProfileNotFoundError) as exc:
+            QMessageBox.warning(self, 'Cannot save profile', str(exc))
+            return
+        self._refresh_profile_list()
+        self.statusBar().showMessage(f"Profile '{updated['name']}' saved.", 5000)
+
+    def _profile_clone(self) -> None:
+        record = self._selected_profile()
+        if record is None:
+            return
+        try:
+            clone = self.profile_store.clone_profile(record['id'])
+        except ProfileNotFoundError as exc:
+            QMessageBox.warning(self, 'Cannot clone profile', str(exc))
+            return
+        self._refresh_profile_list()
+        self.statusBar().showMessage(
+            f"Profile '{clone['name']}' cloned (fresh empty browser data).", 5000
+        )
+
+    def _profile_delete(self) -> None:
+        record = self._selected_profile()
+        if record is None:
+            return
+        reply = QMessageBox.question(
+            self, 'Delete profile',
+            f"Delete profile '{record['name']}'?\n\nIts browser data folder "
+            '(cookies, storage, session) will be deleted too. This cannot be undone.',
+            QMessageBox.Yes | QMessageBox.No,
+        )
+        if reply != QMessageBox.Yes:
+            return
+        try:
+            self.profile_store.delete_profile(
+                record['id'], delete_data=True, registry=self._profile_registry
+            )
+        except ProfileInUseError as exc:
+            QMessageBox.warning(self, 'Profile is running', str(exc))
+            return
+        except ProfileNotFoundError as exc:
+            QMessageBox.warning(self, 'Cannot delete profile', str(exc))
+            return
+        self._refresh_profile_list()
+        self.statusBar().showMessage(f"Profile '{record['name']}' deleted.", 5000)
+
+    def _profile_import(self) -> None:
+        path, _selected = QFileDialog.getOpenFileName(
+            self, 'Import profile', '', 'Profile JSON (*.json)'
+        )
+        if not path:
+            return
+        try:
+            record = self.profile_store.import_from_file(Path(path))
+        except ProfileValidationError as exc:
+            QMessageBox.warning(self, 'Cannot import profile', str(exc))
+            return
+        self._refresh_profile_list()
+        self.statusBar().showMessage(
+            f"Profile '{record['name']}' imported (new folder, new id).", 5000
+        )
+
+    def _profile_export(self) -> None:
+        record = self._selected_profile()
+        if record is None:
+            return
+        default_name = f"{record['name']}.json"
+        path, _selected = QFileDialog.getSaveFileName(
+            self, 'Export profile', default_name, 'Profile JSON (*.json)'
+        )
+        if not path:
+            return
+        try:
+            self.profile_store.export_to_file(record['id'], Path(path))
+        except (ProfileNotFoundError, OSError) as exc:
+            QMessageBox.warning(self, 'Cannot export profile', str(exc))
+            return
+        self.statusBar().showMessage(f"Profile '{record['name']}' exported.", 5000)
+
+    def _profile_reset(self) -> None:
+        record = self._selected_profile()
+        if record is None:
+            return
+        reply = QMessageBox.question(
+            self, 'Reset profile',
+            f"Reset profile '{record['name']}'?\n\nIts browser data (cookies, "
+            'storage, session) will be wiped. Settings are kept.',
+            QMessageBox.Yes | QMessageBox.No,
+        )
+        if reply != QMessageBox.Yes:
+            return
+        try:
+            self.profile_store.reset_profile(
+                record['id'], registry=self._profile_registry
+            )
+        except ProfileInUseError as exc:
+            QMessageBox.warning(self, 'Profile is running', str(exc))
+            return
+        except ProfileNotFoundError as exc:
+            QMessageBox.warning(self, 'Cannot reset profile', str(exc))
+            return
+        self._refresh_profile_list()
+        self.statusBar().showMessage(f"Profile '{record['name']}' reset.", 5000)
+
+    def _profile_start(self) -> None:
+        """Open the selected profile's browser as a preview session."""
+        record = self._selected_profile()
+        if record is None:
+            return
+        if getattr(self, '_profile_session', None) is not None:
+            QMessageBox.information(
+                self, 'Profile session active',
+                'A profile browser is already open. Stop it before starting another.',
+            )
+            return
+        # Claim the single lifecycle slot (IDLE -> STARTING). The
+        # worker confirms it (STARTING -> RUNNING) before launching,
+        # and the finished handler releases it — exactly the
+        # automation run's two-step claim, so a session and a run can
+        # never overlap.
+        ok, reason = self.lifecycle.request_start()
+        if not ok:
+            QMessageBox.warning(self, 'Cannot start profile', reason)
+            return
+        stop_event = threading.Event()
+        thread = QThread(self)
+        worker = _ProfileSessionWorker(
+            record, self.log_manager, self.lifecycle, stop_event
+        )
+        worker.moveToThread(thread)
+        thread.started.connect(worker.run)
+        worker.status.connect(lambda message: self.statusBar().showMessage(message, 5000))
+        worker.finished.connect(self._on_profile_session_finished)
+        worker.finished.connect(thread.quit)
+        worker.finished.connect(worker.deleteLater)
+        thread.finished.connect(thread.deleteLater)
+        self._profile_session = {
+            'profile_id': record['id'],
+            'name': record['name'],
+            'thread': thread,
+            'worker': worker,
+            'stop_event': stop_event,
+        }
+        thread.start()
+        self._set_status_pill('running', f"● Profile '{record['name']}' open")
+        self._refresh_profile_list()
+        self.statusBar().showMessage(f"Opening profile '{record['name']}'…", 5000)
+
+    def _profile_stop(self) -> None:
+        """Close the running profile browser (the worker does the closing)."""
+        session = getattr(self, '_profile_session', None)
+        if session is None:
+            return
+        self.profile_stop_btn.setEnabled(False)
+        self.statusBar().showMessage(
+            f"Closing profile '{session['name']}'…", 5000
+        )
+        session['stop_event'].set()
+
+    def _on_profile_session_finished(self, ok: bool, message: str) -> None:
+        """Release the lifecycle slot after a profile session ends.
+
+        Runs on the GUI thread via the worker's queued finished signal,
+        after the worker thread closed the browser and the driver — the
+        same ordering automation_finished() uses (browsers closed
+        first, slot released second). Idempotent: a second call (e.g.
+        from closeEvent) finds the phase already IDLE.
+        """
+        session = getattr(self, '_profile_session', None)
+        self._profile_session = None
+        try:
+            self.lifecycle.request_stop()
+        except Exception:
+            pass
+        try:
+            self.lifecycle.confirm_stopped()
+        except Exception:
+            pass
+        if not ok:
+            QMessageBox.warning(self, 'Profile session', message)
+            self._set_status_pill('error', '● Profile failed to open')
+        else:
+            self._set_status_pill('ready', '● Ready')
+        self.statusBar().showMessage(message, 5000)
+        self._refresh_profile_list()
 
     def start_automation(self):
         """Start the automation process."""
@@ -18838,6 +19805,43 @@ class AppGUI(QMainWindow):
     def closeEvent(self, event):
         """Handle application close."""
         self._save_ad_selectors_settings()
+        # Orbita W2: a running profile session holds the single
+        # lifecycle slot — stop it first (same quit+wait pattern as
+        # the browser-setup thread below) so closing the window never
+        # leaves a Chromium window or a claimed slot behind. The
+        # session's finished handler is disconnected here: closeEvent
+        # releases the slot itself below, and the handler's UI work
+        # (pill, list refresh) must not run during teardown.
+        session = getattr(self, '_profile_session', None)
+        if session is not None:
+            try:
+                worker = session.get('worker')
+                if worker is not None:
+                    try:
+                        worker.finished.disconnect(self._on_profile_session_finished)
+                    except (RuntimeError, TypeError):
+                        pass
+                session['stop_event'].set()
+                thread = session.get('thread')
+                if thread is not None:
+                    try:
+                        if isValid(thread) and thread.isRunning():
+                            if not thread.wait(5000):
+                                thread.terminate()
+                                thread.wait(5000)
+                    except RuntimeError:
+                        pass
+            except Exception:
+                pass
+            try:
+                self.lifecycle.request_stop()
+            except Exception:
+                pass
+            try:
+                self.lifecycle.confirm_stopped()
+            except Exception:
+                pass
+            self._profile_session = None
         # Full sweep B12: never destroy a running QThread — quit + wait
         # the browser-setup thread before teardown so closing the window
         # mid-check exits cleanly instead of aborting with
