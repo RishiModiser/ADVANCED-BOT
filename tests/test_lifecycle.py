@@ -486,6 +486,88 @@ async def test_slot_launch_guard():
     check("guard empty after failed + retried launch", worker3.process_manager.in_flight == set())
 
 
+async def test_create_context_for_slot_call_shape():
+    """P3 regression (master-repair PR-1): every _create_context_for_slot
+    call site must pass the slot number as the ONLY positional argument.
+
+    The definition is ``(self, slot_num, **kwargs)`` — a second positional
+    (``platform``) raises ``TypeError: ... takes 2 positional arguments
+    but 3 were given`` on every non-RPA launch. The old wiring check only
+    counted call sites (== 3), so the regression passed the suite.
+    AST-parsed from the real source; run against fakes, never app code.
+    """
+    tree = ast.parse(MAIN_SRC)
+
+    definition = None
+    create_context_params = None
+    call_sites = []
+    for node in ast.walk(tree):
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            if node.name == "_create_context_for_slot" and definition is None:
+                definition = node
+            if node.name == "create_context" and create_context_params is None:
+                create_context_params = {
+                    a.arg for a in node.args.posonlyargs + node.args.args
+                } - {"self"}
+        if isinstance(node, ast.Call):
+            func = node.func
+            if isinstance(func, ast.Attribute) and func.attr == "_create_context_for_slot":
+                call_sites.append(node)
+
+    check("definition of _create_context_for_slot exists", definition is not None)
+    if definition is not None:
+        positional = [a.arg for a in definition.args.posonlyargs + definition.args.args]
+        check(
+            "definition takes exactly (self, slot_num) positionally",
+            positional == ["self", "slot_num"],
+            str(positional),
+        )
+        check(
+            "definition accepts the rest only as **kwargs",
+            definition.args.vararg is None and definition.args.kwarg is not None,
+        )
+    check("exactly 3 _create_context_for_slot call sites", len(call_sites) == 3, str(len(call_sites)))
+    for i, call in enumerate(call_sites, start=1):
+        check(
+            f"call site {i} (line {call.lineno}): slot number is the only positional",
+            len(call.args) == 1,
+            f"{len(call.args)} positional arg(s)",
+        )
+        if create_context_params is not None:
+            unknown = sorted(
+                kw.arg for kw in call.keywords if kw.arg is not None and kw.arg not in create_context_params
+            )
+            check(
+                f"call site {i} (line {call.lineno}): keywords match create_context signature",
+                not unknown,
+                f"unknown keyword(s): {unknown}",
+            )
+
+    # Functional proof on the REAL extracted method (fake browser manager):
+    # the keyword shape used at the fixed sites launches; the old
+    # two-positional shape raises the exact TypeError the bug produced.
+    Worker = make_worker_class()
+    worker = Worker()
+    launched = await worker._create_context_for_slot(
+        1,
+        platform="windows",
+        proxy_override=None,
+        engine="Chromium",
+        window_bounds={"x": 0, "y": 0, "width": 800, "height": 600},
+        profile_fingerprint=None,
+    )
+    check("keyword call shape launches (real method, fake manager)", launched is not None)
+    try:
+        await worker._create_context_for_slot(1, "windows")
+        check("old two-positional call shape raises TypeError", False, "no error raised")
+    except TypeError as exc:
+        check(
+            "old two-positional call shape raises TypeError",
+            "takes 2 positional arguments but 3 were given" in str(exc),
+            str(exc),
+        )
+
+
 def test_wiring_present():
     """Static wiring checks: the GUI/worker actually consult the lifecycle."""
     checks = [
@@ -547,6 +629,8 @@ def main():
     asyncio.run(test_lifecycle_restart_gateway())
     print("== per-slot launch guard (fake browser manager) ==")
     asyncio.run(test_slot_launch_guard())
+    print("== _create_context_for_slot call shape (P3 regression) ==")
+    asyncio.run(test_create_context_for_slot_call_shape())
     print("== static wiring checks ==")
     test_wiring_present()
     print()
