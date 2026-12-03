@@ -13,6 +13,7 @@ import random
 import re
 import time
 import logging
+import logging.handlers
 import math
 import asyncio
 import uuid
@@ -583,12 +584,29 @@ class LogManager:
         Logging is configured exactly once per process (module-level guard):
         constructing a second LogManager reuses the existing handlers instead
         of calling basicConfig again and stacking duplicate FileHandlers.
+
+        Sweep B2/B4/B15 + startup B8: the automation log is now a
+        RotatingFileHandler (5 MB x 3 backups) instead of an unbounded
+        FileHandler; the file handler logs at DEBUG (DEBUG entries used
+        to be written as INFO); and setup never aborts startup — an
+        unwritable app-data dir falls back to %TEMP%, then to console
+        only. Any leftover root FileHandler pointing at startup.log
+        (pre-fix startup diagnostics) is removed so the startup log
+        stops duplicating the automation log.
         """
         global _LOGGING_CONFIGURED, _LOG_FILE_HANDLER, _LOG_STREAM_HANDLER
-        log_dir = app_data_path('logs')
-        log_dir.mkdir(exist_ok=True)
-
-        log_file = log_dir / f'automation_{datetime.now().strftime("%Y%m%d_%H%M%S")}.log'
+        try:
+            log_dir = app_data_path('logs')
+            log_dir.mkdir(exist_ok=True)
+            log_file = log_dir / f'automation_{datetime.now().strftime("%Y%m%d_%H%M%S")}.log'
+        except OSError:
+            try:
+                log_dir = Path(tempfile.gettempdir()) / 'HumanexBot' / 'logs'
+                log_dir.mkdir(parents=True, exist_ok=True)
+                log_file = log_dir / f'automation_{datetime.now().strftime("%Y%m%d_%H%M%S")}.log'
+            except OSError:
+                log_dir = None
+                log_file = None
 
         # Round 23: old log files are never deleted (user request) —
         # the folder grows by one file per launch. Print its path once
@@ -603,14 +621,35 @@ class LogManager:
             return
 
         formatter = logging.Formatter('%(asctime)s [%(levelname)s] %(message)s')
-        file_handler = logging.FileHandler(log_file, encoding='utf-8')
-        file_handler.setFormatter(formatter)
+        root_logger = logging.getLogger()
+        # Drop any pre-fix startup.log root handler: startup diagnostics
+        # now have their own non-propagating logger, and a leftover root
+        # handler would duplicate every automation line into startup.log.
+        for _handler in list(root_logger.handlers):
+            if isinstance(_handler, logging.FileHandler):
+                try:
+                    if str(getattr(_handler, 'baseFilename', '')).endswith('startup.log'):
+                        root_logger.removeHandler(_handler)
+                        _handler.close()
+                except Exception:
+                    pass
+        file_handler = None
+        if log_file is not None:
+            try:
+                file_handler = logging.handlers.RotatingFileHandler(
+                    log_file, maxBytes=5 * 1024 * 1024, backupCount=3,
+                    encoding='utf-8')
+                file_handler.setFormatter(formatter)
+                file_handler.setLevel(logging.DEBUG)
+            except OSError:
+                file_handler = None
         stream_handler = logging.StreamHandler()
         stream_handler.setFormatter(formatter)
+        stream_handler.setLevel(logging.INFO)
 
-        root_logger = logging.getLogger()
-        root_logger.setLevel(logging.INFO)
-        root_logger.addHandler(file_handler)
+        root_logger.setLevel(logging.DEBUG)
+        if file_handler is not None:
+            root_logger.addHandler(file_handler)
         root_logger.addHandler(stream_handler)
 
         _LOG_FILE_HANDLER = file_handler
@@ -653,11 +692,18 @@ class LogManager:
             if len(self.logs) > self.max_logs:
                 self.logs.pop(0)
         
-        # Log to file
+        # Log to file (sweep B15: DEBUG keeps its level instead of
+        # collapsing to INFO, and a log() after close() no longer raises
+        # AttributeError on a None file_logger).
+        if self.file_logger is None:
+            print(f'[{timestamp}] [{level}] {message}', file=sys.stderr)
+            return log_entry
         if level == 'ERROR':
             self.file_logger.error(message)
         elif level == 'WARNING':
             self.file_logger.warning(message)
+        elif level == 'DEBUG':
+            self.file_logger.debug(message)
         else:
             self.file_logger.info(message)
         
@@ -5905,7 +5951,10 @@ class AutomationWorker(QObject):
     """Background worker for automation tasks."""
 
     log_signal = Signal(str)
-    finished_signal = Signal()
+    # Sweep B14: the run outcome travels with the finish signal
+    # ('clean' | 'stopped' | 'error', message) so a crashed run no
+    # longer shows the same "● Ready" as a clean finish.
+    finished_signal = Signal(str, str)
     # Sweep L4: (done, total) progress. Total is the proxy count when
     # proxies bound the run, else 0 (indeterminate). Signal + emission
     # only — no UI consumes it yet and none is invented here.
@@ -5924,6 +5973,7 @@ class AutomationWorker(QObject):
         self.config = config
         self.log_manager = log_manager
         self.running = False
+        self._run_error = None
         self.browser_manager = BrowserManager(log_manager)
         # Pass imported useragents and cookies to browser manager
         self.browser_manager.imported_useragents = config.get('imported_useragents', [])
@@ -10663,11 +10713,21 @@ class AutomationWorker(QObject):
                 await self.run_normal_mode()
             
         except Exception as e:
+            self._run_error = str(e)
             self.emit_log(f'Automation error: {e}', 'ERROR')
-        
+
         finally:
+            # Sweep B14: outcome is decided before running is cleared —
+            # a run that ended via stop() has running == False here,
+            # a clean run still has it True.
+            if self._run_error:
+                _outcome, _message = 'error', self._run_error
+            elif not self.running:
+                _outcome, _message = 'stopped', 'Stopped by user.'
+            else:
+                _outcome, _message = 'clean', ''
             self.running = False
-            self.finished_signal.emit()
+            self.finished_signal.emit(_outcome, _message)
     
     async def run_rpa_mode(self):
         """Execute RPA script mode with concurrent visible browsers that auto-restart.
@@ -12042,6 +12102,15 @@ class AppGUI(QMainWindow):
                 )
         self.automation_thread = None
         self.automation_worker = None
+        # Sweep B5/B14: run-generation counter — the stop watchdog only
+        # acts on the run it was armed for, and automation_finished()
+        # bumps it so a stale timer can never overwrite "● Ready".
+        self._run_generation = 0
+        self._stop_generation = -1
+        self._stop_armed_thread = None
+        self._stop_timeout_attempts = 0
+        self._run_log_start = 0
+        self._run_stats_timer = None
         # Create a reusable proxy manager for counting
         self._proxy_count_manager = ProxyManager()
         # Initialize storage for imported useragents and cookies
@@ -14352,6 +14421,12 @@ class AppGUI(QMainWindow):
         self.status_label.setProperty('status', 'ready')
         self.status_label.setMinimumHeight(50)
         status_layout.addWidget(self.status_label)
+        # Sweep B14: minimal live run counter (browsers running,
+        # profiles completed / errors so far in this run).
+        self.run_stats_label = QLabel('No run active.')
+        self.run_stats_label.setObjectName('hintLabel')
+        self.run_stats_label.setWordWrap(True)
+        status_layout.addWidget(self.run_stats_label)
         status_layout.addStretch()
         control_layout.addLayout(status_layout)
         
@@ -14518,9 +14593,14 @@ class AppGUI(QMainWindow):
 
         logs_layout.addWidget(self.log_display)
         
-        # Clear logs button
+        # Export / Clear logs buttons (sweep B13: there was no way
+        # to get the log out of the app for a bug report).
         log_actions = QHBoxLayout()
         log_actions.addStretch()
+        export_btn = QPushButton('💾 Export Logs')
+        export_btn.clicked.connect(self.export_logs)
+        export_btn.setProperty('primary', True)
+        log_actions.addWidget(export_btn)
         clear_btn = QPushButton('🧹 Clear Logs')
         clear_btn.clicked.connect(self.clear_logs)
         clear_btn.setProperty('danger-outline', True)
@@ -14953,6 +15033,9 @@ class AppGUI(QMainWindow):
             self._set_status_pill('running', '● Running…')
             
             # Create and start worker thread
+            self._run_generation += 1
+            self._run_log_start = len(getattr(self, '_log_entries', []))
+            self._start_run_stats_timer()
             self.automation_thread = QThread()
             self.automation_worker = AutomationWorker(config, self.log_manager)
             
@@ -15090,17 +15173,25 @@ class AppGUI(QMainWindow):
 
     def stop_automation(self):
         """Stop the automation process."""
+        # Sweep B5: Stop is single-shot — disable it on the first click
+        # so mashing it cannot re-arm the watchdog and reset the 30 s
+        # cap indefinitely. It is re-enabled only by automation_finished
+        # / the stop timeout.
+        if not getattr(self, 'stop_btn', None) or not self.stop_btn.isEnabled():
+            return
         if self.automation_worker:
+            self.stop_btn.setEnabled(False)
             self.automation_worker.stop()
             self.append_log('Stop requested...')
             # If the worker never finishes, automation_finished never fires
             # and Start would stay disabled forever — arm a fallback (P3-7).
             self._stop_timeout_attempts = 0
             self._stop_armed_thread = self.automation_thread
-            from PySide6.QtCore import QTimer
-            QTimer.singleShot(5000, self._on_stop_timeout)
+            self._stop_generation = self._run_generation
+            _generation = self._run_generation
+            QTimer.singleShot(5000, lambda: self._on_stop_timeout(_generation))
 
-    def _on_stop_timeout(self):
+    def _on_stop_timeout(self, generation=None):
         """UI fallback: re-enable Start once the old run has really stopped.
 
         Never re-enable Start while the old automation thread is still
@@ -15108,7 +15199,14 @@ class AppGUI(QMainWindow):
         run's windows. Re-arm the timer while the thread is alive (up to
         30 s); after that, keep Start disabled and tell the user to
         restart the app rather than risk a duplicate run.
+
+        Sweep B5: a timer armed for an older run generation does
+        nothing — if the worker finished normally, automation_finished
+        already set the pill to "● Ready" (and bumped the generation),
+        and this timer must not overwrite it with "● Stopped".
         """
+        if generation is not None and generation != getattr(self, '_run_generation', None):
+            return
         thread = getattr(self, 'automation_thread', None)
         armed = getattr(self, '_stop_armed_thread', None)
         if thread is not None and thread is not armed:
@@ -15123,8 +15221,7 @@ class AppGUI(QMainWindow):
                     'Stop is still in progress — waiting for the previous run to finish before Start can be used again.',
                     'WARNING',
                 )
-                from PySide6.QtCore import QTimer
-                QTimer.singleShot(5000, self._on_stop_timeout)
+                QTimer.singleShot(5000, lambda: self._on_stop_timeout(generation))
                 return
             self.log_manager.log(
                 'Stop timed out after 30 seconds — the previous run is still stopping. '
@@ -15138,11 +15235,25 @@ class AppGUI(QMainWindow):
         self.stop_btn.setEnabled(False)
         self._set_status_pill('stopped', '● Stopped')
 
-    def automation_finished(self):
-        """Handle automation completion."""
+    def automation_finished(self, outcome: str = 'clean', message: str = ''):
+        """Handle automation completion.
+
+        Sweep B14: the pill reflects the run outcome — a run that died
+        on error shows an error pill, a stopped run shows Stopped, and
+        only a clean finish shows Ready. Bumping the run generation
+        here also disarms any pending stop-timeout timer (B5).
+        """
+        self._run_generation += 1
+        self._stop_run_stats_timer()
         self.start_btn.setEnabled(True)
         self.stop_btn.setEnabled(False)
-        self._set_status_pill('ready', '● Ready')
+        if outcome == 'error':
+            self._set_status_pill('error', f'● Error — {message[:80]}' if message else '● Error')
+        elif outcome == 'stopped':
+            self._set_status_pill('stopped', '● Stopped')
+        else:
+            self._set_status_pill('ready', '● Ready')
+        self._update_run_stats()
 
         if self.automation_thread:
             self.automation_thread.quit()
@@ -15167,7 +15278,46 @@ class AppGUI(QMainWindow):
             self.automation_thread = None
 
         self.automation_worker = None
-    
+
+    def _start_run_stats_timer(self) -> None:
+        """Start the 2 s live-counter refresh for the Control tab (B14)."""
+        self._stop_run_stats_timer()
+        self._run_stats_timer = QTimer(self)
+        self._run_stats_timer.setInterval(2000)
+        self._run_stats_timer.timeout.connect(self._update_run_stats)
+        self._run_stats_timer.start()
+        self._update_run_stats()
+
+    def _stop_run_stats_timer(self) -> None:
+        timer = getattr(self, '_run_stats_timer', None)
+        if timer is not None:
+            timer.stop()
+            self._run_stats_timer = None
+
+    def _update_run_stats(self) -> None:
+        """Refresh the Control-tab live counter (sweep B14).
+
+        Browsers running comes from the worker's live context list;
+        completed / errors are counted from this run's log entries
+        (completed = "completed successfully" lines, errors = ERROR
+        lines since the run started).
+        """
+        label = getattr(self, 'run_stats_label', None)
+        if label is None:
+            return
+        worker = getattr(self, 'automation_worker', None)
+        if worker is None:
+            label.setText('No run active.')
+            return
+        browsers = len(getattr(worker, 'active_browsers', []) or [])
+        entries = getattr(self, '_log_entries', [])[getattr(self, '_run_log_start', 0):]
+        completed = sum(1 for _level, html_text in entries
+                        if 'completed successfully' in re.sub(r'<[^>]+>', '', html_text).lower())
+        errors = sum(1 for level, _html_text in entries if level == 'ERROR')
+        label.setText(
+            f'Browsers running: {browsers}  •  '
+            f'Profiles completed: {completed}  •  Errors: {errors}')
+
     def append_log(self, log_entry: str):
         """Append log to display with color coding."""
         # Readable on the white log background (P3-3): level colors are
@@ -15215,6 +15365,33 @@ class AppGUI(QMainWindow):
         if should_follow:
             scrollbar.setValue(scrollbar.maximum())
     
+    def export_logs(self):
+        """Export the currently filtered log entries to a file (sweep B13)."""
+        entries = getattr(self, '_log_entries', [])
+        visible = [(level, html_text) for level, html_text in entries
+                   if self._log_level_visible(level)]
+        if not visible:
+            QMessageBox.information(self, 'Export Logs', 'There are no log entries to export.')
+            return
+        file_path, _ = QFileDialog.getSaveFileName(
+            self, 'Export Logs', 'humanexbot-logs.txt',
+            'Text Files (*.txt);;All Files (*)',
+        )
+        if not file_path:
+            return
+        try:
+            lines = []
+            for _level, html_text in visible:
+                plain = re.sub(r'<[^>]+>', '', html_text)
+                lines.append(html.unescape(plain))
+            with open(file_path, 'w', encoding='utf-8') as f:
+                f.write('\n'.join(lines) + '\n')
+            QMessageBox.information(
+                self, 'Export Logs',
+                f'Exported {len(lines)} log entr{"y" if len(lines) == 1 else "ies"} to:\n{file_path}')
+        except OSError as exc:
+            QMessageBox.critical(self, 'Export Logs', f'Could not write the log file:\n{exc}')
+
     def clear_logs(self):
         """Clear log display."""
         self.log_display.clear()

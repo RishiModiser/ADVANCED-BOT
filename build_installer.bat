@@ -18,6 +18,14 @@ if not exist "redist\vc_redist.x64.exe" (
     -o "redist\vc_redist.x64.exe" ^
     "https://aka.ms/vs/17/release/vc_redist.x64.exe"
   if errorlevel 1 exit /b 1
+  rem Sweep B20: the evergreen aka.ms link has no published hash, so
+  rem verify the Authenticode signature before packaging — the same
+  check the in-app installer path enforces (Round 26 G2c). An
+  rem unsigned / wrongly-signed binary must never reach the installer.
+  powershell -NoProfile -NonInteractive -Command ^
+    "$s = (Get-AuthenticodeSignature 'redist\vc_redist.x64.exe');" ^
+    "if ($s.Status -ne 'Valid' -or $s.SignerCertificate.Subject -notmatch 'Microsoft Corporation') { Write-Host ('ERROR: vc_redist.x64.exe signature invalid: ' + $s.Status); exit 1 }"
+  if errorlevel 1 exit /b 1
 )
 
 set "ISCC="

@@ -185,34 +185,7 @@ class SecurityManager:
     def _init_session(self):
         """Initialize security session."""
         self._session_token = secrets.token_hex(32)
-        self._check_environment()
         
-    def _check_environment(self):
-        """Check if running in a safe environment (not VM, debugger, etc.)."""
-        checks = []
-        
-        # Check for common VM/sandbox indicators
-        vm_indicators = [
-            'vmware', 'virtualbox', 'qemu', 'xen', 'parallels',
-            'virtual', 'sandbox', 'wine'
-        ]
-        
-        system_info = platform.platform().lower()
-        for indicator in vm_indicators:
-            if indicator in system_info:
-                checks.append(f"VM indicator detected: {indicator}")
-        
-        # Check for debugger (basic check)
-        if hasattr(sys, 'gettrace') and sys.gettrace() is not None:
-            checks.append("Debugger detected")
-        
-        # Log checks (but don't block - some users may run in VMs legitimately)
-        if checks:
-            self._log_security_event("environment_check", {
-                "warnings": checks,
-                "timestamp": datetime.now().isoformat()
-            })
-    
     def _log_security_event(self, event_type: str, data: Dict[str, Any]):
         """Log security events securely."""
         log_file = self.security_dir / "security.log"
@@ -224,6 +197,11 @@ class SecurityManager:
         }
         
         try:
+            # Sweep B16: cap security.log (~512 KB / last 500 events)
+            # instead of appending forever for the life of the install.
+            if log_file.exists() and log_file.stat().st_size > 512 * 1024:
+                lines = log_file.read_text(encoding="utf-8", errors="ignore").splitlines()
+                log_file.write_text("\n".join(lines[-500:]) + "\n", encoding="utf-8")
             with open(log_file, 'a') as f:
                 f.write(json.dumps(event) + "\n")
         except Exception:
@@ -422,6 +400,49 @@ class SecurityManager:
             kdf.derive(master + b"|" + purpose.encode("utf-8"))
         )
 
+    def _stored_master_key(self) -> Optional[bytes]:
+        """Return the persisted DPAPI master key, or None.
+
+        Read-only variant of _get_or_create_master_key(): it NEVER
+        creates a fresh key. Decrypt paths use this so a failed read
+        on a fresh/copied install does not mint new key material as a
+        side effect (sweep B17).
+        """
+        if self._master_key is not None:
+            return self._master_key
+        if os.name != "nt":
+            return None
+        try:
+            if self.master_key_file.exists():
+                envelope = self.master_key_file.read_bytes()
+                if envelope.startswith(MASTER_KEY_MAGIC):
+                    stored = _dpapi_unprotect(envelope[len(MASTER_KEY_MAGIC):])
+                    if stored is not None and len(stored) == 32:
+                        self._master_key = stored
+                        return self._master_key
+        except Exception:
+            pass
+        return None
+
+    def _derive_purpose_key_readonly(self, purpose: str) -> Optional[bytes]:
+        """Read-only _derive_purpose_key(): None when the stored master
+        key or salt does not exist yet — never creates either file."""
+        master = self._stored_master_key()
+        if master is None:
+            return None
+        salt = self._stored_salt()
+        if salt is None:
+            return None
+        kdf = PBKDF2HMAC(
+            algorithm=hashes.SHA256(),
+            length=32,
+            salt=salt,
+            iterations=100000,
+        )
+        return base64.urlsafe_b64encode(
+            kdf.derive(master + b"|" + purpose.encode("utf-8"))
+        )
+
     def ensure_key_material(self) -> None:
         """Create the per-install key files if they do not exist yet.
 
@@ -443,129 +464,8 @@ class SecurityManager:
         except Exception:
             pass
 
-    def encrypt_config(self, config_data: Dict[str, Any],
-                      password: Optional[str] = None) -> bool:
-        """
-        Encrypt configuration data.
-        
-        Args:
-            config_data: Configuration dictionary to encrypt
-            password: Optional password (uses hardware ID if not provided)
-            
-        Returns:
-            True if successful
-        """
-        if not CRYPTO_AVAILABLE:
-            self._log_security_event(
-                "encryption_error",
-                {"error": "cryptography package is unavailable"},
-            )
-            return False
-        
-        try:
-            # Round 26 (G1): no password -> the DPAPI-bound master key
-            # (purpose "config"). On Windows without a master key, fail
-            # closed instead of silently writing a portable v1 blob;
-            # on non-Windows there is no DPAPI, so the HWID +
-            # per-install salt derivation is the best available. A
-            # caller password is portable by design, so it keeps the
-            # legacy derivation.
-            key = None
-            if password is None:
-                key = self._derive_purpose_key("config")
-                if key is None and os.name == "nt":
-                    self._log_security_event(
-                        "encryption_error",
-                        {"error": "DPAPI master key unavailable; refusing to encrypt config"},
-                    )
-                    return False
-            if key is None:
-                # Caller password, or no master key (non-Windows):
-                # legacy HWID/password + per-install salt derivation.
-                key_source = password or self.get_hardware_id()
-
-                # Per-install random salt (generated once, persisted in the
-                # security dir); never the static app name.
-                key = self._derive_key(key_source, self._get_or_create_salt())
-
-            # Encrypt data
-            fernet = Fernet(key)
-            json_data = json.dumps(config_data)
-            encrypted = fernet.encrypt(json_data.encode())
-            
-            # Save encrypted config
-            with open(self.config_file, 'wb') as f:
-                f.write(encrypted)
-            
-            return True
-            
-        except Exception as e:
-            self._log_security_event("encryption_error", {"error": str(e)})
-            return False
-    
-    def decrypt_config(self, password: Optional[str] = None) -> Optional[Dict[str, Any]]:
-        """
-        Decrypt configuration data.
-        
-        Args:
-            password: Optional password (uses hardware ID if not provided)
-            
-        Returns:
-            Decrypted configuration dict or None
-        """
-        if not self.config_file.exists():
-            return None
-        
-        if not CRYPTO_AVAILABLE:
-            self._log_security_event(
-                "decryption_error",
-                {"error": "cryptography package is unavailable"},
-            )
-            return None
-        
-        try:
-            with open(self.config_file, 'rb') as f:
-                encrypted = f.read()
-
-            # Round 26 (G1): try the DPAPI master key (purpose "config")
-            # first - that is what new blobs use. Then the legacy
-            # derivations (per-install salt, then the old static
-            # app-name salt) so configs encrypted before this release
-            # still decrypt. A wrong key just fails the Fernet
-            # authentication and we move on to the next candidate.
-            candidate_keys = []
-            if password is None:
-                purpose_key = self._derive_purpose_key("config")
-                if purpose_key is not None:
-                    candidate_keys.append(purpose_key)
-            key_source = password or self.get_hardware_id()
-            salts = [self._stored_salt(), self._legacy_salt(self.app_name)]
-            salts = [s for s in salts if s is not None]
-            # Deduplicate while preserving order.
-            seen = set()
-            salts = [s for s in salts if not (s in seen or seen.add(s))]
-            for salt in salts:
-                candidate_keys.append(self._derive_key(key_source, salt))
-
-            last_error = None
-            for key in candidate_keys:
-                try:
-                    fernet = Fernet(key)
-                    decrypted = fernet.decrypt(encrypted)
-                    return json.loads(decrypted.decode())
-                except Exception as e:  # InvalidToken or bad payload; try next key
-                    last_error = e
-                    continue
-
-            raise last_error if last_error is not None else ValueError(
-                "decryption failed with all known keys"
-            )
-
-        except Exception as e:
-            self._log_security_event("decryption_error", {"error": str(e)})
-            return None
-
-    def _try_decrypt_token(self, token: bytes, key_source: str) -> Optional[bytes]:
+    def _try_decrypt_token(self, token: bytes, key_source: str,
+                         purpose: Optional[str] = None) -> Optional[bytes]:
         """Decrypt a raw Fernet token, trying each known salt in turn.
 
         Returns the plaintext bytes, or None if no salt decrypts it.
@@ -579,13 +479,20 @@ class SecurityManager:
         salts = [s for s in salts if not (s in seen or seen.add(s))]
 
         last_error = None
+        # Sweep B18: try the plain derivation (pre-fix blobs) and, when
+        # a purpose is known, the purpose-mixed derivation (post-fix
+        # password-path blobs) for each salt.
+        candidate_sources = [key_source]
+        if purpose:
+            candidate_sources.append(key_source + "|" + purpose)
         for salt in salts:
-            try:
-                key = self._derive_key(key_source, salt)
-                return Fernet(key).decrypt(token)
-            except Exception as e:  # InvalidToken or bad payload; try next salt
-                last_error = e
-                continue
+            for candidate_source in candidate_sources:
+                try:
+                    key = self._derive_key(candidate_source, salt)
+                    return Fernet(key).decrypt(token)
+                except Exception as e:  # InvalidToken; try next candidate
+                    last_error = e
+                    continue
 
         if last_error is not None:
             self._log_security_event("decryption_error", {"error": str(last_error)})
@@ -597,8 +504,7 @@ class SecurityManager:
         """
         Encrypt arbitrary bytes to an encrypted blob.
 
-        General-purpose counterpart to encrypt_config(), which only
-        writes to this manager's own fixed config file: the caller
+        Encrypts arbitrary bytes to an encrypted blob; the caller
         decides where the returned blob is stored (e.g. the cookie
         cache). Format is ENCRYPTED_MAGIC + version byte + Fernet
         token; see the module constants above.
@@ -639,7 +545,13 @@ class SecurityManager:
                 # HWID/password + per-install salt derivation (v1).
                 version = ENCRYPTED_FORMAT_VERSION_LEGACY
                 key_source = password or self.get_hardware_id()
-                key = self._derive_key(key_source, self._get_or_create_salt())
+                # Sweep B18: mix the purpose into the password-path
+                # derivation too, so a "bytes" blob and a "config" blob
+                # under the same password do not share a key. Old blobs
+                # (no purpose mixed in) still decrypt via
+                # _try_decrypt_token's plain-derivation candidate.
+                key = self._derive_key(key_source + "|" + purpose,
+                                       self._get_or_create_salt())
             token = Fernet(key).encrypt(bytes(plaintext))
             return ENCRYPTED_MAGIC + bytes([version]) + token
         except Exception as e:
@@ -688,16 +600,24 @@ class SecurityManager:
         try:
             token = bytes(blob[_ENCRYPTED_HEADER_LEN:])
             if version == ENCRYPTED_FORMAT_VERSION:
-                key = self._derive_purpose_key(purpose)
+                # Sweep B17: read-only derivation — decrypt must not
+                # create key material as a read side effect.
+                key = self._derive_purpose_key_readonly(purpose)
                 if key is None:
+                    self._log_security_event("decryption_error", {
+                        "error": "DPAPI master key unavailable for v2 blob",
+                    })
                     return None
                 try:
                     return Fernet(key).decrypt(token)
-                except Exception:
+                except Exception as exc:
+                    self._log_security_event("decryption_error", {
+                        "error": str(exc),
+                    })
                     return None
             # Legacy v1 blob: HWID/password + salt derivation.
             key_source = password or self.get_hardware_id()
-            return self._try_decrypt_token(token, key_source)
+            return self._try_decrypt_token(token, key_source, purpose=purpose)
         except Exception as e:
             self._log_security_event("decryption_error", {"error": str(e)})
             return None
@@ -729,51 +649,6 @@ class SecurityManager:
         if plaintext is None:
             return None
         return self.encrypt_bytes(plaintext, password=password, purpose=purpose)
-
-    def encrypt_file(self, source_path, destination_path,
-                     password: Optional[str] = None) -> bool:
-        """
-        Encrypt a file's bytes to an explicit destination path.
-
-        Thin wrapper over encrypt_bytes(): reads *source_path*,
-        encrypts it, and writes the blob to *destination_path*.
-        The destination is only written after encryption succeeds,
-        so a failure never leaves plaintext (or a partial blob) at
-        the destination. Returns True on success, False on any
-        failure. File permissions on the destination are the caller's
-        job (e.g. 0o600 for session data).
-        """
-        try:
-            plaintext = Path(source_path).read_bytes()
-        except Exception as e:
-            self._log_security_event("encryption_error", {"error": str(e)})
-            return False
-
-        encrypted = self.encrypt_bytes(plaintext, password=password)
-        if encrypted is None:
-            return False
-
-        try:
-            Path(destination_path).write_bytes(encrypted)
-            return True
-        except Exception as e:
-            self._log_security_event("encryption_error", {"error": str(e)})
-            return False
-
-    def decrypt_file(self, source_path,
-                     password: Optional[str] = None) -> Optional[bytes]:
-        """
-        Decrypt a file written by encrypt_file() / encrypt_bytes().
-
-        Returns the plaintext bytes, or None if the file cannot be
-        read or decrypt_bytes() fails (see its docstring).
-        """
-        try:
-            blob = Path(source_path).read_bytes()
-        except Exception as e:
-            self._log_security_event("decryption_error", {"error": str(e)})
-            return None
-        return self.decrypt_bytes(blob, password=password)
 
     def calculate_file_checksum(self, file_path: str) -> str:
         """Calculate SHA-256 checksum of a file."""
@@ -826,6 +701,17 @@ class SecurityManager:
         for file_path, checksum in current_checksums.items():
             if file_path in stored_checksums:
                 if stored_checksums[file_path] != checksum:
+                    modified_files.append(file_path)
+
+        # Sweep B11: a baseline file that no longer exists on disk is
+        # a modified/missing file, not a clean pass — it never appears
+        # in current_checksums, so check the baseline side too. (Only
+        # when a baseline exists; on first run there is nothing to
+        # compare against yet.)
+        if baseline_exists:
+            for file_path in stored_checksums:
+                if (file_path not in current_checksums
+                        and file_path not in modified_files):
                     modified_files.append(file_path)
 
         if baseline_unreadable:
